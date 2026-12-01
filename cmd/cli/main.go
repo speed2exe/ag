@@ -163,6 +163,7 @@ func getUserPrompt() (string, error) {
 		}
 		if before, ok := strings.CutSuffix(line, "\\"); ok { // line continuation with trailing backslash
 			sb.WriteString(before)
+			sb.WriteByte('\n')
 			continue
 		}
 		sb.WriteString(line)
