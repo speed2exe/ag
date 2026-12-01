@@ -34,6 +34,7 @@ func GenerateStream(ctx context.Context,
 		if messages, err = st.CtxStore.Load(ctxId); err != nil {
 			st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to get context for id %s: %v", ctxId, err), printer.Reset)
 		}
+		messages = dropLeadingNonUserMessages(messages)
 	}
 	newCtxId := time.Now().Format(time.RFC3339Nano)
 
@@ -50,9 +51,10 @@ func GenerateStream(ctx context.Context,
 				events)
 			if err != nil {
 				st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to summarize messages: %v", err), printer.Reset)
-				// Only take the last MaxMessagesBeforeUserPrompt messages as context.
+				// Only take the last MaxMessagesBeforeUserPrompt messages as context,
+				// aligned to a user turn so providers don't reject a leading tool/model turn.
 				// The recorder and model mutate their own slices, so clone them separately.
-				trimmed := messages[len(messages)-st.Settings.MaxMessagesBeforeUserPrompt:]
+				trimmed := trimMessagesToUserTurn(messages, st.Settings.MaxMessagesBeforeUserPrompt)
 				recorder.messages = slices.Clone(trimmed)
 				messages = slices.Clone(trimmed)
 			} else {
@@ -371,6 +373,29 @@ func compactMessages(ctx context.Context, model llm.Model, allMessages []models.
 		return []models.Message{allMessages[idx], summary}, nil
 	}
 	return []models.Message{summary}, nil
+}
+
+func trimMessagesToUserTurn(messages []models.Message, maxMessages int) []models.Message {
+	if maxMessages <= 0 {
+		return nil
+	}
+	if len(messages) > maxMessages {
+		messages = messages[len(messages)-maxMessages:]
+	}
+	return dropLeadingNonUserMessages(messages)
+}
+
+// dropLeadingNonUserMessages removes any leading messages before the first user
+// turn (UserPrompt or Summary). Providers like Gemini and Anthropic reject
+// conversation histories that start with a function call or model turn.
+func dropLeadingNonUserMessages(messages []models.Message) []models.Message {
+	for i, msg := range messages {
+		switch msg.(type) {
+		case *models.UserPrompt, *models.Summary:
+			return messages[i:]
+		}
+	}
+	return nil
 }
 
 func lastUserPromptIndex(messages []models.Message) int {

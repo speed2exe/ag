@@ -126,10 +126,19 @@ func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) 
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
 		case *models.AgentReasoning:
 		case *models.AgentResponse:
+			if len(steps) == 0 {
+				continue
+			}
 			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(m.Text)}))
 		case *models.OutputErr:
+			if len(steps) == 0 {
+				continue
+			}
 			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(m.Err)}))
 		case *models.ToolCalls:
+			if len(steps) == 0 {
+				continue
+			}
 			for _, tc := range m.Items {
 				if t, ok := c.thoughts.Load(tc.CallId); ok {
 					steps = append(steps, t.([]interactions.Step)...)
