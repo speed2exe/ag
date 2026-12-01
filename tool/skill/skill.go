@@ -1,3 +1,5 @@
+// Package skill discovers, parses, and formats Agent Skills (SKILL.md) files
+// into deterministic system prompt instructions.
 package skill
 
 import (
@@ -9,6 +11,8 @@ import (
 	"github.com/speed2exe/ag/setting"
 )
 
+// Skills holds discovered on-demand skills (parsed frontmatter) and preloaded
+// skills (full raw SKILL.md content) keyed by file path.
 type Skills struct {
 	SkillByFilePath        map[string]*Skill
 	PreloadSkillByFilePath map[string]string
@@ -29,22 +33,25 @@ type Skill struct {
 }
 
 // BuildInstructions returns system prompt fragments for preloaded and on-demand skills.
-// Entries are sorted to keep prompt order deterministic for prompt cache hits.
+// Entries are sorted by FilePath to keep prompt order deterministic for prompt cache hits.
 func (s *Skills) BuildInstructions() []string {
 	var instructions []string
 	if len(s.PreloadSkillByFilePath) > 0 {
-		preloaded := slices.Collect(maps.Values(s.PreloadSkillByFilePath))
-		slices.Sort(preloaded)
-		instructions = append(instructions, preloaded...)
+		paths := slices.Collect(maps.Keys(s.PreloadSkillByFilePath))
+		slices.Sort(paths)
+		for _, path := range paths {
+			instructions = append(instructions, s.PreloadSkillByFilePath[path])
+		}
 	}
 	if len(s.SkillByFilePath) > 0 {
 		list := slices.Collect(maps.Values(s.SkillByFilePath))
 		slices.SortFunc(list, func(a, b *Skill) int {
 			return cmp.Compare(a.FilePath, b.FilePath)
 		})
-		bs, _ := json.Marshal(list)
-		instructions = append(instructions,
-			"You have access to the following skills. To activate a skill, read the respective SKILL.md.\n"+string(bs))
+		if bs, err := json.Marshal(list); err == nil {
+			instructions = append(instructions,
+				"You have access to the following skills. To activate a skill, read the respective SKILL.md.\n"+string(bs))
+		}
 	}
 	return instructions
 }

@@ -24,6 +24,9 @@ func preloadSkills(log func(string), roots []string) map[string]string {
 }
 
 func loadFromPaths[T any](log func(string), roots []string, verb string, parse func(string) (T, error)) map[string]T {
+	if log == nil {
+		log = func(string) {}
+	}
 	result := make(map[string]T)
 	visited := make(map[string]bool)
 	for _, root := range roots {

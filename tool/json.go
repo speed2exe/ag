@@ -1,4 +1,4 @@
-package util
+package tool
 
 import (
 	"context"
@@ -6,13 +6,16 @@ import (
 	"fmt"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/speed2exe/ag/tool"
 )
 
+// NewJSONTool constructs a Tool whose InputSchema is automatically derived from
+// Input via github.com/google/jsonschema-go/jsonschema. Call unmarshals raw
+// JSON arguments into Input, invokes call, and marshals Output back to JSON.
+// Panics if schema generation for Input fails (a programmer error).
 func NewJSONTool[Input, Output any](
 	name, description string,
 	call func(ctx context.Context, input *Input) (*Output, error),
-) *tool.Tool {
+) *Tool {
 	s, err := jsonschema.For[Input](nil)
 	if err != nil {
 		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", name, err))
@@ -21,7 +24,7 @@ func NewJSONTool[Input, Output any](
 	if err != nil {
 		panic(fmt.Errorf("failed to marshal json schema for tool %s: %w", name, err))
 	}
-	return &tool.Tool{
+	return &Tool{
 		Name:        name,
 		Description: &description,
 		InputSchema: schema,

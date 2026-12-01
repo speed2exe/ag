@@ -1,5 +1,8 @@
 //go:build !cgo
 
+// Package readline provides interactive line reading with history support.
+// With CGO_ENABLED=0 it falls back to a plain bufio.Scanner implementation;
+// the CGo GNU readline implementation lives in readline_cgo.go.
 package readline
 
 import (
@@ -7,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 // scanner is shared across calls so that buffered-but-unread bytes are not
@@ -14,18 +18,23 @@ import (
 var scanner = bufio.NewScanner(os.Stdin)
 
 // ReadLine reads a line from stdin using a plain bufio.Scanner.
-// This fallback is used when CGo is disabled (CGO_ENABLED=0) and GNU readline
-// is therefore unavailable. Arrow-key history and line editing are not supported.
+// Readline width-hint markers (\001 and \002) are stripped from prompt for
+// parity with the CGo GNU readline implementation.
 //
-// Returns (line, nil) on success, or ("", io.EOF) on EOF (Ctrl+D).
+// Returns (line, nil) on success, ("", io.EOF) on EOF (Ctrl+D), or any
+// underlying scanner error.
 func ReadLine(prompt string) (string, error) {
-	fmt.Print(prompt)
+	cleanPrompt := strings.NewReplacer("\001", "", "\002", "").Replace(prompt)
+	fmt.Print(cleanPrompt)
 	if scanner.Scan() {
 		return scanner.Text(), nil
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
 	}
 	return "", io.EOF
 }
 
-func AddHistory(line string) {
-	// no-op; history is not supported in the fallback implementation
-}
+// AddHistory is a no-op when built without CGo; interactive line history is
+// only supported by the GNU readline implementation.
+func AddHistory(line string) {}

@@ -1,3 +1,5 @@
+// Package app initializes the shared agent Runtime used by both the CLI
+// (cmd/cli) and A2A server (cmd/a2a) entrypoints.
 package app
 
 import (
@@ -21,7 +23,6 @@ import (
 	"github.com/speed2exe/ag/tool/builtin"
 	"github.com/speed2exe/ag/tool/mcp"
 	"github.com/speed2exe/ag/tool/skill"
-	"github.com/speed2exe/ag/util"
 )
 
 // Runtime bundles initialized agent dependencies shared by CLI and server binaries.
@@ -62,24 +63,32 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		Skills:       skills,
 		A2aClients:   a2aClients,
 		ToolsByName:  toolsByName,
-		Tools:        util.ToolSortedListFromMap(toolsByName),
+		Tools:        tool.SortedListFromMap(toolsByName),
 		CtxStore:     ctxStore,
 		Instructions: BuildInstructions(p, settings, skills, a2aClients),
 	}
 
-	ctx = state.WithState(ctx, &state.State{
-		Printer:     p,
-		Settings:    settings,
-		ToolsByName: toolsByName,
-		Skills:      skills,
-		A2a:         a2aClients,
-		Llm:         model,
-		CtxStore:    ctxStore,
-	})
+	ctx = state.WithState(ctx, rt.NewState(p))
 	return rt, ctx, nil
 }
 
-// Close releases resources held by the runtime.
+// NewState constructs a *state.State backed by this Runtime and the given Printer.
+// Both CLI initialization and per-request A2A server executions use this helper
+// so all State fields stay populated from a single source of truth.
+func (r *Runtime) NewState(p *printer.Printer) *state.State {
+	return &state.State{
+		Printer:     p,
+		Settings:    r.Settings,
+		Llm:         r.Model,
+		ToolsByName: r.ToolsByName,
+		Skills:      r.Skills,
+		A2a:         r.A2aClients,
+		CtxStore:    r.CtxStore,
+	}
+}
+
+// Close releases resources held by the runtime, including outbound A2A clients
+// and any open debug log file.
 func (r *Runtime) Close() {
 	if r == nil {
 		return
@@ -87,8 +96,11 @@ func (r *Runtime) Close() {
 	if r.A2aClients != nil {
 		r.A2aClients.Close()
 	}
+	_ = log.Close()
 }
 
+// BuildTools registers all built-in tools alongside configured MCP and A2A tools.
+// Duplicate tool names are skipped with a warning logged to p.
 func BuildTools(ctx context.Context, p *printer.Printer, s *setting.Settings, a2aClients *a2a.Clients) map[string]*tool.Tool {
 	res := map[string]*tool.Tool{
 		consts.BashToolName:    builtin.Bash(),
@@ -110,6 +122,8 @@ func BuildTools(ctx context.Context, p *printer.Printer, s *setting.Settings, a2
 	return res
 }
 
+// BuildInstructions assembles the ordered system prompt sections from the user
+// instruction file, discovered AGENTS.md files, skills, and A2A agent cards.
 func BuildInstructions(p *printer.Printer, settings *setting.Settings, skills *skill.Skills, a2aClients *a2a.Clients) []string {
 	var instructions []string
 	if content := loadInstructionFile(p, settings.InstructionPath); content != "" {
@@ -135,6 +149,8 @@ func loadInstructionFile(p *printer.Printer, path string) string {
 	return strings.TrimSpace(string(data))
 }
 
+// RemoveOldContexts deletes context directories in contextDir whose modification
+// time is older than contextTtl.
 func RemoveOldContexts(contextDir string, contextTtl time.Duration) {
 	deadline := time.Now().Add(-contextTtl)
 	files, err := os.ReadDir(contextDir)

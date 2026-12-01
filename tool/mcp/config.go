@@ -1,3 +1,5 @@
+// Package mcp loads Model Context Protocol server configurations (stdio,
+// Streamable HTTP, and legacy SSE) and adapts their tools into *tool.Tool.
 package mcp
 
 import (
@@ -35,7 +37,12 @@ type config struct {
 	MCPServers map[string]*serverConfig `json:"mcpServers"`
 }
 
+// LoadTools parses MCP JSON config files in configPaths, connects to each
+// configured server concurrently, and returns the discovered tools.
 func LoadTools(ctx context.Context, log func(string), configPaths []string) []*tool.Tool {
+	if log == nil {
+		log = func(string) {}
+	}
 	servers := loadMcpConfig(log, configPaths)
 
 	var (
@@ -100,7 +107,7 @@ func toolsFromServer(ctx context.Context, log func(string), cfg *serverConfig) (
 		tools = append(tools, t)
 	}
 
-	log(fmt.Sprintf("loaded MCP server from file: %s %q (%d tools)\n", cfg.path, cfg.name, len(result.Tools)))
+	log(fmt.Sprintf("loaded MCP server from file: %s %q (%d tools)\n", cfg.path, cfg.name, len(tools)))
 	return tools, nil
 }
 

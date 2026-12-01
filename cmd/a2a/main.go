@@ -1,3 +1,4 @@
+// Command a2a runs ag as an A2A (Agent2Agent) protocol server.
 package main
 
 import (
@@ -47,12 +48,12 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 
 	p.Log(fmt.Sprintf("A2A server %q listening on %s\n", srv.PublicCard().Name, srv.HTTPAddr()))
 	p.Log(fmt.Sprintf("  Agent Card: %s%s\n", srv.HTTPBaseURL(), a2asrv.WellKnownAgentCardPath))
-	p.Log(fmt.Sprintf("  JSON-RPC:   %s/jsonrpc\n", srv.HTTPBaseURL()))
+	p.Log(fmt.Sprintf("  JSON-RPC:   %s%s\n", srv.HTTPBaseURL(), a2aserver.PathJSONRPC))
 	p.Log(fmt.Sprintf("  HTTP+JSON:  %s\n", srv.HTTPBaseURL()))
 	if settings.A2aServerCompatV0 {
-		p.Log(fmt.Sprintf("  v0.3 Card:  %s/.well-known/agent.json\n", srv.HTTPBaseURL()))
-		p.Log(fmt.Sprintf("  v0.3 RPC:   %s/v0/jsonrpc\n", srv.HTTPBaseURL()))
-		p.Log(fmt.Sprintf("  v0.3 REST:  %s/v1/...\n", srv.HTTPBaseURL()))
+		p.Log(fmt.Sprintf("  v0.3 Card:  %s%s\n", srv.HTTPBaseURL(), a2aserver.PathLegacyAgentCard))
+		p.Log(fmt.Sprintf("  v0.3 RPC:   %s%s\n", srv.HTTPBaseURL(), a2aserver.PathV0JSONRPC))
+		p.Log(fmt.Sprintf("  v0.3 REST:  %s%s...\n", srv.HTTPBaseURL(), a2aserver.PathV1RESTPrefix))
 	}
 	if grpcAddr := srv.GRPCAddr(); grpcAddr != "" {
 		p.Log(fmt.Sprintf("  gRPC:       %s\n", grpcAddr))

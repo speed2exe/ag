@@ -2,6 +2,9 @@
 
 package builtin
 
+// This file must stay separate from lua_cgo.go because cgo forbids defining
+// C functions in the preamble of a file that contains //export directives.
+
 /*
 #cgo pkg-config: lua
 #include <stdint.h>

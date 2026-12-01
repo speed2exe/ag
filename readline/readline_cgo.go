@@ -1,5 +1,8 @@
 //go:build cgo
 
+// Package readline provides interactive line reading with history support.
+// With CGo enabled it binds GNU readline; with CGO_ENABLED=0 it falls back to
+// a plain bufio.Scanner implementation in readline_nocgo.go.
 package readline
 
 /*
@@ -41,6 +44,7 @@ static void setup_sigint_handler(void) {
 	struct sigaction action = {0};
 
 	action.sa_handler = native_sigint_handler;
+	action.sa_flags = SA_ONSTACK;
 	sigemptyset(&action.sa_mask);
 
 	sigaction(SIGINT, &action, &old_sigint_action);
@@ -69,9 +73,10 @@ func init() {
 	C.rl_catch_sigwinch = 0 /* don't handle terminal resize */
 }
 
-// ReadLine calls GNU readline (the same library bash uses) with the given
-// prompt string. ANSI colour codes in the prompt must be wrapped in
-// \001...\002 so readline can calculate the visible prompt width correctly.
+// ReadLine calls GNU readline with the given prompt string. ANSI escape codes
+// in the prompt should be wrapped in \001...\002 so readline calculates visible
+// prompt width accurately. ReadLine is not safe for concurrent calls.
+// Returns (line, nil) on success or ("", io.EOF) on EOF (Ctrl+D).
 func ReadLine(prompt string) (string, error) {
 	promptCStr := C.CString(prompt)
 	defer C.free(unsafe.Pointer(promptCStr))
@@ -87,6 +92,7 @@ func ReadLine(prompt string) (string, error) {
 	return C.GoString(line), nil
 }
 
+// AddHistory appends line to GNU readline's in-memory history list.
 func AddHistory(line string) {
 	s := C.CString(line)
 	defer C.free(unsafe.Pointer(s))

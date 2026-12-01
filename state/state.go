@@ -1,3 +1,11 @@
+// Package state carries request-scoped runtime dependencies inside a
+// context.Context.
+//
+// core.GenerateStream and built-in tools (such as agent and compact) read
+// runtime dependencies from State via GetState. Callers must attach a State
+// with WithState before calling core.GenerateStream. Subagents isolate
+// themselves by shallow-copying State and replacing scoped maps (ToolsByName,
+// Skills) rather than mutating a shared parent State.
 package state
 
 import (
@@ -14,6 +22,7 @@ import (
 
 type stateKey struct{}
 
+// State holds the runtime dependencies for an agent execution context.
 type State struct {
 	Printer     *printer.Printer
 	Settings    *setting.Settings
@@ -24,10 +33,12 @@ type State struct {
 	CtxStore    *store.CtxStore
 }
 
-func WithState(ctx context.Context, state *State) context.Context {
-	return context.WithValue(ctx, stateKey{}, state)
+// WithState returns a derived context carrying s.
+func WithState(ctx context.Context, s *State) context.Context {
+	return context.WithValue(ctx, stateKey{}, s)
 }
 
+// GetState extracts the *State attached by WithState, or nil if absent.
 func GetState(ctx context.Context) *State {
 	s, _ := ctx.Value(stateKey{}).(*State)
 	return s

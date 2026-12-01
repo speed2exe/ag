@@ -1,21 +1,25 @@
 package models
 
+// BashInput is the JSON input schema for the bash built-in tool.
 type BashInput struct {
 	Command string `json:"command"`
 }
 
+// BashOutput is the JSON output returned by the bash built-in tool.
 type BashOutput struct {
 	Stdout   string `json:"stdout"`
 	Stderr   string `json:"stderr"`
 	ExitCode int    `json:"exit_code"`
 }
 
+// AgentInput is the JSON input schema for the agent (subagent) built-in tool.
 type AgentInput struct {
 	ToolNames  []string `json:"tool_names,omitempty"`
 	SkillPaths []string `json:"skill_paths,omitempty"`
 	Prompts    string   `json:"prompt"`
 }
 
+// AgentOutput is the JSON output returned by the agent built-in tool.
 type AgentOutput struct {
 	TotalInputTokens           int     `json:"total_input_tokens"`
 	TotalInputTokensCached     int     `json:"total_input_tokens_cached"`
@@ -25,106 +29,38 @@ type AgentOutput struct {
 	Error                      *string `json:"error,omitempty"`
 }
 
+// LuaInput is the JSON input schema for the lua built-in tool.
 type LuaInput struct {
 	Name   string `json:"name"`
 	Script string `json:"script"`
 }
 
+// LuaOutput is the JSON output returned by the lua built-in tool.
 type LuaOutput struct {
 	Stdout string `json:"stdout"`
 	Stderr string `json:"stderr"`
 	Result any    `json:"result,omitempty"`
 }
 
+// CompactInput is the JSON input schema for the compact built-in tool.
 type CompactInput struct {
 	Instructions string `json:"instructions,omitempty" jsonschema:"Optional guidance on what to prioritize or preserve when compacting the conversation history."`
 }
 
+// CompactOutput is the JSON output returned by the compact built-in tool.
 type CompactOutput struct {
 	Compacted bool   `json:"compacted"`
 	Message   string `json:"message"`
 }
 
+// A2ARequestInputInput is the JSON input schema for the a2a_request_input tool.
 type A2ARequestInputInput struct {
 	Prompt   string         `json:"prompt" jsonschema:"Clear question or instructions describing the additional input needed from the caller."`
 	Metadata map[string]any `json:"metadata,omitempty" jsonschema:"Optional structured metadata to include with the input-required status update."`
 }
 
+// A2ARequestInputOutput is the JSON output returned by the a2a_request_input tool.
 type A2ARequestInputOutput struct {
 	Requested bool   `json:"requested"`
 	Message   string `json:"message"`
 }
-
-type Event interface{ isEvent() }
-
-type Output interface{ isOutput() }
-
-type OutputText struct{ Text string }
-
-func (*OutputText) isOutput() {}
-func (*OutputText) isEvent()  {}
-
-type OutputReasoning struct{ Reasoning string }
-
-func (*OutputReasoning) isOutput() {}
-func (*OutputReasoning) isEvent()  {}
-
-type OutputFnCall struct{ CallId, Name string }
-
-func (*OutputFnCall) isOutput() {}
-func (*OutputFnCall) isEvent()  {}
-
-type OutputFnArgs struct{ Args string }
-
-func (*OutputFnArgs) isOutput() {}
-func (*OutputFnArgs) isEvent()  {}
-
-type OutputErr struct{ Err string }
-
-func (*OutputErr) isOutput()  {}
-func (*OutputErr) isEvent()   {}
-func (*OutputErr) isMessage() {}
-
-type TokenUsage struct{ InputTokens, InputTokensCached, OutputTokens, OutputTokensReasoning int }
-
-func (*TokenUsage) isEvent() {}
-
-type Message interface{ isMessage() }
-
-type UserPrompt struct{ Text string }
-
-func (*UserPrompt) isMessage() {}
-
-type AgentReasoning struct{ Reasoning string }
-
-func (*AgentReasoning) isMessage() {}
-
-type AgentResponse struct{ Text string }
-
-func (*AgentResponse) isMessage() {}
-
-type ToolCall struct{ CallId, Name, Args, Result string }
-type ToolCalls struct{ Items []*ToolCall }
-
-func (*ToolCalls) isMessage() {}
-func (*ToolCalls) isEvent()   {}
-
-type ContextId struct{ Id string }
-
-func (*ContextId) isMessage() {}
-
-type Summary struct{ Text string }
-
-func (*Summary) isMessage() {}
-
-type Log struct{ Text string }
-
-func (*Log) isEvent() {}
-
-type Spin struct{}
-
-func (*Spin) isEvent() {}
-
-type Compacted struct{ Messages []Message }
-
-func (*Compacted) isEvent() {}

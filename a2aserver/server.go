@@ -21,31 +21,34 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/log"
+	"github.com/speed2exe/ag/setting"
 	"google.golang.org/grpc"
 )
 
+// HTTP route paths mounted by Server.
 const (
-	legacyAgentCardPath = "/.well-known/agent.json"
-	shutdownTimeout     = 10 * time.Second
+	PathJSONRPC         = "/jsonrpc"
+	PathLegacyAgentCard = "/.well-known/agent.json"
+	PathV0JSONRPC       = "/v0/jsonrpc"
+	PathV1RESTPrefix    = "/v1/"
+)
+
+const (
+	httpReadHeaderTimeout = 30 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+	shutdownTimeout       = 10 * time.Second
 )
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
 type Server struct {
-	runtime      *app.Runtime
 	publicCard   *a2a.AgentCard
 	extendedCard *a2a.AgentCard
 	httpBaseURL  string
-	grpcTarget   string
 
 	httpListener net.Listener
 	httpServer   *http.Server
 	grpcListener net.Listener
 	grpcServer   *grpc.Server
-
-	handler    a2asrv.RequestHandler
-	taskStore  *FileTaskStore
-	pushStore  *FilePushConfigStore
-	contextMap *ContextMapStore
 
 	closeOnce sync.Once
 }
@@ -58,34 +61,15 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 	s := rt.Settings
 
-	taskStore, err := NewFileTaskStore(filepath.Join(s.A2aServerDataDir, "tasks"), &FileTaskStoreConfig{
-		Authenticator: a2asrv.NewTaskStoreAuthenticator(),
-	})
+	taskStore, pushStore, contextMap, err := initStores(s.A2aServerDataDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
-	}
-	pushStore, err := NewFilePushConfigStore(filepath.Join(s.A2aServerDataDir, "push_configs"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize A2A push config store: %w", err)
-	}
-	contextMap, err := NewContextMapStore(filepath.Join(s.A2aServerDataDir, "contexts.json"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize A2A context store: %w", err)
+		return nil, err
 	}
 
-	httpLn, err := net.Listen("tcp", s.A2aServerAddr)
+	httpLn, grpcLn, err := bindListeners(s.A2aServerAddr, s.A2aServerGrpcAddr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to listen on HTTP address %q: %w", s.A2aServerAddr, err)
+		return nil, err
 	}
-	var grpcLn net.Listener
-	if s.A2aServerGrpcAddr != "" {
-		grpcLn, err = net.Listen("tcp", s.A2aServerGrpcAddr)
-		if err != nil {
-			_ = httpLn.Close()
-			return nil, fmt.Errorf("failed to listen on gRPC address %q: %w", s.A2aServerGrpcAddr, err)
-		}
-	}
-
 	cleanupListeners := func() {
 		_ = httpLn.Close()
 		if grpcLn != nil {
@@ -114,17 +98,97 @@ func New(rt *app.Runtime) (*Server, error) {
 		cleanupListeners()
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-
 	// Keep executor's negotiated output modes aligned with the final card
 	// (including any --a2a-card-path override).
 	if len(publicCard.DefaultOutputModes) > 0 {
-		executor = NewAgentExecutor(rt, contextMap, publicCard.DefaultOutputModes)
+		executor.SetOutputModes(publicCard.DefaultOutputModes)
 	}
 
-	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(publicCard)
+	reqHandler, panicHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
 		cleanupListeners()
-		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
+		return nil, err
+	}
+
+	transportOpts := []a2asrv.TransportOption{
+		a2asrv.WithTransportPanicHandler(panicHandler),
+	}
+	if s.A2aServerKeepAlive > 0 {
+		transportOpts = append(transportOpts, a2asrv.WithTransportKeepAlive(s.A2aServerKeepAlive))
+	}
+
+	httpSrv := &http.Server{
+		Handler:           buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		// WriteTimeout is intentionally 0 so SSE streams are not terminated.
+	}
+
+	var grpcSrv *grpc.Server
+	if grpcLn != nil {
+		grpcSrv = grpc.NewServer()
+		a2agrpcv1.NewHandler(reqHandler).RegisterWith(grpcSrv)
+		if s.A2aServerCompatV0 {
+			a2agrpcv0.NewHandler(reqHandler).RegisterWith(grpcSrv)
+		}
+	}
+
+	return &Server{
+		publicCard:   publicCard,
+		extendedCard: extendedCard,
+		httpBaseURL:  httpBaseURL,
+		httpListener: httpLn,
+		httpServer:   httpSrv,
+		grpcListener: grpcLn,
+		grpcServer:   grpcSrv,
+	}, nil
+}
+
+func initStores(dataDir string) (*FileTaskStore, *FilePushConfigStore, *ContextMapStore, error) {
+	taskStore, err := NewFileTaskStore(filepath.Join(dataDir, "tasks"), &FileTaskStoreConfig{
+		Authenticator: a2asrv.NewTaskStoreAuthenticator(),
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
+	}
+	pushStore, err := NewFilePushConfigStore(filepath.Join(dataDir, "push_configs"))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize A2A push config store: %w", err)
+	}
+	contextMap, err := NewContextMapStore(filepath.Join(dataDir, "contexts.json"))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize A2A context store: %w", err)
+	}
+	return taskStore, pushStore, contextMap, nil
+}
+
+func bindListeners(httpAddr, grpcAddr string) (httpLn, grpcLn net.Listener, err error) {
+	httpLn, err = net.Listen("tcp", httpAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to listen on HTTP address %q: %w", httpAddr, err)
+	}
+	if grpcAddr != "" {
+		grpcLn, err = net.Listen("tcp", grpcAddr)
+		if err != nil {
+			_ = httpLn.Close()
+			return nil, nil, fmt.Errorf("failed to listen on gRPC address %q: %w", grpcAddr, err)
+		}
+	}
+	return httpLn, grpcLn, nil
+}
+
+func buildRequestHandler(
+	s *setting.Settings,
+	executor *AgentExecutor,
+	publicCard *a2a.AgentCard,
+	extendedCard *a2a.AgentCard,
+	authCfg AuthConfig,
+	taskStore *FileTaskStore,
+	pushStore *FilePushConfigStore,
+) (a2asrv.RequestHandler, func(any) error, error) {
+	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(publicCard)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
 	}
 
 	interceptors := []a2asrv.CallInterceptor{
@@ -164,47 +228,7 @@ func New(rt *app.Runtime) (*Server, error) {
 		}))
 	}
 
-	reqHandler := a2asrv.NewHandler(executor, handlerOpts...)
-
-	transportOpts := []a2asrv.TransportOption{
-		a2asrv.WithTransportPanicHandler(panicHandler),
-	}
-	if s.A2aServerKeepAlive > 0 {
-		transportOpts = append(transportOpts, a2asrv.WithTransportKeepAlive(s.A2aServerKeepAlive))
-	}
-
-	httpMux := buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...)
-	httpSrv := &http.Server{
-		Handler:           httpMux,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		// WriteTimeout is intentionally 0 so SSE streams are not terminated.
-	}
-
-	var grpcSrv *grpc.Server
-	if grpcLn != nil {
-		grpcSrv = grpc.NewServer()
-		a2agrpcv1.NewHandler(reqHandler).RegisterWith(grpcSrv)
-		if s.A2aServerCompatV0 {
-			a2agrpcv0.NewHandler(reqHandler).RegisterWith(grpcSrv)
-		}
-	}
-
-	return &Server{
-		runtime:      rt,
-		publicCard:   publicCard,
-		extendedCard: extendedCard,
-		httpBaseURL:  httpBaseURL,
-		grpcTarget:   grpcTarget,
-		httpListener: httpLn,
-		httpServer:   httpSrv,
-		grpcListener: grpcLn,
-		grpcServer:   grpcSrv,
-		handler:      reqHandler,
-		taskStore:    taskStore,
-		pushStore:    pushStore,
-		contextMap:   contextMap,
-	}, nil
+	return a2asrv.NewHandler(executor, handlerOpts...), panicHandler, nil
 }
 
 func buildHTTPMux(
@@ -226,15 +250,15 @@ func buildHTTPMux(
 	v1JSONRPC := a2asrv.NewJSONRPCHandler(reqHandler, transportOpts...)
 	v1REST := a2asrv.NewRESTHandler(reqHandler, transportOpts...)
 
-	mux.Handle("/jsonrpc", v1JSONRPC)
+	mux.Handle(PathJSONRPC, v1JSONRPC)
 	// Also accept JSON-RPC POSTs at root "/" for clients expecting the canonical root URL.
 	mux.Handle("POST /{$}", v1JSONRPC)
 
 	if compatV0 {
-		mux.Handle(legacyAgentCardPath, cardHandler)
-		mux.Handle("/v0/jsonrpc", a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
+		mux.Handle(PathLegacyAgentCard, cardHandler)
+		mux.Handle(PathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
 		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
-		mux.Handle("/v1/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
+		mux.Handle(PathV1RESTPrefix, a2av0.NewRESTHandler(reqHandler, transportOpts...))
 	}
 
 	// Fallback to v1.0 HTTP+JSON REST routes (/message:send, /message:stream,

@@ -1,12 +1,13 @@
+// Package gemini implements llm.Model using the Gemini Interactions API.
 package gemini
 
 import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"strings"
 	"sync"
 
+	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
@@ -16,12 +17,16 @@ import (
 	"google.golang.org/genai/interactions/models/operations"
 )
 
+// Client implements llm.Model backed by the Gemini Interactions streaming API.
+// It caches thought signatures per function-call ID so subsequent turns can
+// replay the thought steps required by the Interactions API.
 type Client struct {
 	client   *genai.Client
 	model    string
 	thoughts sync.Map // callID (string) -> []interactions.Step
 }
 
+// New creates a new Gemini Client from s.
 func New(s *setting.Settings) (*Client, error) {
 	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
 		APIKey:      s.GeminiApiKey,
@@ -33,22 +38,26 @@ func New(s *setting.Settings) (*Client, error) {
 	return &Client{client: client, model: s.GeminiModel}, nil
 }
 
+// GenerateStream streams a Gemini Interactions API response as models.Event values.
 func (c *Client) GenerateStream(
 	ctx context.Context,
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
-	events := make(chan models.Event, 64)
+	steps := c.toSteps(messages)
+	geminiTools := toTools(tools)
+
+	events := make(chan models.Event, provider.StreamBufferSize)
 	go func() {
 		defer close(events)
 
 		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
 			Body: operations.NewCreateInteractionRequestBody(interactions.CreateModelInteraction{
 				Model:             interactions.Model(c.model),
-				SystemInstruction: util.OptPtr(strings.Join(instructions, "\n\n")),
-				Input:             new(interactions.NewInteractionsInput(c.toSteps(messages))),
-				Tools:             toTools(tools),
+				SystemInstruction: util.OptPtr(provider.JoinInstructions(instructions)),
+				Input:             new(interactions.NewInteractionsInput(steps)),
+				Tools:             geminiTools,
 				Stream:            new(true),
 				GenerationConfig: &interactions.GenerationConfig{
 					ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
@@ -56,57 +65,72 @@ func (c *Client) GenerateStream(
 			}),
 		})
 		if err != nil {
-			events <- &models.OutputErr{Err: fmt.Sprintf("interaction error: %v", err)}
+			provider.Emit(ctx, events, &models.OutputErr{Err: fmt.Sprintf("interaction error: %v", err)})
 			return
 		}
-		s := res.InteractionSSEStreamEvent
-		if s == nil {
+		stream := res.InteractionSSEStreamEvent
+		if stream == nil {
 			return
 		}
-		defer s.Close()
+		defer stream.Close()
 
 		var pendingThoughts []interactions.Step
-		for s.Next() {
-			ev := s.Value()
-			d := ev.GetDataStepDelta()
+		for stream.Next() {
+			ev := stream.Value()
+			delta := ev.GetDataStepDelta()
 			if fc := ev.GetDataStepStart().GetStepFunctionCall(); fc != nil {
 				if len(pendingThoughts) > 0 {
 					c.thoughts.Store(fc.ID, pendingThoughts)
 					pendingThoughts = nil
 				}
-				events <- &models.OutputFnCall{CallId: fc.ID, Name: fc.Name}
+				if !provider.Emit(ctx, events, &models.OutputFnCall{CallId: fc.ID, Name: fc.Name}) {
+					return
+				}
 				if len(fc.Arguments) > 0 {
-					bs, _ := json.Marshal(fc.Arguments)
-					events <- &models.OutputFnArgs{Args: string(bs)}
+					if bs, err := json.Marshal(fc.Arguments); err == nil {
+						if !provider.Emit(ctx, events, &models.OutputFnArgs{Args: string(bs)}) {
+							return
+						}
+					}
 				}
 			}
-			if td := d.GetDeltaText(); td != nil {
-				events <- &models.OutputText{Text: td.Text}
+			if td := delta.GetDeltaText(); td != nil {
+				if !provider.Emit(ctx, events, &models.OutputText{Text: td.Text}) {
+					return
+				}
 			}
-			if tc := d.GetDeltaThoughtSummary().GetContentText(); tc != nil {
-				events <- &models.OutputReasoning{Reasoning: tc.Text}
+			if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil {
+				if !provider.Emit(ctx, events, &models.OutputReasoning{Reasoning: thought.Text}) {
+					return
+				}
 			}
-			if sig := deref(d.GetDeltaThoughtSignature().GetSignature()); sig != "" {
+			if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
 				pendingThoughts = append(pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
 			}
-			if args := deref(d.GetDeltaArgumentsDelta().GetArguments()); args != "" {
-				events <- &models.OutputFnArgs{Args: args}
+			if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
+				if !provider.Emit(ctx, events, &models.OutputFnArgs{Args: args}) {
+					return
+				}
 			}
 			if u := ev.GetDataInteractionCompleted().GetInteraction().Usage; u != nil {
-				events <- &models.TokenUsage{
+				if !provider.Emit(ctx, events, &models.TokenUsage{
 					InputTokens:           deref(u.TotalInputTokens),
 					InputTokensCached:     deref(u.TotalCachedTokens),
 					OutputTokens:          deref(u.TotalOutputTokens),
 					OutputTokensReasoning: deref(u.TotalThoughtTokens),
+				}) {
+					return
 				}
 			}
 			if errEv := ev.GetDataError(); errEv != nil {
-				events <- &models.OutputErr{Err: "interaction error: " + deref(errEv.GetError().GetMessage())}
+				if !provider.Emit(ctx, events, &models.OutputErr{Err: "interaction error: " + deref(errEv.GetError().GetMessage())}) {
+					return
+				}
 			}
 		}
 
-		if err := s.Err(); err != nil {
-			events <- &models.OutputErr{Err: fmt.Sprintf("stream error: %v", err)}
+		if err := stream.Err(); err != nil {
+			provider.Emit(ctx, events, &models.OutputErr{Err: fmt.Sprintf("stream error: %v", err)})
 		}
 	}()
 
@@ -120,12 +144,17 @@ func textContent(text string) []interactions.Content {
 func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) {
 	for _, msg := range messages {
 		switch m := msg.(type) {
+		case *models.ContextId:
+			panic("ContextId must be expanded before calling Gemini API")
 		case *models.Summary:
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
 		case *models.UserPrompt:
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
 		case *models.AgentReasoning:
+			// Omitted: Gemini requires signed ThoughtStep blocks (cached in c.thoughts)
+			// rather than plain reasoning summary text.
 		case *models.AgentResponse:
+			// Gemini Interactions API requires history to begin with a user input step.
 			if len(steps) == 0 {
 				continue
 			}
@@ -167,14 +196,10 @@ func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) 
 
 func toTools(tools []*tool.Tool) (res []interactions.Tool) {
 	for _, t := range tools {
-		var params any
-		if err := json.Unmarshal(t.InputSchema, &params); err != nil {
-			panic(fmt.Sprintf("failed to unmarshal tool input schema for tool %s: %v", t.Name, err))
-		}
 		res = append(res, interactions.NewTool(interactions.Function{
 			Name:        new(t.Name),
 			Description: t.Description,
-			Parameters:  params,
+			Parameters:  provider.ParseToolSchemaMap(t),
 		}))
 	}
 	return res

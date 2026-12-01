@@ -1,0 +1,214 @@
+package a2aserver
+
+import (
+	"encoding/base64"
+	stdjson "encoding/json" // required for a2a-go v1 custom JSON marshalers
+	"fmt"
+	"mime"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+)
+
+const (
+	maxInlineRawBytes   = 1 << 20 // 1 MiB max inline UTF-8 raw part
+	maxRawPreviewBase64 = 2048
+)
+
+func parseOutputModes(outputModes []string) []string {
+	parsed := make([]string, 0, len(outputModes))
+	for _, m := range outputModes {
+		if mt, _, err := mime.ParseMediaType(m); err == nil {
+			parsed = append(parsed, mt)
+		}
+	}
+	if len(parsed) == 0 {
+		return []string{defaultOutputMimeType}
+	}
+	return parsed
+}
+
+func (e *AgentExecutor) negotiateOutputMode(accepted []string) (string, error) {
+	if len(accepted) == 0 {
+		return e.outputModes[0], nil
+	}
+
+	parsedAccepted := make([]string, 0, len(accepted))
+	for _, raw := range accepted {
+		mt, _, err := mime.ParseMediaType(raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid accepted output mode %q: %w", raw, a2a.ErrInvalidParams)
+		}
+		parsedAccepted = append(parsedAccepted, mt)
+	}
+
+	// Prefer the client's order when matching against our supported modes.
+	for _, want := range parsedAccepted {
+		for _, sup := range e.outputModes {
+			if mediaTypeMatches(want, sup) {
+				return sup, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("none of the accepted output modes %v are supported (supported: %v): %w", accepted, e.outputModes, a2a.ErrUnsupportedContentType)
+}
+
+func mediaTypeMatches(pattern, candidate string) bool {
+	if pattern == "*/*" || pattern == candidate {
+		return true
+	}
+	if prefix, ok := strings.CutSuffix(pattern, "/*"); ok {
+		return strings.HasPrefix(candidate, prefix+"/")
+	}
+	return false
+}
+
+func emitJSONArtifact(execCtx *a2asrv.ExecutorContext, text string, yield func(a2a.Event, error) bool) bool {
+	var payload any
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "" && stdjson.Valid([]byte(trimmed)) {
+		if err := stdjson.Unmarshal([]byte(trimmed), &payload); err != nil {
+			payload = map[string]any{"text": text}
+		}
+	} else {
+		payload = map[string]any{"text": text}
+	}
+	part := &a2a.Part{
+		Content:   a2a.Data{Value: payload},
+		MediaType: jsonOutputMimeType,
+	}
+	ev := a2a.NewArtifactEvent(execCtx, part)
+	ev.Artifact.Name = defaultArtifactName
+	ev.LastChunk = true
+	return yield(ev, nil)
+}
+
+func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
+	var sections []string
+
+	if len(execCtx.RelatedTasks) > 0 {
+		sections = append(sections, formatRelatedTasks(execCtx.RelatedTasks))
+	}
+
+	msgText, err := formatMessageParts(execCtx.Message.Parts)
+	if err != nil {
+		return "", err
+	}
+	if msgText != "" {
+		sections = append(sections, msgText)
+	}
+
+	if len(execCtx.Message.Metadata) > 0 {
+		if bs, err := stdjson.Marshal(execCtx.Message.Metadata); err == nil {
+			sections = append(sections, "[Message Metadata]\n"+string(bs))
+		}
+	}
+	if len(execCtx.Metadata) > 0 {
+		if bs, err := stdjson.Marshal(execCtx.Metadata); err == nil {
+			sections = append(sections, "[Request Metadata]\n"+string(bs))
+		}
+	}
+
+	if len(sections) == 0 {
+		return "", fmt.Errorf("message contains no usable content: %w", a2a.ErrInvalidParams)
+	}
+	return strings.Join(sections, "\n\n"), nil
+}
+
+func formatMessageParts(parts a2a.ContentParts) (string, error) {
+	var chunks []string
+	for i, p := range parts {
+		if p == nil {
+			continue
+		}
+		switch content := p.Content.(type) {
+		case a2a.Text:
+			chunks = append(chunks, string(content))
+		case a2a.Data:
+			bs, err := stdjson.MarshalIndent(content.Value, "", "  ")
+			if err != nil {
+				return "", fmt.Errorf("parts[%d]: failed to encode data part: %w", i, a2a.ErrInvalidParams)
+			}
+			chunks = append(chunks, formatAnnotatedBlock("Data", p.Filename, p.MediaType, string(bs)))
+		case a2a.URL:
+			chunks = append(chunks, formatAnnotatedBlock("URL", p.Filename, p.MediaType, string(content)))
+		case a2a.Raw:
+			chunks = append(chunks, formatRawPart(p.Filename, p.MediaType, []byte(content)))
+		default:
+			return "", fmt.Errorf("parts[%d]: unsupported content type %T: %w", i, p.Content, a2a.ErrInvalidParams)
+		}
+	}
+	return strings.Join(chunks, "\n\n"), nil
+}
+
+func formatAnnotatedBlock(kind, filename, mediaType, body string) string {
+	var attrs []string
+	if filename != "" {
+		attrs = append(attrs, "filename="+filename)
+	}
+	if mediaType != "" {
+		attrs = append(attrs, "mediaType="+mediaType)
+	}
+	header := "[" + kind + "]"
+	if len(attrs) > 0 {
+		header = fmt.Sprintf("[%s (%s)]", kind, strings.Join(attrs, ", "))
+	}
+	return header + "\n" + body
+}
+
+func formatRawPart(filename, mediaType string, raw []byte) string {
+	if isTextualMediaType(mediaType) && len(raw) <= maxInlineRawBytes && utf8.Valid(raw) {
+		return formatAnnotatedBlock("File", filename, mediaType, string(raw))
+	}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	if len(encoded) > maxRawPreviewBase64 {
+		encoded = encoded[:maxRawPreviewBase64] + "...(truncated)"
+	}
+	summary := fmt.Sprintf("binary payload (%d bytes, base64): %s", len(raw), encoded)
+	return formatAnnotatedBlock("Binary", filename, mediaType, summary)
+}
+
+func isTextualMediaType(mediaType string) bool {
+	if mediaType == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(mediaType)
+	if err != nil {
+		return false
+	}
+	if strings.HasPrefix(mt, "text/") {
+		return true
+	}
+	switch mt {
+	case "application/json", "application/xml", "application/yaml", "application/x-yaml", "application/javascript":
+		return true
+	}
+	return false
+}
+
+func formatRelatedTasks(tasks []*a2a.Task) string {
+	var sb strings.Builder
+	sb.WriteString("[Referenced Tasks]")
+	for _, t := range tasks {
+		if t == nil {
+			continue
+		}
+		fmt.Fprintf(&sb, "\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State)
+		if t.Status.Message != nil {
+			if txt, err := formatMessageParts(t.Status.Message.Parts); err == nil && txt != "" {
+				fmt.Fprintf(&sb, "\n  Status message: %s", txt)
+			}
+		}
+		for _, art := range t.Artifacts {
+			if art == nil {
+				continue
+			}
+			if txt, err := formatMessageParts(art.Parts); err == nil && txt != "" {
+				fmt.Fprintf(&sb, "\n  Artifact %s (%s): %s", art.ID, art.Name, txt)
+			}
+		}
+	}
+	return sb.String()
+}

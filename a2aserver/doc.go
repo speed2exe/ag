@@ -1,0 +1,18 @@
+// Package a2aserver exposes an ag app.Runtime as an A2A (Agent2Agent) protocol
+// server supporting JSON-RPC, HTTP+JSON REST, optional gRPC, and optional v0.3
+// compatibility endpoints.
+//
+// Files are organized by concern:
+//   - server.go: Server lifecycle, HTTP/gRPC wiring, and route path constants.
+//   - executor.go: AgentExecutor bridging A2A tasks to core.GenerateStream.
+//   - prompt.go: MIME output negotiation and A2A message/part prompt formatting.
+//   - card.go: Public and extended AgentCard construction and merging.
+//   - auth.go: Optional Bearer token and API key authentication interceptor.
+//   - input_required.go: a2a_request_input tool for TASK_STATE_INPUT_REQUIRED.
+//   - task_store.go, push_store.go, context_store.go, store_io.go: Disk-backed
+//     atomic JSON stores for tasks, push configs, and A2A-to-ag context maps.
+//
+// JSON encoding note: a2a-go types implement encoding/json v1 custom marshalers
+// and must be serialized with stdlib encoding/json (aliased as stdjson), while
+// internal ag maps/structs use encoding/json/v2.
+package a2aserver

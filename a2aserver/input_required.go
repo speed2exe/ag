@@ -10,7 +10,6 @@ import (
 	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/util"
 )
 
 type inputRequestKey struct{}
@@ -53,7 +52,7 @@ func (r *inputRequest) get() (bool, string, map[string]any) {
 // explicitly transition the active A2A task into TASK_STATE_INPUT_REQUIRED
 // when additional user input or clarification is needed to continue.
 func RequestInputTool() *tool.Tool {
-	return util.NewJSONTool(
+	return tool.NewJSONTool(
 		consts.A2ARequestInputToolName,
 		"Request follow-up input from the A2A client and pause the current task in TASK_STATE_INPUT_REQUIRED state. "+
 			"Use this when you cannot complete the request without clarification, confirmation, or missing information from the caller. "+

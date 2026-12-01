@@ -47,7 +47,7 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 	tableValue := table.Value()
 	for _, ancestor := range ancestors {
 		if same, applicable := tableValue.SameObject(ancestor); applicable && same {
-			return nil, fmt.Errorf("Lua tool arguments cannot contain cyclic tables")
+			return nil, fmt.Errorf("Lua return values cannot contain cyclic tables")
 		}
 	}
 	ancestors = append(ancestors, tableValue)
@@ -75,7 +75,7 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 			number, _ := key.AsNumber()
 			idx, ok := luaTableIndex(number)
 			if !ok {
-				return nil, fmt.Errorf("Lua tool argument table keys must be strings or positive integer indices")
+				return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
 			}
 			converted, err := luaValueToJSON(value, ancestors, depth+1)
 			if err != nil {
@@ -83,7 +83,7 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 			}
 			array[idx] = converted
 		default:
-			return nil, fmt.Errorf("Lua tool argument table keys must be strings or positive integer indices")
+			return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
 		}
 		previous = key
 	}
@@ -91,8 +91,8 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 }
 
 func luaValueToJSON(value lua.Value, ancestors []lua.Value, depth int) (any, error) {
-	if depth > 64 {
-		return nil, fmt.Errorf("Lua tool arguments exceed maximum nesting depth")
+	if depth > luaMaxTableDepth {
+		return nil, fmt.Errorf("Lua return values exceed maximum nesting depth")
 	}
 	switch value.Kind() {
 	case lua.NilKind:
@@ -103,7 +103,7 @@ func luaValueToJSON(value lua.Value, ancestors []lua.Value, depth int) (any, err
 	case lua.NumberKind:
 		result, _ := value.AsNumber()
 		if math.IsNaN(result) || math.IsInf(result, 0) {
-			return nil, fmt.Errorf("Lua tool arguments cannot contain non-finite numbers")
+			return nil, fmt.Errorf("Lua return values cannot contain non-finite numbers")
 		}
 		return result, nil
 	case lua.StringKind:
@@ -113,6 +113,6 @@ func luaValueToJSON(value lua.Value, ancestors []lua.Value, depth int) (any, err
 		table, _ := value.AsTable()
 		return luaTableToJSON(table, ancestors, depth)
 	default:
-		return nil, fmt.Errorf("Lua tool arguments cannot contain %s values", value.Kind())
+		return nil, fmt.Errorf("Lua return values cannot contain %s values", value.Kind())
 	}
 }

@@ -1,3 +1,5 @@
+// Package builtin provides the built-in tools registered with the agent
+// runtime: bash, agent (isolated subagent), lua (cgo + pure-Go), and compact.
 package builtin
 
 import (
@@ -7,9 +9,9 @@ import (
 
 	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/core"
-	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
+	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/a2a"
@@ -17,12 +19,18 @@ import (
 	"github.com/speed2exe/ag/util"
 )
 
+// Agent returns the built-in subagent delegation tool.
+// Each invocation shallow-copies the parent state.State with allow-listed
+// tools and skills so subagents cannot mutate the parent's state.
 func Agent() *tool.Tool {
-	return util.NewJSONTool(
+	return tool.NewJSONTool(
 		consts.AgentToolName,
 		"Delegate task to an subagent that DOES NOT have context of the parent agent, and can only use the tools and skills provided.",
 		func(ctx context.Context, input *models.AgentInput) (*models.AgentOutput, error) {
 			st := state.GetState(ctx)
+			if st == nil {
+				return nil, fmt.Errorf("agent state missing from context")
+			}
 			st.Printer.Indent()
 			defer st.Printer.UnIndent()
 
@@ -64,8 +72,8 @@ func Agent() *tool.Tool {
 				}
 			}
 
-			nextCtxId, eventStream := core.GenerateStream(subCtx, st.Llm, util.ToolSortedListFromMap(subTools), instructions, "", input.Prompts)
-			eventPrinter := llm.NewEventPrinter(st.Printer)
+			nextCtxId, eventStream := core.GenerateStream(subCtx, st.Llm, tool.SortedListFromMap(subTools), instructions, "", input.Prompts)
+			eventPrinter := render.NewEventPrinter(st.Printer)
 			var textBuf strings.Builder
 			var lastText string
 			var lastErr *models.OutputErr

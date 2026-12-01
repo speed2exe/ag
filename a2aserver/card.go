@@ -157,6 +157,13 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 	return ifaces
 }
 
+func normalizeWildcardHost(host string) string {
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return "127.0.0.1"
+	}
+	return host
+}
+
 func defaultHTTPURL(listenAddr string) string {
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
@@ -165,10 +172,7 @@ func defaultHTTPURL(listenAddr string) string {
 		}
 		return "http://127.0.0.1:8080"
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return fmt.Sprintf("http://%s", net.JoinHostPort(host, port))
+	return fmt.Sprintf("http://%s", net.JoinHostPort(normalizeWildcardHost(host), port))
 }
 
 func defaultGRPCURL(listenAddr string) string {
@@ -176,10 +180,7 @@ func defaultGRPCURL(listenAddr string) string {
 	if err != nil {
 		return strings.TrimSpace(listenAddr)
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port)
+	return net.JoinHostPort(normalizeWildcardHost(host), port)
 }
 
 func loadCardFile(path string) (*a2a.AgentCard, error) {

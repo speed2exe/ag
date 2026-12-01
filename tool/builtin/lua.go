@@ -9,14 +9,21 @@ import (
 	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/util"
 )
 
+// luaMaxTableDepth bounds recursive Lua-table-to-JSON conversion in both the
+// CGo (lua_cgo.go) and pure-Go (lua_nocgo.go) implementations.
+const luaMaxTableDepth = 64
+
+// Lua returns the built-in Lua script execution tool.
+// Backed by C Lua via pkg-config when CGo is enabled (lua_cgo.go) and by
+// github.com/mmcdole/lunar when CGO_ENABLED=0 (lua_nocgo.go).
 func Lua() *tool.Tool {
-	return util.NewJSONTool(
+	return tool.NewJSONTool(
 		consts.LuaToolName,
 		`Executes Lua scripts and returns stdout, stderr, and the script's return value; multiple returned values are returned as an array.`,
 		func(_ context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+			// Reject NUL bytes in both CGo and !cgo modes for parity; C.CString in lua_cgo.go requires NUL-free names.
 			if strings.IndexByte(input.Name, 0) >= 0 {
 				return nil, fmt.Errorf("Lua script name contains a NUL byte")
 			}
@@ -46,7 +53,7 @@ func luaTableIndex(number float64) (int, bool) {
 
 func finalizeLuaTable(object map[string]any, array map[int]any) (any, error) {
 	if len(object) > 0 && len(array) > 0 {
-		return nil, fmt.Errorf("Lua tool argument tables cannot mix object and array keys")
+		return nil, fmt.Errorf("Lua return value tables cannot mix object and array keys")
 	}
 	if len(array) == 0 {
 		return object, nil
@@ -55,7 +62,7 @@ func finalizeLuaTable(object map[string]any, array map[int]any) (any, error) {
 	for i := range values {
 		value, ok := array[i+1]
 		if !ok {
-			return nil, fmt.Errorf("Lua tool argument arrays must use contiguous integer keys starting at 1")
+			return nil, fmt.Errorf("Lua return value arrays must use contiguous integer keys starting at 1")
 		}
 		values[i] = value
 	}

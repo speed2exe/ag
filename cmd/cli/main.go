@@ -1,3 +1,4 @@
+// Command cli runs the interactive or piped ag coding agent CLI.
 package main
 
 import (
@@ -12,12 +13,11 @@ import (
 
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/core"
-	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/readline"
+	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
-	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/util"
 )
 
@@ -35,7 +35,7 @@ func main() {
 func mainErr(ctx context.Context, p *printer.Printer) error {
 	settings, err := setting.Init()
 	if err != nil {
-		return fmt.Errorf("failed to parse arguments: %w. \nUse -h/--help for usage", err)
+		return fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
 	}
 
 	rt, ctx, err := app.Init(ctx, p, settings)
@@ -44,22 +44,20 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	}
 	defer rt.Close()
 
-	eventPrinter := llm.NewEventPrinter(p)
+	eventPrinter := render.NewEventPrinter(p)
 	if setting.StdinIsTerm {
-		runInteractive(ctx, p, eventPrinter, settings, rt.Model, rt.Tools, rt.Instructions)
+		runInteractive(ctx, p, eventPrinter, rt)
 	} else {
-		processPrompt(ctx, p, eventPrinter, rt.Model, rt.Tools, rt.Instructions, settings.ContextId, settings.UserInput)
+		processPrompt(ctx, p, eventPrinter, rt, settings.ContextId, settings.UserInput)
 	}
 	return nil
 }
 
-func runInteractive(
-	ctx context.Context, p *printer.Printer, eventPrinter *llm.EventPrinter, settings *setting.Settings,
-	model llm.Model, tools []*tool.Tool, instructions []string,
-) {
+func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *render.EventPrinter, rt *app.Runtime) {
+	settings := rt.Settings
 	ctxId := settings.ContextId
 
-	// Handle session key.
+	// Restore and persist session-key -> context-ID mapping when enabled.
 	if settings.SessionKey != "" {
 		ctxIdBySessionKey := map[string]string{}
 		if loadJSONFile(settings.SessionPath, "session key", &ctxIdBySessionKey) {
@@ -75,7 +73,7 @@ func runInteractive(
 		}()
 	}
 
-	// Load history prompts.
+	// Restore and persist interactive prompt history.
 	var historyPrompts []string
 	if loadJSONFile(settings.HistoryFilePath, "history", &historyPrompts) {
 		for _, prompt := range historyPrompts {
@@ -90,22 +88,27 @@ func runInteractive(
 	}()
 
 	for {
-		p.Flush() // flush before blocking for userPrompt to ensure all output is printed
+		p.Flush() // flush before blocking for user input to ensure all output is visible
 		userPrompt, err := getUserPrompt()
-		if errors.Is(err, io.EOF) {
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				p.Print(printer.ColorRed, err.Error(), "\n", printer.Reset)
+			}
 			return
 		}
 		historyPrompts = append(historyPrompts, userPrompt)
 		readline.AddHistory(userPrompt)
 
-		ctxId = processPrompt(ctx, p, eventPrinter, model, tools, instructions, ctxId, userPrompt)
+		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt)
 	}
 }
 
 func loadJSONFile(path, label string, dst any) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		log.Warnf("failed to read %s file %s: %v", label, path, err)
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("failed to read %s file %s: %v", label, path, err)
+		}
 		return false
 	}
 	if err := json.Unmarshal(data, dst); err != nil {
@@ -121,7 +124,7 @@ func saveJSONFile(path, label string, src any) {
 		log.Errorf("failed to marshal %s file %s: %v", label, path, err)
 		return
 	}
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	if err := os.WriteFile(path, data, 0o644); err != nil {
 		log.Errorf("failed to write %s file %s: %v", label, path, err)
 	}
 }
@@ -129,18 +132,16 @@ func saveJSONFile(path, label string, src any) {
 func processPrompt(
 	ctx context.Context,
 	p *printer.Printer,
-	eventPrinter *llm.EventPrinter,
-	model llm.Model,
-	tools []*tool.Tool,
-	instructions []string,
+	eventPrinter *render.EventPrinter,
+	rt *app.Runtime,
 	contextId string,
 	userPrompt string,
 ) string {
-	// Handle user interrupt (Ctrl+C).
+	// Cancel only the active turn on Ctrl+C without exiting the REPL.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
 
-	nextCtxId, eventStream := core.GenerateStream(ctx, model, tools, instructions, contextId, userPrompt)
+	nextCtxId, eventStream := core.GenerateStream(ctx, rt.Model, rt.Tools, rt.Instructions, contextId, userPrompt)
 	util.StreamActions(eventStream, eventPrinter.Print)
 	eventPrinter.FinishCurrentOutput()
 	p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)

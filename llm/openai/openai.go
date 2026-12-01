@@ -1,25 +1,27 @@
+// Package openai implements llm.Model using the OpenAI Responses API.
 package openai
 
 import (
 	"context"
-	"encoding/json/v2"
 	"fmt"
-	"strings"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/param"
 	"github.com/openai/openai-go/responses"
+	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 )
 
+// Client implements llm.Model backed by the OpenAI Responses streaming API.
 type Client struct {
 	client openai.Client
 	model  string
 }
 
+// New creates a new OpenAI Client from s.
 func New(s *setting.Settings) *Client {
 	var opts []option.RequestOption
 	if s.OpenAIApiKey != "" {
@@ -34,6 +36,7 @@ func New(s *setting.Settings) *Client {
 	}
 }
 
+// GenerateStream streams an OpenAI Responses API generation as models.Event values.
 func (c *Client) GenerateStream(
 	ctx context.Context,
 	instructions []string,
@@ -42,34 +45,35 @@ func (c *Client) GenerateStream(
 ) <-chan models.Event {
 	stream := c.client.Responses.NewStreaming(ctx, responses.ResponseNewParams{
 		Model:        openai.ResponsesModel(c.model),
-		Instructions: param.NewOpt(strings.Join(instructions, "\n\n")),
+		Instructions: param.NewOpt(provider.JoinInstructions(instructions)),
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: toResponsesInput(messages),
 		},
 		Tools: toResponsesTools(tools),
 	})
 
-	events := make(chan models.Event, 64)
+	events := make(chan models.Event, provider.StreamBufferSize)
 	go func() {
 		defer close(events)
 		defer stream.Close()
 
 		for stream.Next() {
 			ev := stream.Current()
+			var out models.Event
 			switch ev.Type {
 			case "response.output_text.delta":
-				events <- &models.OutputText{Text: ev.Delta.OfString}
+				out = &models.OutputText{Text: ev.Delta.OfString}
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-				events <- &models.OutputReasoning{Reasoning: ev.Delta.OfString}
+				out = &models.OutputReasoning{Reasoning: ev.Delta.OfString}
 			case "response.output_item.added":
 				if ev.Item.Type == "function_call" {
-					events <- &models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name}
+					out = &models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name}
 				}
 			case "response.function_call_arguments.delta":
-				events <- &models.OutputFnArgs{Args: ev.Delta.OfString}
+				out = &models.OutputFnArgs{Args: ev.Delta.OfString}
 			case "response.completed":
 				usage := ev.Response.Usage
-				events <- &models.TokenUsage{
+				out = &models.TokenUsage{
 					InputTokens:           int(usage.InputTokens),
 					InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
 					OutputTokens:          int(usage.OutputTokens),
@@ -77,12 +81,15 @@ func (c *Client) GenerateStream(
 				}
 			case "error":
 				e := ev.AsError()
-				events <- &models.OutputErr{Err: fmt.Sprintf("response error: %s", e.Message)}
+				out = &models.OutputErr{Err: fmt.Sprintf("response error: %s", e.Message)}
+			}
+			if out != nil && !provider.Emit(ctx, events, out) {
+				return
 			}
 		}
 
 		if err := stream.Err(); err != nil {
-			events <- &models.OutputErr{Err: fmt.Sprintf("stream error: %v", err)}
+			provider.Emit(ctx, events, &models.OutputErr{Err: fmt.Sprintf("stream error: %v", err)})
 		}
 	}()
 
@@ -106,7 +113,7 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 	for _, msg := range messages {
 		switch m := msg.(type) {
 		case *models.ContextId:
-			panic("ContextId should not be in messages")
+			panic("ContextId must be expanded before calling OpenAI API")
 		case *models.Summary:
 			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, m.Text))
 		case *models.UserPrompt:
@@ -157,23 +164,18 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 }
 
 func toResponsesTools(tools []*tool.Tool) []responses.ToolUnionParam {
-	openAiTools := make([]responses.ToolUnionParam, 0, len(tools))
+	result := make([]responses.ToolUnionParam, 0, len(tools))
 	for _, t := range tools {
-		var params map[string]any
-		if err := json.Unmarshal(t.InputSchema, &params); err != nil {
-			panic(fmt.Sprintf("failed to unmarshal tool input schema for tool %s: %v", t.Name, err))
-		}
-
 		fn := responses.ToolUnionParam{
 			OfFunction: &responses.FunctionToolParam{
 				Name:       t.Name,
-				Parameters: params,
+				Parameters: provider.ParseToolSchemaMap(t),
 			},
 		}
 		if t.Description != nil {
 			fn.OfFunction.Description = param.NewOpt(*t.Description)
 		}
-		openAiTools = append(openAiTools, fn)
+		result = append(result, fn)
 	}
-	return openAiTools
+	return result
 }

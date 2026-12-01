@@ -255,8 +255,8 @@ func readLuaJSONValue(
 	seen map[unsafe.Pointer]bool,
 	depth int,
 ) (any, error) {
-	if depth > 64 {
-		return nil, fmt.Errorf("Lua tool arguments exceed maximum nesting depth")
+	if depth > luaMaxTableDepth {
+		return nil, fmt.Errorf("Lua return values exceed maximum nesting depth")
 	}
 	switch C.lua_type(state, index) {
 	case C.LUA_TNIL:
@@ -266,7 +266,7 @@ func readLuaJSONValue(
 	case C.LUA_TNUMBER:
 		number := float64(C.ag_lua_tonumber(state, index))
 		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return nil, fmt.Errorf("Lua tool arguments cannot contain non-finite numbers")
+			return nil, fmt.Errorf("Lua return values cannot contain non-finite numbers")
 		}
 		return number, nil
 	case C.LUA_TSTRING:
@@ -277,7 +277,7 @@ func readLuaJSONValue(
 		absoluteIndex := C.lua_absindex(state, index)
 		pointer := C.lua_topointer(state, absoluteIndex)
 		if seen[pointer] {
-			return nil, fmt.Errorf("Lua tool arguments cannot contain cyclic tables")
+			return nil, fmt.Errorf("Lua return values cannot contain cyclic tables")
 		}
 		seen[pointer] = true
 		defer delete(seen, pointer)
@@ -300,7 +300,7 @@ func readLuaJSONValue(
 				idx, ok := luaTableIndex(float64(C.ag_lua_tonumber(state, -2)))
 				if !ok {
 					C.ag_lua_pop(state, 2)
-					return nil, fmt.Errorf("Lua tool argument table keys must be strings or positive integer indices")
+					return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
 				}
 				value, err := readLuaJSONValue(state, -1, seen, depth+1)
 				if err != nil {
@@ -310,12 +310,12 @@ func readLuaJSONValue(
 				array[idx] = value
 			default:
 				C.ag_lua_pop(state, 2)
-				return nil, fmt.Errorf("Lua tool argument table keys must be strings or positive integer indices")
+				return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
 			}
 			C.ag_lua_pop(state, 1)
 		}
 		return finalizeLuaTable(object, array)
 	default:
-		return nil, fmt.Errorf("Lua tool arguments cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
+		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
 	}
 }

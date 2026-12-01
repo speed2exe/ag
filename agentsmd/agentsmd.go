@@ -4,11 +4,11 @@
 // project-level context and instructions to AI coding agents — environment
 // tips, test commands, coding conventions, etc.
 //
-// Discovery walks from the working directory up to the git root (or the
-// filesystem root if no git root is found), collecting every AGENTS.md found
-// along the way. Files are returned outermost-first so that closer (more
-// specific) files appear later and take implicit precedence when all content
-// is concatenated into the system prompt.
+// Discovery walks from the working directory up to the nearest .git root
+// (falling back to only the starting directory if no .git root is found),
+// collecting every AGENTS.md found along the way. Files are returned
+// outermost-first so closer (more specific) files appear later and take
+// implicit precedence when concatenated into the system prompt.
 package agentsmd
 
 import (
@@ -22,7 +22,8 @@ import (
 const filename = "AGENTS.md"
 
 // Load discovers and concatenates all AGENTS.md files reachable from dir,
-// walking up to the git root. Returns an empty string when none are found.
+// walking up to the nearest .git root. If log is non-nil, it is called for
+// each loaded file. Returns an empty string when none are found.
 func Load(log func(msg string), dir string) string {
 	var sections []string
 	for _, d := range collectDirs(dir) {
@@ -30,8 +31,14 @@ func Load(log func(msg string), dir string) string {
 		if err != nil {
 			continue
 		}
-		log(fmt.Sprintf("loaded %s from %s\n", filename, d))
-		sections = append(sections, strings.TrimSpace(string(content)))
+		trimmed := strings.TrimSpace(string(content))
+		if trimmed == "" {
+			continue
+		}
+		if log != nil {
+			log(fmt.Sprintf("loaded %s from %s\n", filename, d))
+		}
+		sections = append(sections, trimmed)
 	}
 	if len(sections) == 0 {
 		return ""
@@ -57,7 +64,7 @@ func collectDirs(dir string) []string {
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			// filesystem root — no git root found, use only the starting dir
+			// Filesystem root — no git root found, use only the starting dir.
 			return []string{abs}
 		}
 		current = parent

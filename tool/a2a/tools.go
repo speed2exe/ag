@@ -11,9 +11,9 @@ import (
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/util"
 )
 
+// ToolPrefix is prepended to every outbound A2A client tool name.
 const ToolPrefix = "a2a_"
 
 type agentRef struct {
@@ -174,7 +174,7 @@ func newTool[In interface{ agentURL() string }, Out any](
 	name, desc string,
 	fn func(context.Context, *a2aclient.Client, *In) (*Out, error),
 ) *tool.Tool {
-	return util.NewJSONTool(name, desc, func(ctx context.Context, in *In) (*Out, error) {
+	return tool.NewJSONTool(name, desc, func(ctx context.Context, in *In) (*Out, error) {
 		client, err := c.resolveClient((*in).agentURL())
 		if err != nil {
 			return nil, err

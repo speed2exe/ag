@@ -1,9 +1,12 @@
+// Package a2a discovers remote Agent2Agent (A2A) servers, manages protocol
+// clients (JSON-RPC, HTTP+JSON, gRPC, and v0.3 fallback), and exposes A2A
+// operations as a2a_-prefixed agent tools.
 package a2a
 
 import (
 	"context"
 	"crypto/tls"
-	stdjson "encoding/json"
+	stdjson "encoding/json" // required for a2a-go v1 custom JSON unmarshalers
 	"encoding/json/v2"
 	"errors"
 	"fmt"
