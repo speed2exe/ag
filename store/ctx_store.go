@@ -28,6 +28,7 @@ const (
 	suffixAgentResponse  = "agent_response"
 	suffixTools          = "tools"
 	suffixError          = "error"
+	suffixSystemReminder = "system_reminder"
 )
 
 // CtxStore reads and writes conversation contexts in a root directory on disk.
@@ -154,6 +155,8 @@ func messageSuffix(msg models.Message) string {
 		return suffixTools
 	case *models.OutputErr:
 		return suffixError
+	case *models.SystemReminder:
+		return suffixSystemReminder
 	default:
 		panic(fmt.Sprintf("unsupported message type: %T", msg))
 	}
@@ -173,6 +176,8 @@ func newMessageForSuffix(suffix string) (models.Message, error) {
 		return &models.ToolCalls{}, nil
 	case suffixError:
 		return &models.OutputErr{}, nil
+	case suffixSystemReminder:
+		return &models.SystemReminder{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported message file suffix: %q", suffix)
 	}

@@ -58,7 +58,7 @@ type Settings struct {
 	HistoryFilePath             string
 	HistoryMaxCount             int
 	MaxMessagesBeforeUserPrompt int
-	MaxMessagesAfterUserPrompt  int
+	MaxStepsAfterUserPrompt     int
 
 	// Piped stdin prompt populated in ModeCLI when StdinIsTerm is false.
 	UserInput string
@@ -118,7 +118,7 @@ func defaultSettings() Settings {
 		HistoryFilePath:             filepath.Join(homeDir, ".ag", "history.json"),
 		HistoryMaxCount:             128,
 		MaxMessagesBeforeUserPrompt: 32,
-		MaxMessagesAfterUserPrompt:  64,
+		MaxStepsAfterUserPrompt:     32,
 
 		A2aServerAddr:         ":8080",
 		A2aServerDataDir:      filepath.Join(homeDir, ".ag", "a2a"),

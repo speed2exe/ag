@@ -276,7 +276,7 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | `--context-dir` | `AG_CONTEXT_DIR` | `~/.ag/contexts` | Directory for persisted conversation contexts |
 | `--context-ttl` | `AG_CONTEXT_TTL` | `168h0m0s` (7d) | Auto-delete contexts older than this duration |
 | `--max-messages-before-user-prompt` | `AG_MAX_MESSAGES_BEFORE_USER_PROMPT` | `32` | Summarize history before a new user turn once exceeded |
-| `--max-messages-after-user-prompt` | `AG_MAX_MESSAGES_AFTER_USER_PROMPT` | `64` | Summarize history mid-turn (tool loops) once exceeded |
+| `--max-steps-after-user-prompt` | `AG_MAX_STEPS_AFTER_USER_PROMPT` | `32` | Maximum agent loop steps mid-turn before forcing a progress checkpoint summary (`<= 0` disables) |
 | `--logging-enabled` | `AG_LOGGING_ENABLED` | `false` | Enable debug logging to file |
 | `--log-path` | `AG_LOG_PATH` | `./ag.log` | Path for log file when logging is enabled |
 

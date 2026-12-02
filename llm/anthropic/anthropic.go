@@ -117,6 +117,8 @@ func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 			res = append(res, textMessage(anthropic.MessageParamRoleUser, m.Text))
 		case *models.UserPrompt:
 			res = append(res, textMessage(anthropic.MessageParamRoleUser, m.Text))
+		case *models.SystemReminder:
+			res = append(res, textMessage(anthropic.MessageParamRoleUser, m.Text))
 		case *models.AgentReasoning:
 			// Omitted: plain reasoning text lacks Anthropic thinking signatures.
 		case *models.AgentResponse:

@@ -53,17 +53,19 @@ func (r *compactRequest) take() (bool, string) {
 	return true, instructions
 }
 
-// maybeCompactMessages compacts or summarizes messages when requested by the
-// compact tool or when the message count exceeds MaxMessagesAfterUserPrompt.
-// It returns ok=false only if ctx was cancelled.
+// maybeCompactMessages compacts or checkpoints messages when requested by the
+// compact tool or when completed loop steps reach MaxStepsAfterUserPrompt.
+// It returns compacted=true if messages were replaced, and ok=false only if
+// ctx was cancelled.
 func maybeCompactMessages(
 	ctx context.Context,
 	st *state.State,
 	model llm.Model,
 	compactReq *compactRequest,
 	messages []models.Message,
+	completedSteps int,
 	events chan<- models.Event,
-) ([]models.Message, bool) {
+) ([]models.Message, bool, bool) {
 	var (
 		next   []models.Message
 		err    error
@@ -72,24 +74,24 @@ func maybeCompactMessages(
 	if requested, compactInstructions := compactReq.take(); requested {
 		action = "compact"
 		next, err = compactMessages(ctx, model, messages, compactInstructions, events)
-	} else if len(messages) > st.Settings.MaxMessagesAfterUserPrompt {
+	} else if maxSteps := st.Settings.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
 		action = "summarize"
 		next, err = summarizeMessagesAfterUserPrompt(ctx, model, messages, events)
 	} else {
-		return messages, true
+		return messages, false, true
 	}
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return messages, false
+			return messages, false, false
 		}
 		st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to %s messages: %v\n", action, err), printer.Reset)
-		return messages, true
+		return messages, false, true
 	}
 
 	events <- &models.Compacted{Messages: slices.Clone(next)}
 	events <- &models.Spin{}
-	return next, true
+	return next, true, true
 }
 
 func summarizeMessagesAfterUserPrompt(

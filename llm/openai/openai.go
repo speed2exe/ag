@@ -118,6 +118,8 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, m.Text))
 		case *models.UserPrompt:
 			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, m.Text))
+		case *models.SystemReminder:
+			input = append(input, easyMsgString(responses.EasyInputMessageRoleDeveloper, m.Text))
 		case *models.AgentReasoning:
 			input = append(input, responses.ResponseInputItemUnionParam{
 				OfReasoning: &responses.ResponseReasoningItemParam{

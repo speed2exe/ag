@@ -150,6 +150,8 @@ func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) 
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
 		case *models.UserPrompt:
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
+		case *models.SystemReminder:
+			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
 		case *models.AgentReasoning:
 			// Omitted: Gemini requires signed ThoughtStep blocks (cached in c.thoughts)
 			// rather than plain reasoning summary text.

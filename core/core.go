@@ -114,17 +114,24 @@ func runToolLoop(
 	events := make(chan models.Event, 1)
 	go func() {
 		defer close(events)
+		maxSteps := st.Settings.MaxStepsAfterUserPrompt
+		step := 0
 		for {
 			if ctx.Err() != nil {
 				return
 			}
 
-			var ok bool
-			if messages, ok = maybeCompactMessages(ctx, st, model, compactReq, messages, events); !ok {
+			var compacted, ok bool
+			if messages, compacted, ok = maybeCompactMessages(ctx, st, model, compactReq, messages, step, events); !ok {
 				return
 			}
+			if compacted {
+				step = 0
+			}
 
-			curEvents := util.FeedChan(model.GenerateStream(ctx, instructions, tools, messages), events)
+			step++
+			callMessages := appendStepReminder(messages, step, maxSteps)
+			curEvents := util.FeedChan(model.GenerateStream(ctx, instructions, tools, callMessages), events)
 			extractor := &toolCallExtractor{toolCalls: &models.ToolCalls{}}
 			output := &outputAccumulator{}
 			util.StreamActions(curEvents, extractor.extract, output.collect)
@@ -150,6 +157,36 @@ func runToolLoop(
 	}()
 
 	return events
+}
+
+// appendStepReminder returns a copy of messages with an ephemeral
+// SystemReminder appended at the tail so the agent knows its current step and
+// checkpoint budget without mutating the cached prompt prefix or persisted
+// conversation history.
+func appendStepReminder(messages []models.Message, step, maxSteps int) []models.Message {
+	out := make([]models.Message, len(messages)+1)
+	copy(out, messages)
+	out[len(messages)] = &models.SystemReminder{Text: formatStepReminder(step, maxSteps)}
+	return out
+}
+
+func formatStepReminder(step, maxSteps int) string {
+	if maxSteps <= 0 {
+		return fmt.Sprintf("<system-reminder>Agent loop step %d.</system-reminder>", step)
+	}
+	remaining := maxSteps - step
+	switch {
+	case remaining <= 1:
+		return fmt.Sprintf(
+			"<system-reminder>You MUST call `compact` right now.</system-reminder>",
+			step, maxSteps,
+		)
+	default:
+		return fmt.Sprintf(
+			"<system-reminder>Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create progress checkpoint now.</system-reminder>",
+			step, maxSteps, remaining,
+		)
+	}
 }
 
 func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) string {

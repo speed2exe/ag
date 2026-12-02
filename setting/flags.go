@@ -53,8 +53,8 @@ func (s *Settings) commonFlagDefs() []flagDef {
 			"comma-separated list of a2a urls. See: https://a2a-protocol.org/latest/"),
 		intFlag(&s.MaxMessagesBeforeUserPrompt, "max-messages-before-user-prompt", "AG_MAX_MESSAGES_BEFORE_USER_PROMPT",
 			"Maximum number of messages to keep before the last user prompt, older messages will be summarized and replaced with a summary message"),
-		intFlag(&s.MaxMessagesAfterUserPrompt, "max-messages-after-user-prompt", "AG_MAX_MESSAGES_AFTER_USER_PROMPT",
-			"Maximum number of messages to keep after the last user prompt, older messages will be summarized and replaced with a summary message"),
+		intFlag(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt", "AG_MAX_STEPS_AFTER_USER_PROMPT",
+			"Maximum number of agent loop steps after the last user prompt before forcing a progress checkpoint summary (<= 0 disables automatic checkpointing)"),
 		valueFlag("llm-provider", "", "AG_LLM_PROVIDER",
 			"LLM provider to use, e.g. 'anthropic', 'openai', or 'gemini'", "", true,
 			func(v string) error {
