@@ -48,7 +48,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	if setting.StdinIsTerm {
 		runInteractive(ctx, p, eventPrinter, rt)
 	} else {
-		processPrompt(ctx, p, eventPrinter, rt, settings.ContextId, settings.UserInput)
+		processPrompt(ctx, p, eventPrinter, rt, settings.ContextId, settings.UserInput, false)
 	}
 	return nil
 }
@@ -99,7 +99,7 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 		historyPrompts = append(historyPrompts, userPrompt)
 		readline.AddHistory(userPrompt)
 
-		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt)
+		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt, settings.BellOnDone)
 	}
 }
 
@@ -136,15 +136,26 @@ func processPrompt(
 	rt *app.Runtime,
 	contextId string,
 	userPrompt string,
+	notifyWhenUnfocused bool,
 ) string {
 	// Cancel only the active turn on Ctrl+C without exiting the REPL.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
 
+	var focus *focusTracker
+	if notifyWhenUnfocused {
+		focus = startFocusTracker(p)
+		defer focus.Stop()
+	}
+
 	nextCtxId, eventStream := core.GenerateStream(ctx, rt.Model, rt.Tools, rt.Instructions, contextId, userPrompt)
 	util.StreamActions(eventStream, eventPrinter.Print)
 	eventPrinter.FinishCurrentOutput()
 	p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
+	if focus != nil && !focus.Stop() && ctx.Err() == nil {
+		p.Print(printer.Bell)
+		p.Flush()
+	}
 	return nextCtxId
 }
 

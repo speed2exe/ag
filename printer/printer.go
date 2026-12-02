@@ -134,4 +134,8 @@ const (
 
 	ClearLine = "\033[2K"
 	Up1Line   = "\033[1A"
+
+	Bell                  = "\a"
+	EnableFocusReporting  = "\033[?1004h"
+	DisableFocusReporting = "\033[?1004l"
 )

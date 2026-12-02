@@ -57,6 +57,7 @@ type Settings struct {
 	ContextTtl                  time.Duration
 	HistoryFilePath             string
 	HistoryMaxCount             int
+	BellOnDone                  bool
 	MaxMessagesBeforeUserPrompt int
 	MaxStepsAfterUserPrompt     int
 
@@ -117,6 +118,7 @@ func defaultSettings() Settings {
 		ContextTtl:                  7 * 24 * time.Hour,
 		HistoryFilePath:             filepath.Join(homeDir, ".ag", "history.json"),
 		HistoryMaxCount:             128,
+		BellOnDone:                  true,
 		MaxMessagesBeforeUserPrompt: 32,
 		MaxStepsAfterUserPrompt:     32,
 

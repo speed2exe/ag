@@ -97,6 +97,8 @@ func (s *Settings) cliFlagDefs() []flagDef {
 			"Path to a JSON file storing historical user input"),
 		intFlag(&s.HistoryMaxCount, "history-max-count", "AG_HISTORY_MAX_COUNT",
 			"Maximum number of historical user input to keep"),
+		boolFlag(&s.BellOnDone, "bell-on-done", "AG_BELL_ON_DONE",
+			"Ring the terminal bell when an interactive response finishes while the terminal is unfocused"),
 	}
 }
 
