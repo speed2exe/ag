@@ -1,6 +1,6 @@
 
 STOP. Do not continue the conversation above. Your only job now is to write a
-handoff summary of it. You have no tools; reply with text only.
+handoff summary of it. Do not call any tools; reply with text only.
 
 # HOW THE SUMMARY IS USED
 All messages above will be deleted. A coding agent will then receive: its usual

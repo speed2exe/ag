@@ -12,6 +12,7 @@ import (
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/state"
+	"github.com/speed2exe/ag/tool"
 )
 
 type compactRequestKey struct{}
@@ -61,6 +62,8 @@ func maybeCompactMessages(
 	ctx context.Context,
 	st *state.State,
 	model llm.Model,
+	tools []*tool.Tool,
+	instructions []string,
 	compactReq *compactRequest,
 	messages []models.Message,
 	completedSteps int,
@@ -73,10 +76,10 @@ func maybeCompactMessages(
 	)
 	if requested, compactInstructions := compactReq.take(); requested {
 		action = "compact"
-		next, err = compactMessages(ctx, model, messages, compactInstructions, events)
+		next, err = compactMessages(ctx, model, tools, instructions, messages, compactInstructions, events)
 	} else if maxSteps := st.Settings.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
 		action = "summarize"
-		next, err = summarizeMessagesAfterUserPrompt(ctx, model, messages, events)
+		next, err = summarizeMessagesAfterUserPrompt(ctx, model, tools, instructions, messages, events)
 	} else {
 		return messages, false, true
 	}
@@ -97,6 +100,8 @@ func maybeCompactMessages(
 func summarizeMessagesAfterUserPrompt(
 	ctx context.Context,
 	model llm.Model,
+	tools []*tool.Tool,
+	instructions []string,
 	allMessages []models.Message,
 	listener chan<- models.Event,
 ) ([]models.Message, error) {
@@ -104,7 +109,7 @@ func summarizeMessagesAfterUserPrompt(
 	if idx == -1 {
 		return nil, fmt.Errorf("no user prompt found in messages")
 	}
-	summary, err := summarizeMessagesWithPrompt(ctx, model, allMessages,
+	summary, err := summarizeMessagesWithPrompt(ctx, model, tools, instructions, allMessages,
 		consts.SummarizerAfterLastUserPrompt,
 		"Summarizing messages after last user prompt to reduce context length...",
 		"Finished summarizing messages.",
@@ -119,15 +124,17 @@ func summarizeMessagesAfterUserPrompt(
 func compactMessages(
 	ctx context.Context,
 	model llm.Model,
+	tools []*tool.Tool,
+	systemInstructions []string,
 	allMessages []models.Message,
-	instructions string,
+	compactInstructions string,
 	listener chan<- models.Event,
 ) ([]models.Message, error) {
 	prompt := consts.SummarizerCompact
-	if instructions != "" {
-		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + instructions
+	if compactInstructions != "" {
+		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 	}
-	summary, err := summarizeMessagesWithPrompt(ctx, model, allMessages,
+	summary, err := summarizeMessagesWithPrompt(ctx, model, tools, systemInstructions, allMessages,
 		prompt,
 		"Compacting conversation messages...",
 		"Finished compacting messages.",
@@ -177,6 +184,8 @@ func lastUserPromptIndex(messages []models.Message) int {
 func summarizeMessagesWithPrompt(
 	ctx context.Context,
 	model llm.Model,
+	tools []*tool.Tool,
+	instructions []string,
 	messages []models.Message,
 	summaryPrompt, startLog, endLog string,
 	listener chan<- models.Event,
@@ -187,10 +196,11 @@ func summarizeMessagesWithPrompt(
 		listener <- &models.Log{Text: endLog}
 	}()
 
-	// Copy messages before appending the summarization prompt to avoid mutating the caller's backing array.
+	// Pass the active instructions and tools alongside the cloned history so
+	// provider prompt caches remain warm instead of re-prefilling from scratch.
 	request := append(slices.Clone(messages), &models.UserPrompt{Text: summaryPrompt})
 	var sb strings.Builder
-	for e := range model.GenerateStream(ctx, nil, nil, request) {
+	for e := range model.GenerateStream(ctx, instructions, tools, request) {
 		switch ev := e.(type) {
 		case *models.OutputText:
 			listener <- ev
@@ -203,6 +213,9 @@ func summarizeMessagesWithPrompt(
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(sb.String()) == "" {
+		return nil, fmt.Errorf("summarization produced empty output")
 	}
 	return &models.Summary{Text: sb.String()}, nil
 }

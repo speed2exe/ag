@@ -1,6 +1,6 @@
 
 STOP. Do not continue the task above. Your only job now is to write a compacted
-conversation summary and progress checkpoint. You have no tools; reply with text
+conversation summary and progress checkpoint. Do not call any tools; reply with text
 only.
 
 # HOW THE SUMMARY IS USED

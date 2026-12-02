@@ -48,7 +48,7 @@ func (s *Skills) BuildInstructions() []string {
 		slices.SortFunc(list, func(a, b *Skill) int {
 			return cmp.Compare(a.FilePath, b.FilePath)
 		})
-		if bs, err := json.Marshal(list); err == nil {
+		if bs, err := json.Marshal(list, json.Deterministic(true)); err == nil {
 			instructions = append(instructions,
 				"You have access to the following skills. To activate a skill, read the respective SKILL.md.\n"+string(bs))
 		}

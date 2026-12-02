@@ -112,7 +112,7 @@ func (c *Clients) BuildInstructions() string {
 	if c == nil || len(c.agents) == 0 {
 		return ""
 	}
-	bs, _ := json.Marshal(c.agents)
+	bs, _ := json.Marshal(c.agents, json.Deterministic(true))
 	return "You have access to the following A2A (Agent2Agent) remote agents. " +
 		"Use the a2a_* tools with the agent's url to interact with them.\n" + string(bs)
 }

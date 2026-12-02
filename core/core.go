@@ -53,7 +53,7 @@ func GenerateStream(
 
 		recorder := &contextRecorder{store: st.CtxStore}
 		if len(messages) > st.Settings.MaxMessagesBeforeUserPrompt {
-			summary, err := summarizeMessagesWithPrompt(ctx, model, messages,
+			summary, err := summarizeMessagesWithPrompt(ctx, model, tools, instructions, messages,
 				consts.SummarizerBeforeLastUserPrompt,
 				"Summarizing messages before last user prompt to reduce context length...",
 				"Finished summarizing messages.",
@@ -122,7 +122,7 @@ func runToolLoop(
 			}
 
 			var compacted, ok bool
-			if messages, compacted, ok = maybeCompactMessages(ctx, st, model, compactReq, messages, step, events); !ok {
+			if messages, compacted, ok = maybeCompactMessages(ctx, st, model, tools, instructions, compactReq, messages, step, events); !ok {
 				return
 			}
 			if compacted {
@@ -170,6 +170,10 @@ func appendStepReminder(messages []models.Message, step, maxSteps int) []models.
 	return out
 }
 
+// compactReminderThreshold is the remaining-step count at or below which the
+// step reminder starts suggesting an on-demand compact before the forced checkpoint.
+const compactReminderThreshold = 5
+
 func formatStepReminder(step, maxSteps int) string {
 	if maxSteps <= 0 {
 		return fmt.Sprintf("<system-reminder>Agent loop step %d.</system-reminder>", step)
@@ -178,13 +182,18 @@ func formatStepReminder(step, maxSteps int) string {
 	switch {
 	case remaining <= 1:
 		return fmt.Sprintf(
-			"<system-reminder>You MUST call `compact` right now.</system-reminder>",
+			"<system-reminder>Agent loop step %d/%d. You MUST call `compact` right now.</system-reminder>",
 			step, maxSteps,
+		)
+	case remaining <= compactReminderThreshold:
+		return fmt.Sprintf(
+			"<system-reminder>Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.</system-reminder>",
+			step, maxSteps, remaining,
 		)
 	default:
 		return fmt.Sprintf(
-			"<system-reminder>Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create progress checkpoint now.</system-reminder>",
-			step, maxSteps, remaining,
+			"<system-reminder>Agent loop step %d/%d.</system-reminder>",
+			step, maxSteps,
 		)
 	}
 }

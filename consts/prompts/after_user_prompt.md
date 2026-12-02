@@ -1,6 +1,6 @@
 
 STOP. Do not continue the task above. Your only job now is to write a progress
-checkpoint for it. You have no tools; reply with text only.
+checkpoint for it. Do not call any tools; reply with text only.
 
 # HOW THE CHECKPOINT IS USED
 The active task is the most recent user request before this message (not this

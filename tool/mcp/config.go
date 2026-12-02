@@ -129,7 +129,7 @@ func (headers headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Tool) (*tool.Tool, error) {
-	schema, err := json.Marshal(mt.InputSchema)
+	schema, err := json.Marshal(mt.InputSchema, json.Deterministic(true))
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal input schema: %w", err)
 	}
