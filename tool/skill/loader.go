@@ -106,7 +106,6 @@ func readFrontmatter(filePath string) (string, error) {
 		if err := scanner.Err(); err != nil {
 			return "", fmt.Errorf("reading file: %w", err)
 		}
-		return "", errors.New("SKILL.md must begin with YAML frontmatter (---)")
 	}
 	if strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "\xef\xbb\xbf")) != "---" {
 		return "", errors.New("SKILL.md must begin with YAML frontmatter (---)")

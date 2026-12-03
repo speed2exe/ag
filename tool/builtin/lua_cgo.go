@@ -7,15 +7,12 @@ package builtin
 
 #include <stdatomic.h>
 #include <stdio.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
-
-extern int ag_go_capture_lua_result(lua_State *state, uintptr_t handle, int result_count);
 
 typedef struct {
 	atomic_int canceled;
@@ -33,10 +30,6 @@ static void ag_cancel_flag_set(ag_cancel_flag *flag) {
 	if (flag != NULL) {
 		atomic_store_explicit(&flag->canceled, 1, memory_order_release);
 	}
-}
-
-static void ag_cancel_flag_free(ag_cancel_flag *flag) {
-	free(flag);
 }
 
 static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
@@ -115,92 +108,119 @@ static int ag_redirect_print(lua_State *state) {
 	);
 }
 
-static int ag_lua_execute(
+typedef struct {
+	lua_State *state;
+	FILE *stdout_file;
+	FILE *stderr_file;
+} ag_lua_session;
+
+static void ag_lua_close(ag_lua_session *sess) {
+	if (sess->state != NULL) {
+		lua_close(sess->state);
+		sess->state = NULL;
+	}
+	if (sess->stdout_file != NULL) {
+		fclose(sess->stdout_file);
+		sess->stdout_file = NULL;
+	}
+	if (sess->stderr_file != NULL) {
+		fclose(sess->stderr_file);
+		sess->stderr_file = NULL;
+	}
+}
+
+static int ag_lua_run(
+	ag_lua_session *sess,
 	const char *name,
 	const char *script,
 	size_t script_size,
-	uintptr_t result_handle,
 	ag_cancel_flag *cancel_flag,
+	char **error_message
+) {
+	*error_message = NULL;
+
+	sess->state = luaL_newstate();
+	if (sess->state == NULL) {
+		*error_message = strdup("failed to create Lua state");
+		return 1;
+	}
+
+	sess->stdout_file = tmpfile();
+	sess->stderr_file = tmpfile();
+	if (sess->stdout_file == NULL || sess->stderr_file == NULL) {
+		*error_message = strdup("failed to create Lua output buffers");
+		return 1;
+	}
+
+	luaL_openlibs(sess->state);
+	if (!ag_set_io_stream(sess->state, "stdout", sess->stdout_file) ||
+		!ag_set_io_stream(sess->state, "stderr", sess->stderr_file)) {
+		*error_message = strdup("failed to redirect Lua output");
+		return 1;
+	}
+	if (ag_redirect_print(sess->state) != LUA_OK) {
+		*error_message = ag_lua_error_message(sess->state, "failed to redirect Lua output");
+		return 1;
+	}
+
+	if (cancel_flag != NULL) {
+		lua_pushlightuserdata(sess->state, cancel_flag);
+		lua_setfield(sess->state, LUA_REGISTRYINDEX, "ag_cancel_flag");
+		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, 10000);
+	}
+
+	int status = luaL_loadbufferx(sess->state, script, script_size, name, NULL);
+	if (status == LUA_OK) {
+		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
+	}
+	if (status != LUA_OK) {
+		*error_message = ag_lua_error_message(sess->state, "unknown Lua error");
+		return 1;
+	}
+	return 0;
+}
+
+static int ag_lua_finish(
+	ag_lua_session *sess,
 	char **stdout_data,
 	size_t *stdout_size,
 	char **stderr_data,
 	size_t *stderr_size,
 	char **error_message
 ) {
-	lua_State *state = NULL;
-	FILE *stdout_file = NULL;
-	FILE *stderr_file = NULL;
-	int result = 1;
-	int status;
-
 	*stdout_data = NULL;
 	*stdout_size = 0;
 	*stderr_data = NULL;
 	*stderr_size = 0;
 	*error_message = NULL;
 
-	state = luaL_newstate();
-	if (state == NULL) {
-		*error_message = strdup("failed to create Lua state");
-		goto cleanup;
-	}
-
-	stdout_file = tmpfile();
-	stderr_file = tmpfile();
-	if (stdout_file == NULL || stderr_file == NULL) {
-		*error_message = strdup("failed to create Lua output buffers");
-		goto cleanup;
-	}
-
-	luaL_openlibs(state);
-	if (!ag_set_io_stream(state, "stdout", stdout_file) ||
-		!ag_set_io_stream(state, "stderr", stderr_file)) {
-		*error_message = strdup("failed to redirect Lua output");
-		goto cleanup;
-	}
-	if (ag_redirect_print(state) != LUA_OK) {
-		*error_message = ag_lua_error_message(state, "failed to redirect Lua output");
-		goto cleanup;
-	}
-
-	if (cancel_flag != NULL) {
-		lua_pushlightuserdata(state, cancel_flag);
-		lua_setfield(state, LUA_REGISTRYINDEX, "ag_cancel_flag");
-		lua_sethook(state, ag_cancel_hook, LUA_MASKCOUNT, 10000);
-	}
-
-	status = luaL_loadbufferx(state, script, script_size, name, NULL);
-	if (status == LUA_OK) {
-		status = lua_pcall(state, 0, LUA_MULTRET, 0);
-	}
-	if (status != LUA_OK) {
-		*error_message = ag_lua_error_message(state, "unknown Lua error");
-		goto cleanup;
-	}
-	if (ag_go_capture_lua_result(state, result_handle, lua_gettop(state)) != 0) {
-		goto cleanup;
-	}
-
-	*stdout_data = ag_read_file(stdout_file, stdout_size);
-	*stderr_data = ag_read_file(stderr_file, stderr_size);
+	int result = 0;
+	*stdout_data = ag_read_file(sess->stdout_file, stdout_size);
+	*stderr_data = ag_read_file(sess->stderr_file, stderr_size);
 	if (*stdout_data == NULL || *stderr_data == NULL) {
 		*error_message = strdup("failed to read Lua output buffers");
-		goto cleanup;
-	}
-
-	result = 0;
-
-cleanup:
-	if (state != NULL) {
-		lua_close(state);
-	}
-	if (stdout_file != NULL && fclose(stdout_file) != 0 && result == 0) {
-		*error_message = strdup("failed to close Lua stdout buffer");
 		result = 1;
 	}
-	if (stderr_file != NULL && fclose(stderr_file) != 0 && result == 0) {
-		*error_message = strdup("failed to close Lua stderr buffer");
-		result = 1;
+
+	if (sess->state != NULL) {
+		lua_close(sess->state);
+		sess->state = NULL;
+	}
+	if (sess->stdout_file != NULL) {
+		FILE *f = sess->stdout_file;
+		sess->stdout_file = NULL;
+		if (fclose(f) != 0 && result == 0) {
+			*error_message = strdup("failed to close Lua stdout buffer");
+			result = 1;
+		}
+	}
+	if (sess->stderr_file != NULL) {
+		FILE *f = sess->stderr_file;
+		sess->stderr_file = NULL;
+		if (fclose(f) != 0 && result == 0) {
+			*error_message = strdup("failed to close Lua stderr buffer");
+			result = 1;
+		}
 	}
 	if (result != 0) {
 		free(*stdout_data);
@@ -217,7 +237,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime/cgo"
 	"unsafe"
 
 	"github.com/speed2exe/ag/models"
@@ -228,59 +247,62 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		return nil, err
 	}
 
-	cancelFlag := C.ag_cancel_flag_new()
-	if cancelFlag == nil {
-		return nil, errors.New("failed to allocate Lua cancellation flag")
-	}
-	var (
-		cancelDone chan struct{}
-		stopCancel func() bool
-	)
+	var cancelFlag *C.ag_cancel_flag
 	if ctx.Done() != nil {
-		cancelDone = make(chan struct{})
-		stopCancel = context.AfterFunc(ctx, func() {
+		cancelFlag = C.ag_cancel_flag_new()
+		if cancelFlag == nil {
+			return nil, errors.New("failed to allocate Lua cancellation flag")
+		}
+		cancelDone := make(chan struct{})
+		stopCancel := context.AfterFunc(ctx, func() {
 			C.ag_cancel_flag_set(cancelFlag)
 			close(cancelDone)
 		})
+		defer func() {
+			if !stopCancel() {
+				<-cancelDone
+			}
+			C.free(unsafe.Pointer(cancelFlag))
+		}()
 	}
-	defer func() {
-		if stopCancel != nil && !stopCancel() {
-			<-cancelDone
-		}
-		C.ag_cancel_flag_free(cancelFlag)
-	}()
-
-	var capture luaCapture
-	handle := cgo.NewHandle(&capture)
-	defer handle.Delete()
 
 	name := C.CString(input.Name)
 	defer C.free(unsafe.Pointer(name))
 	script := C.CBytes([]byte(input.Script))
 	defer C.free(script)
 
-	var stdout, stderr, message *C.char
-	var stdoutSize, stderrSize C.size_t
-	if C.ag_lua_execute(name,
-		(*C.char)(script), C.size_t(len(input.Script)),
-		C.uintptr_t(handle),
-		cancelFlag,
-		&stdout, &stdoutSize,
-		&stderr, &stderrSize,
-		&message,
-	) != 0 {
+	var sess C.ag_lua_session
+	defer C.ag_lua_close(&sess)
+
+	luaError := func(message *C.char) error {
 		defer C.free(unsafe.Pointer(message))
 		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if capture.err != nil {
-			return nil, fmt.Errorf("failed to capture Lua result: %w", capture.err)
+			return err
 		}
 		messageText := "unknown Lua error"
 		if message != nil {
 			messageText = C.GoString(message)
 		}
-		return nil, fmt.Errorf("failed to execute Lua script: %s", messageText)
+		return fmt.Errorf("failed to execute Lua script: %s", messageText)
+	}
+
+	var message *C.char
+	if C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelFlag, &message) != 0 {
+		return nil, luaError(message)
+	}
+
+	result, err := captureLuaResult(sess.state)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("failed to capture Lua result: %w", err)
+	}
+
+	var stdout, stderr *C.char
+	var stdoutSize, stderrSize C.size_t
+	if C.ag_lua_finish(&sess, &stdout, &stdoutSize, &stderr, &stderrSize, &message) != 0 {
+		return nil, luaError(message)
 	}
 	defer C.free(unsafe.Pointer(stdout))
 	defer C.free(unsafe.Pointer(stderr))
@@ -288,35 +310,25 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 	return &models.LuaOutput{
 		Stdout: C.GoStringN(stdout, C.int(stdoutSize)),
 		Stderr: C.GoStringN(stderr, C.int(stderrSize)),
-		Result: capture.result,
+		Result: result,
 	}, nil
 }
 
-type luaCapture struct {
-	result any
-	err    error
-}
-
-func captureLuaResult(state *C.lua_State, handle uintptr, resultCount int) C.int {
-	capture, ok := cgo.Handle(handle).Value().(*luaCapture)
-	if !ok {
-		return -1
-	}
+func captureLuaResult(state *C.lua_State) (any, error) {
+	resultCount := int(C.lua_gettop(state))
 	if resultCount == 0 {
-		return 0
+		return nil, nil
 	}
 
 	values := make([]any, resultCount)
 	for index := range values {
 		val, err := readLuaJSONValue(state, C.int(index-resultCount), make(map[unsafe.Pointer]bool), 0)
 		if err != nil {
-			capture.err = err
-			return -1
+			return nil, err
 		}
 		values[index] = val
 	}
-	capture.result = unwrapLuaResults(values)
-	return 0
+	return unwrapLuaResults(values), nil
 }
 
 func readLuaJSONValue(

@@ -188,27 +188,24 @@ func parseConfigWithDefs(
 
 	for _, f := range defs {
 		applied := false
+		envName := f.envName()
 		cliValues, hasCLI := cliArgs[f.name]
-		if f.env != "" && (!hasCLI || f.additive) {
-			if value, ok := lookupEnv(f.env); ok {
+		if !hasCLI || f.additive {
+			if value, ok := lookupEnv(envName); ok {
 				if err := f.parse(value); err != nil {
-					return nil, fmt.Errorf("error initializing settings: error parsing environment variable %s: %w", f.env, err)
+					return nil, fmt.Errorf("error initializing settings: error parsing environment variable %s: %w", envName, err)
 				}
 				applied = true
 			}
 		}
 		if hasCLI {
-			if err := f.applyArgs(cliValues); err != nil {
+			if err := f.applyCLI(cliValues); err != nil {
 				return nil, fmt.Errorf("error initializing settings: error parsing command-line argument --%s: %w", f.name, err)
 			}
 			applied = true
 		}
 		if f.required && !applied {
-			envHelp := ""
-			if f.env != "" {
-				envHelp = " or environment variable " + f.env
-			}
-			return nil, fmt.Errorf("error initializing settings: missing required setting: --%s%s", f.name, envHelp)
+			return nil, fmt.Errorf("error initializing settings: missing required setting: --%s or environment variable %s", f.name, envName)
 		}
 	}
 

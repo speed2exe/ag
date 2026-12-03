@@ -4,6 +4,7 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	stdjson "encoding/json" // required for *stdjson.SyntaxError returned by a2av0.NewAgentCardParser
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -179,24 +181,15 @@ func compatCardParser() agentcard.Parser {
 			ProtocolVersion    a2acore.ProtocolVersion `json:"protocolVersion"`
 		}
 		if err := json.Unmarshal(body, &legacy); err == nil && legacy.URL != "" && legacy.PreferredTransport == "" {
-			hasPrimary := false
-			for _, iface := range card.SupportedInterfaces {
-				if iface != nil && iface.URL == legacy.URL {
-					hasPrimary = true
-					break
-				}
-			}
+			hasPrimary := slices.ContainsFunc(card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+				return iface != nil && iface.URL == legacy.URL
+			})
 			if !hasPrimary {
-				ver := legacy.ProtocolVersion
-				if ver == "" {
-					ver = a2av0.Version
-				}
-				primary := &a2acore.AgentInterface{
+				card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2acore.AgentInterface{
 					URL:             legacy.URL,
 					ProtocolBinding: a2acore.TransportProtocolJSONRPC,
-					ProtocolVersion: ver,
-				}
-				card.SupportedInterfaces = append([]*a2acore.AgentInterface{primary}, card.SupportedInterfaces...)
+					ProtocolVersion: cmp.Or(legacy.ProtocolVersion, a2av0.Version),
+				})
 			}
 		}
 		if len(card.SupportedInterfaces) == 0 {

@@ -21,7 +21,7 @@ type focusTracker struct {
 	fd         int
 	wakeR      *os.File
 	wakeW      *os.File
-	done       chan struct{}
+	wg         sync.WaitGroup
 	focused    atomic.Bool
 	stopOnce   sync.Once
 	beforeStop func()
@@ -87,18 +87,16 @@ func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, err
 		fd:         fd,
 		wakeR:      wakeR,
 		wakeW:      wakeW,
-		done:       make(chan struct{}),
 		beforeStop: beforeStop,
 		afterStop:  afterStop,
 	}
 	ft.focused.Store(true)
 
-	go ft.watch()
+	ft.wg.Go(ft.watch)
 	return ft, nil
 }
 
 func (ft *focusTracker) watch() {
-	defer close(ft.done)
 
 	parser := newFocusParser()
 	buf := make([]byte, 64)
@@ -172,7 +170,7 @@ func (ft *focusTracker) Stop() bool {
 			ft.beforeStop()
 		}
 		_ = ft.wakeW.Close()
-		<-ft.done
+		ft.wg.Wait()
 		_ = ft.wakeR.Close()
 		if ft.afterStop != nil {
 			ft.afterStop()

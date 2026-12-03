@@ -1,6 +1,7 @@
 package a2aserver
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"strings"
@@ -30,10 +31,7 @@ func (c AuthConfig) Enabled() bool {
 }
 
 func (c AuthConfig) apiKeyHeader() string {
-	if h := strings.TrimSpace(c.APIKeyHeader); h != "" {
-		return h
-	}
-	return defaultAPIKeyHeader
+	return cmp.Or(strings.TrimSpace(c.APIKeyHeader), defaultAPIKeyHeader)
 }
 
 // SecuritySchemes returns the A2A SecuritySchemes declarations matching c.
@@ -103,27 +101,25 @@ func (a *AuthInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallContex
 	params := callCtx.ServiceParams()
 
 	if a.cfg.BearerToken != "" {
-		if vals, ok := params.Get("authorization"); ok {
-			for _, raw := range vals {
-				if token, ok := parseBearerToken(raw); ok && constantTimeEqual(token, a.cfg.BearerToken) {
-					callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameBearer, map[string]any{
-						"scheme": string(schemeNameBearerAuth),
-					})
-					return ctx, nil, nil
-				}
+		vals, _ := params.Get("authorization")
+		for _, raw := range vals {
+			if token, ok := parseBearerToken(raw); ok && constantTimeEqual(token, a.cfg.BearerToken) {
+				callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameBearer, map[string]any{
+					"scheme": string(schemeNameBearerAuth),
+				})
+				return ctx, nil, nil
 			}
 		}
 	}
 
 	if a.cfg.APIKey != "" {
-		if vals, ok := params.Get(a.cfg.apiKeyHeader()); ok {
-			for _, raw := range vals {
-				if constantTimeEqual(strings.TrimSpace(raw), a.cfg.APIKey) {
-					callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameAPIKey, map[string]any{
-						"scheme": string(schemeNameAPIKeyAuth),
-					})
-					return ctx, nil, nil
-				}
+		vals, _ := params.Get(a.cfg.apiKeyHeader())
+		for _, raw := range vals {
+			if constantTimeEqual(strings.TrimSpace(raw), a.cfg.APIKey) {
+				callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameAPIKey, map[string]any{
+					"scheme": string(schemeNameAPIKeyAuth),
+				})
+				return ctx, nil, nil
 			}
 		}
 	}
@@ -132,18 +128,12 @@ func (a *AuthInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallContex
 }
 
 func parseBearerToken(headerVal string) (string, bool) {
-	trimmed := strings.TrimSpace(headerVal)
-	if len(trimmed) < len("Bearer ") {
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(headerVal), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return "", false
 	}
-	if !strings.EqualFold(trimmed[:len("Bearer ")], "Bearer ") {
-		return "", false
-	}
-	token := strings.TrimSpace(trimmed[len("Bearer "):])
-	if token == "" {
-		return "", false
-	}
-	return token, true
+	token := strings.TrimSpace(rest)
+	return token, token != ""
 }
 
 func constantTimeEqual(a, b string) bool {

@@ -27,8 +27,7 @@ type thoughtCache struct {
 	mu      sync.Mutex
 	entries map[string][]interactions.Step
 	ring    [maxCachedThoughts]string
-	head    int
-	count   int
+	next    int
 }
 
 func (c *thoughtCache) put(callID string, steps []interactions.Step) {
@@ -38,14 +37,11 @@ func (c *thoughtCache) put(callID string, steps []interactions.Step) {
 		c.entries = make(map[string][]interactions.Step)
 	}
 	if _, exists := c.entries[callID]; !exists {
-		if c.count == maxCachedThoughts {
-			delete(c.entries, c.ring[c.head])
-			c.ring[c.head] = callID
-			c.head = (c.head + 1) % maxCachedThoughts
-		} else {
-			c.ring[(c.head+c.count)%maxCachedThoughts] = callID
-			c.count++
+		if len(c.entries) == maxCachedThoughts {
+			delete(c.entries, c.ring[c.next])
 		}
+		c.ring[c.next] = callID
+		c.next = (c.next + 1) % maxCachedThoughts
 	}
 	c.entries[callID] = steps
 }
@@ -85,17 +81,20 @@ func (c *Client) GenerateStream(
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
+	body := interactions.CreateModelInteraction{
+		Model:  interactions.Model(c.model),
+		Input:  new(interactions.NewInteractionsInput(c.toSteps(messages))),
+		Tools:  toTools(tools),
+		Stream: new(true),
+		GenerationConfig: &interactions.GenerationConfig{
+			ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
+		},
+	}
+	if joined := provider.JoinInstructions(instructions); joined != "" {
+		body.SystemInstruction = new(joined)
+	}
 	req := operations.CreateInteractionRequest{
-		Body: operations.NewCreateInteractionRequestBody(interactions.CreateModelInteraction{
-			Model:             interactions.Model(c.model),
-			SystemInstruction: optPtr(provider.JoinInstructions(instructions)),
-			Input:             new(interactions.NewInteractionsInput(c.toSteps(messages))),
-			Tools:             toTools(tools),
-			Stream:            new(true),
-			GenerationConfig: &interactions.GenerationConfig{
-				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
-			},
-		}),
+		Body: operations.NewCreateInteractionRequestBody(body),
 	}
 
 	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
@@ -192,20 +191,14 @@ func textContent(text string) []interactions.Content {
 
 func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) {
 	provider.WalkMessages("Gemini", messages, provider.MessageHandler{
+		RequireLeadingUser: true,
 		User: func(text string) {
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(text)}))
 		},
 		Assistant: func(text string) {
-			// Gemini Interactions API requires history to begin with a user input step.
-			if len(steps) == 0 {
-				return
-			}
 			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(text)}))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
-			if len(steps) == 0 {
-				return
-			}
 			for _, tc := range items {
 				if t, ok := c.thoughts.get(tc.CallId); ok {
 					steps = append(steps, t...)
@@ -244,12 +237,4 @@ func deref[T any](p *T) (v T) {
 		v = *p
 	}
 	return v
-}
-
-func optPtr[T comparable](v T) *T {
-	var zero T
-	if v == zero {
-		return nil
-	}
-	return &v
 }

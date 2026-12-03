@@ -83,11 +83,7 @@ func (c *Client) GenerateStream(
 		Model:     c.model,
 		Tools:     toAnthropicTools(tools),
 		MaxTokens: defaultMaxTokens,
-		Thinking: anthropic.ThinkingConfigParamUnion{
-			OfEnabled: &anthropic.ThinkingConfigEnabledParam{
-				BudgetTokens: defaultThinkingBudgetTokens,
-			},
-		},
+		Thinking:  anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens),
 	}
 
 	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
@@ -97,22 +93,20 @@ func (c *Client) GenerateStream(
 		var usage usageAccumulator
 		for stream.Next() {
 			anEvent := stream.Current()
+			var out models.Event
 			switch anEvent.Type {
 			case "message_start":
 				u := anEvent.Message.Usage
 				usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
 			case "content_block_start":
 				if anEvent.ContentBlock.Type == "tool_use" {
-					if !emit(&models.OutputFnCall{
+					out = &models.OutputFnCall{
 						CallId: anEvent.ContentBlock.ID,
 						Name:   anEvent.ContentBlock.Name,
-					}) {
-						return nil
 					}
 				}
 			case "content_block_delta":
 				delta := anEvent.Delta
-				var out models.Event
 				switch delta.Type {
 				case "thinking_delta":
 					out = &models.OutputReasoning{Reasoning: delta.Thinking}
@@ -121,19 +115,17 @@ func (c *Client) GenerateStream(
 				case "input_json_delta":
 					out = &models.OutputFnArgs{Args: delta.PartialJSON}
 				}
-				if out != nil && !emit(out) {
-					return nil
-				}
 			case "message_delta":
 				u := anEvent.Usage
 				usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
 				usage.outputTokens = int(u.OutputTokens)
 				usage.outputTokensReasoning = int(u.OutputTokensDetails.ThinkingTokens)
 				if anEvent.Delta.StopReason != "" {
-					if !emit(usage.toModel()) {
-						return nil
-					}
+					out = usage.toModel()
 				}
+			}
+			if out != nil && !emit(out) {
+				return nil
 			}
 		}
 
@@ -161,30 +153,18 @@ func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamR
 func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
+		RequireLeadingUser: true,
 		User: func(text string) {
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, textBlock(text))
+			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))
 		},
 		Assistant: func(text string) {
-			// Anthropic Messages API requires the first message to have role "user".
-			if len(res) == 0 {
-				return
-			}
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, textBlock(text))
+			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
-			if len(res) == 0 {
-				return
-			}
 			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			for _, tc := range items {
-				useBlocks = append(useBlocks, anthropic.ContentBlockParamUnion{
-					OfToolUse: &anthropic.ToolUseBlockParam{
-						ID:    tc.CallId,
-						Input: provider.ParseToolArgsMap(tc.Args),
-						Name:  tc.Name,
-					},
-				})
+				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
 				resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
 					OfToolResult: &anthropic.ToolResultBlockParam{
 						ToolUseID: tc.CallId,
@@ -199,10 +179,6 @@ func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 		},
 	})
 	return res
-}
-
-func textBlock(text string) anthropic.ContentBlockParamUnion {
-	return anthropic.ContentBlockParamUnion{OfText: &anthropic.TextBlockParam{Text: text}}
 }
 
 func toAnthropicTools(tools []*tool.Tool) []anthropic.ToolUnionParam {

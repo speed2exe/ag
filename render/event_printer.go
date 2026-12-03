@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -58,7 +59,6 @@ func classifyOutput(event models.Event) outputKind {
 type EventPrinter struct {
 	printer *printer.Printer
 
-	prevOutput    outputKind
 	currentOutput outputKind
 
 	textBuf         strings.Builder
@@ -72,7 +72,7 @@ type EventPrinter struct {
 	TotalOutputTokensReasoning int
 
 	stopSpin chan struct{}
-	spinDone chan struct{}
+	spinWG   sync.WaitGroup
 }
 
 // NewEventPrinter returns an EventPrinter writing to p.
@@ -87,13 +87,10 @@ func (ep *EventPrinter) spin() {
 
 	ep.printer.Flush()
 	stop := make(chan struct{})
-	done := make(chan struct{})
 	ep.stopSpin = stop
-	ep.spinDone = done
 
 	start := time.Now()
-	go func() {
-		defer close(done)
+	ep.spinWG.Go(func() {
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
 		elapsed := func() string {
@@ -109,7 +106,7 @@ func (ep *EventPrinter) spin() {
 				ep.printer.Flush()
 			}
 		}
-	}()
+	})
 }
 
 // stopSpinner signals the spinner goroutine to stop and waits for it to
@@ -119,7 +116,7 @@ func (ep *EventPrinter) stopSpinner() {
 		return
 	}
 	close(ep.stopSpin)
-	<-ep.spinDone
+	ep.spinWG.Wait()
 	ep.stopSpin = nil
 }
 
@@ -134,12 +131,12 @@ func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
 func (ep *EventPrinter) Print(event models.Event) {
 	ep.stopSpinner()
 
-	ep.prevOutput = ep.currentOutput
+	prev := ep.currentOutput
 	ep.currentOutput = classifyOutput(event)
 
-	isNew := ep.prevOutput != ep.currentOutput || ep.currentOutput == outputFnCall
+	isNew := prev != ep.currentOutput || ep.currentOutput == outputFnCall
 	if isNew {
-		ep.finishPrevOutput()
+		ep.finishOutput(prev, ep.currentOutput)
 	}
 
 	switch e := event.(type) {
@@ -155,11 +152,8 @@ func (ep *EventPrinter) Print(event models.Event) {
 		}
 		ep.printer.Print(e.Reasoning)
 	case *models.OutputFnCall:
-		if isNew {
-			ep.printer.Print(printer.ColorBlue, "$ ")
-		}
 		ep.toolCallName = e.Name
-		ep.printer.Print(printer.ColorGreen, e.Name)
+		ep.printer.Print(printer.ColorBlue, "$ ", printer.ColorGreen, e.Name)
 	case *models.OutputFnArgs:
 		if isNew {
 			ep.printer.Print(printer.ColorCyan)
@@ -184,10 +178,6 @@ func (ep *EventPrinter) Print(event models.Event) {
 			ep.printToolCallResult(toolCall)
 		}
 		ep.spin()
-	default:
-		if ep.currentOutput != outputNone {
-			panic(fmt.Sprintf("unsupported output event type: %T", event))
-		}
 	}
 }
 
@@ -209,9 +199,18 @@ func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
 // output block (such as re-rendering buffered Markdown or closing ANSI styles).
 func (ep *EventPrinter) FinishCurrentOutput() {
 	ep.stopSpinner()
-	ep.prevOutput = ep.currentOutput
+	prev := ep.currentOutput
 	ep.currentOutput = outputNone
-	ep.finishPrevOutput()
+	ep.finishOutput(prev, outputNone)
+}
+
+func unmarshalJSON[T any](raw, label string) (T, bool) {
+	var v T
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		log.Errorf("invalid %s JSON: %v", label, err)
+		return v, false
+	}
+	return v, true
 }
 
 func (ep *EventPrinter) printToolResult(resultStr string) {
@@ -221,9 +220,8 @@ func (ep *EventPrinter) printToolResult(resultStr string) {
 func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 	switch toolCall.Name {
 	case consts.LuaToolName:
-		var luaOutput models.LuaOutput
-		if err := json.Unmarshal([]byte(toolCall.Result), &luaOutput); err != nil {
-			log.Errorf("invalid lua output JSON: %v", err)
+		luaOutput, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output")
+		if !ok {
 			ep.printToolResult(toolCall.Result)
 			return
 		}
@@ -245,9 +243,8 @@ func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 		ep.printToolResult(sb.String())
 
 	case consts.BashToolName:
-		var bashOutput models.BashOutput
-		if err := json.Unmarshal([]byte(toolCall.Result), &bashOutput); err != nil {
-			log.Errorf("invalid bash_command output JSON: %v", err)
+		bashOutput, ok := unmarshalJSON[models.BashOutput](toolCall.Result, "bash_command output")
+		if !ok {
 			ep.printToolResult(toolCall.Result)
 			return
 		}
@@ -262,9 +259,8 @@ func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 		ep.printToolResult(sb.String())
 
 	case consts.AgentToolName:
-		var agentOutput models.AgentOutput
-		if err := json.Unmarshal([]byte(toolCall.Result), &agentOutput); err != nil {
-			log.Errorf("invalid agent output JSON: %v", err)
+		agentOutput, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output")
+		if !ok {
 			ep.printToolResult(toolCall.Result)
 			return
 		}
@@ -278,11 +274,11 @@ func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 	}
 }
 
-func (ep *EventPrinter) finishPrevOutput() {
-	switch ep.prevOutput {
+func (ep *EventPrinter) finishOutput(prev, next outputKind) {
+	switch prev {
 	case outputNone:
 	case outputFnCall:
-		if ep.currentOutput != outputFnArgs {
+		if next != outputFnArgs {
 			ep.toolCallName = ""
 			ep.printer.Print(printer.Reset, "\n")
 		}
@@ -303,7 +299,7 @@ func (ep *EventPrinter) finishPrevOutput() {
 	case outputReasoning, outputErr:
 		ep.printer.Print(printer.Reset, "\n")
 	default:
-		panic(fmt.Sprintf("unsupported output kind: %v", ep.prevOutput))
+		panic(fmt.Sprintf("unsupported output kind: %v", prev))
 	}
 }
 
@@ -315,9 +311,8 @@ func (ep *EventPrinter) finishFnArgs() {
 
 	switch toolName {
 	case consts.BashToolName:
-		var input models.BashInput
-		if err := json.Unmarshal([]byte(rawArgs), &input); err != nil {
-			log.Errorf("invalid bash_command input JSON: %v", err)
+		input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input")
+		if !ok {
 			ep.printer.Print(printer.Reset, "\n")
 			return
 		}
@@ -325,9 +320,8 @@ func (ep *EventPrinter) finishFnArgs() {
 			printer.ColorBlue, "$ ", printer.Reset)
 
 	case consts.LuaToolName:
-		var input models.LuaInput
-		if err := json.Unmarshal([]byte(rawArgs), &input); err != nil {
-			log.Errorf("invalid lua input JSON: %v", err)
+		input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input")
+		if !ok {
 			ep.printer.Print(printer.Reset, "\n")
 			return
 		}

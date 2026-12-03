@@ -9,9 +9,7 @@ import (
 
 	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/llm"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
 )
@@ -89,8 +87,7 @@ func maybeCompactMessages(
 		if ctx.Err() != nil {
 			return messages, false, false
 		}
-		log.Warnf("failed to %s messages: %v", action, err)
-		st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to %s messages: %v\n", action, err), printer.Reset)
+		warnAndPrint(st.Printer, "failed to %s messages: %v", action, err)
 		return messages, false, true
 	}
 
@@ -148,16 +145,6 @@ func compactMessages(
 		return []models.Message{allMessages[idx], summary}, nil
 	}
 	return []models.Message{summary}, nil
-}
-
-func trimMessagesToUserTurn(messages []models.Message, maxMessages int) []models.Message {
-	if maxMessages <= 0 {
-		return nil
-	}
-	if len(messages) > maxMessages {
-		messages = messages[len(messages)-maxMessages:]
-	}
-	return dropLeadingNonUserMessages(messages)
 }
 
 // dropLeadingNonUserMessages removes any leading messages before the first user

@@ -83,11 +83,6 @@ func BuildAgentCards(
 		mergeCard(publicCard, override)
 	}
 
-	// Ensure capabilities faithfully reflect what the server enforces.
-	publicCard.Capabilities.Streaming = true
-	publicCard.Capabilities.PushNotifications = true
-	publicCard.Capabilities.ExtendedAgentCard = hasExtended
-
 	if hasExtended {
 		extCopy, err := deepCopyA2A(publicCard)
 		if err != nil {
@@ -112,9 +107,6 @@ func BuildAgentCards(
 				Tags:        []string{"tools", "authenticated"},
 			})
 		}
-		extCopy.Capabilities.Streaming = true
-		extCopy.Capabilities.PushNotifications = true
-		extCopy.Capabilities.ExtendedAgentCard = true
 		extendedCard = extCopy
 	}
 
@@ -123,36 +115,18 @@ func BuildAgentCards(
 
 func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.AgentInterface {
 	var ifaces []*a2a.AgentInterface
-	// A2A v1.0 interfaces first (preferred).
-	ifaces = append(ifaces,
-		a2a.NewAgentInterface(httpBaseURL+PathJSONRPC, a2a.TransportProtocolJSONRPC),
-		a2a.NewAgentInterface(httpBaseURL, a2a.TransportProtocolHTTPJSON),
-	)
-	if grpcTarget != "" {
-		ifaces = append(ifaces, a2a.NewAgentInterface(grpcTarget, a2a.TransportProtocolGRPC))
-	}
-
-	// A2A v0.3 compatibility interfaces.
-	if compatV0 {
+	appendSet := func(jsonRPCPath string, version a2a.ProtocolVersion) {
 		ifaces = append(ifaces,
-			&a2a.AgentInterface{
-				URL:             httpBaseURL + PathV0JSONRPC,
-				ProtocolBinding: a2a.TransportProtocolJSONRPC,
-				ProtocolVersion: a2av0.Version,
-			},
-			&a2a.AgentInterface{
-				URL:             httpBaseURL,
-				ProtocolBinding: a2a.TransportProtocolHTTPJSON,
-				ProtocolVersion: a2av0.Version,
-			},
+			&a2a.AgentInterface{URL: httpBaseURL + jsonRPCPath, ProtocolBinding: a2a.TransportProtocolJSONRPC, ProtocolVersion: version},
+			&a2a.AgentInterface{URL: httpBaseURL, ProtocolBinding: a2a.TransportProtocolHTTPJSON, ProtocolVersion: version},
 		)
 		if grpcTarget != "" {
-			ifaces = append(ifaces, &a2a.AgentInterface{
-				URL:             grpcTarget,
-				ProtocolBinding: a2a.TransportProtocolGRPC,
-				ProtocolVersion: a2av0.Version,
-			})
+			ifaces = append(ifaces, &a2a.AgentInterface{URL: grpcTarget, ProtocolBinding: a2a.TransportProtocolGRPC, ProtocolVersion: version})
 		}
+	}
+	appendSet(PathJSONRPC, a2a.Version)
+	if compatV0 {
+		appendSet(PathV0JSONRPC, a2av0.Version)
 	}
 	return ifaces
 }
@@ -196,24 +170,12 @@ func mergeCard(dst, src *a2a.AgentCard) {
 	if src == nil {
 		return
 	}
-	if src.Name != "" {
-		dst.Name = src.Name
-	}
-	if src.Description != "" {
-		dst.Description = src.Description
-	}
-	if src.Version != "" {
-		dst.Version = src.Version
-	}
-	if src.Provider != nil {
-		dst.Provider = src.Provider
-	}
-	if src.IconURL != "" {
-		dst.IconURL = src.IconURL
-	}
-	if src.DocumentationURL != "" {
-		dst.DocumentationURL = src.DocumentationURL
-	}
+	dst.Name = cmp.Or(src.Name, dst.Name)
+	dst.Description = cmp.Or(src.Description, dst.Description)
+	dst.Version = cmp.Or(src.Version, dst.Version)
+	dst.Provider = cmp.Or(src.Provider, dst.Provider)
+	dst.IconURL = cmp.Or(src.IconURL, dst.IconURL)
+	dst.DocumentationURL = cmp.Or(src.DocumentationURL, dst.DocumentationURL)
 	if len(src.DefaultInputModes) > 0 {
 		dst.DefaultInputModes = slices.Clone(src.DefaultInputModes)
 	}
@@ -262,10 +224,7 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 			desc = fmt.Sprintf("Execute the %s skill", name)
 		}
 
-		baseID := slugify(name)
-		if baseID == "" {
-			baseID = "skill"
-		}
+		baseID := cmp.Or(slugify(name), "skill")
 		id := baseID
 		for suffix := 2; ; suffix++ {
 			if _, exists := usedIDs[id]; !exists {
@@ -295,27 +254,13 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 }
 
 func stringFromMap(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
-	v, ok := m[key]
-	if !ok {
-		return ""
-	}
-	s, _ := v.(string)
+	s, _ := m[key].(string)
 	return strings.TrimSpace(s)
 }
 
 func stringSliceFromMap(m map[string]any, key string) []string {
-	if m == nil {
-		return nil
-	}
-	v, ok := m[key]
-	if !ok {
-		return nil
-	}
 	var out []string
-	switch list := v.(type) {
+	switch list := m[key].(type) {
 	case []string:
 		for _, item := range list {
 			if t := strings.TrimSpace(item); t != "" {

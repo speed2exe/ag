@@ -31,6 +31,12 @@ func newContextID() string {
 	return time.Now().Format(time.RFC3339Nano) + "-" + hex.EncodeToString(suffix[:])
 }
 
+func warnAndPrint(p *printer.Printer, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Warnf("%s", msg)
+	p.Print(printer.ColorRed, msg, "\n", printer.Reset)
+}
+
 // GenerateStream runs a full agentic user turn against model with tools and
 // instructions, optionally continuing from prior conversation ctxId.
 //
@@ -53,8 +59,7 @@ func GenerateStream(
 	if ctxId != "" {
 		var err error
 		if messages, err = st.CtxStore.Load(ctxId); err != nil {
-			log.Warnf("failed to get context for id %s: %v", ctxId, err)
-			st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to get context for id %s: %v\n", ctxId, err), printer.Reset)
+			warnAndPrint(st.Printer, "failed to get context for id %s: %v", ctxId, err)
 			ctxId = ""
 		}
 		messages = dropLeadingNonUserMessages(messages)
@@ -65,12 +70,12 @@ func GenerateStream(
 	go func() {
 		defer close(events)
 
-		recorder := &contextRecorder{store: st.CtxStore}
+		var recorded []models.Message
 		if ctxId != "" {
-			recorder.messages = []models.Message{&models.ContextId{Id: ctxId}}
+			recorded = []models.Message{&models.ContextId{Id: ctxId}}
 		}
 		defer func() {
-			if err := recorder.saveToStore(newCtxId); err != nil {
+			if err := st.CtxStore.Save(newCtxId, recorded); err != nil {
 				log.Errorf("failed to save context for id %s: %v", newCtxId, err)
 			} else {
 				log.Infof("saved context for id %s", newCtxId)
@@ -87,27 +92,26 @@ func GenerateStream(
 				if ctx.Err() != nil {
 					return
 				}
-				log.Warnf("failed to summarize messages: %v", err)
-				st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to summarize messages: %v\n", err), printer.Reset)
+				warnAndPrint(st.Printer, "failed to summarize messages: %v", err)
 				// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 				// aligned to a user turn so providers do not reject a leading tool/model turn.
-				// The recorder and model mutate their own slices, so clone them separately.
-				trimmed := trimMessagesToUserTurn(messages, maxMsgs)
-				recorder.messages = slices.Clone(trimmed)
+				// Recorded history and model messages mutate separately, so clone each.
+				trimmed := dropLeadingNonUserMessages(messages[len(messages)-maxMsgs:])
+				recorded = slices.Clone(trimmed)
 				messages = slices.Clone(trimmed)
 			} else {
-				recorder.messages = []models.Message{summary}
+				recorded = []models.Message{summary}
 				// Keep the last message after the summary so a pending assistant question is not lost.
 				messages = []models.Message{summary, messages[len(messages)-1]}
 			}
 		}
 
 		// Add current user prompt.
-		recorder.append(userPrompt)
+		recorded = append(recorded, userPrompt)
 		messages = append(messages, userPrompt)
 
 		events <- &models.Spin{}
-		runToolLoop(ctx, model, tools, instructions, messages, events, recorder)
+		runToolLoop(ctx, model, tools, instructions, messages, events, &recorded)
 	}()
 
 	return newCtxId, events
@@ -122,7 +126,7 @@ func runToolLoop(
 	instructions []string,
 	messages []models.Message,
 	events chan<- models.Event,
-	recorder *contextRecorder,
+	recorded *[]models.Message,
 ) {
 	st := state.GetState(ctx)
 	compactReq := &compactRequest{}
@@ -146,15 +150,15 @@ func runToolLoop(
 			return
 		}
 		if compacted {
-			recorder.reset(messages)
+			*recorded = slices.Clone(messages)
 			step = 0
 			lastInputTokens = 0
 		}
 
 		step++
 		callMessages := appendStepReminder(messages, step, maxSteps, lastInputTokens, time.Now())
-		extractor := &toolCallExtractor{toolCalls: &models.ToolCalls{}}
-		output := &outputAccumulator{}
+		var extractor toolCallExtractor
+		var output outputAccumulator
 		for ev := range model.GenerateStream(ctx, instructions, tools, callMessages) {
 			events <- ev
 			extractor.extract(ev)
@@ -165,7 +169,7 @@ func runToolLoop(
 		}
 
 		output.finalize()
-		recorder.append(output.recorded...)
+		*recorded = append(*recorded, output.recorded...)
 		messages = append(messages, output.model...)
 
 		extractor.finalize()
@@ -183,9 +187,10 @@ func runToolLoop(
 			return
 		}
 
-		events <- extractor.toolCalls
-		recorder.append(extractor.toolCalls)
-		messages = append(messages, extractor.toolCalls)
+		toolCalls := &extractor.toolCalls
+		events <- toolCalls
+		*recorded = append(*recorded, toolCalls)
+		messages = append(messages, toolCalls)
 	}
 }
 

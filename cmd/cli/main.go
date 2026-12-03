@@ -121,47 +121,45 @@ func loadJSONFile(path, label string, dst any) bool {
 }
 
 func saveJSONFile(path, label string, src any) {
+	if err := writeJSONFileAtomic(path, src); err != nil {
+		log.Errorf("failed to save %s file %s: %v", label, path, err)
+	}
+}
+
+func writeJSONFileAtomic(path string, src any) (retErr error) {
 	data, err := json.Marshal(src)
 	if err != nil {
-		log.Errorf("failed to marshal %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("marshal: %w", err)
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Errorf("failed to create directory for %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("create directory: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		log.Errorf("failed to create temp file for %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	committed := false
 	defer func() {
-		if !committed {
+		if retErr != nil {
 			_ = os.Remove(tmpPath)
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		log.Errorf("failed to write %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("write: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		log.Errorf("failed to sync %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("sync: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		log.Errorf("failed to close %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("close: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		log.Errorf("failed to commit %s file %s: %v", label, path, err)
-		return
+		return fmt.Errorf("commit: %w", err)
 	}
-	committed = true
+	return nil
 }
 
 func processPrompt(
@@ -189,7 +187,7 @@ func processPrompt(
 	}
 	eventPrinter.FinishCurrentOutput()
 	p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
-	if focus != nil && !focus.Stop() && ctx.Err() == nil {
+	if !focus.Stop() && ctx.Err() == nil {
 		p.Print(printer.Bell)
 		p.Flush()
 	}

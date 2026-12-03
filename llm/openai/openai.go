@@ -107,44 +107,24 @@ func tokenUsageFromResponse(usage responses.ResponseUsage) *models.TokenUsage {
 	}
 }
 
-func easyMsgString(role responses.EasyInputMessageRole, text string) responses.ResponseInputItemUnionParam {
-	return responses.ResponseInputItemUnionParam{
-		OfMessage: &responses.EasyInputMessageParam{
-			Role:    role,
-			Content: responses.EasyInputMessageContentUnionParam{OfString: param.NewOpt(text)},
-		},
-	}
-}
-
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 	var input responses.ResponseInputParam
 	provider.WalkMessages("OpenAI", messages, provider.MessageHandler{
 		User: func(text string) {
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, text))
+			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleUser))
 		},
 		SystemReminder: func(text string) {
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleDeveloper, text))
+			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleDeveloper))
 		},
 		Assistant: func(text string) {
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleAssistant, text))
+			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleAssistant))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
 			for _, tc := range items {
-				input = append(input, responses.ResponseInputItemUnionParam{
-					OfFunctionCall: &responses.ResponseFunctionToolCallParam{
-						CallID:    tc.CallId,
-						Name:      tc.Name,
-						Arguments: tc.Args,
-					},
-				})
+				input = append(input, responses.ResponseInputItemParamOfFunctionCall(tc.Args, tc.CallId, tc.Name))
 			}
 			for _, tc := range items {
-				input = append(input, responses.ResponseInputItemUnionParam{
-					OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
-						CallID: tc.CallId,
-						Output: tc.Result,
-					},
-				})
+				input = append(input, responses.ResponseInputItemParamOfFunctionCallOutput(tc.CallId, tc.Result))
 			}
 		},
 	})

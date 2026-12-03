@@ -9,12 +9,8 @@ import (
 	"strings"
 )
 
-func encodeKey(key string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(key))
-}
-
 func jsonFilePath(dir, key string) string {
-	return filepath.Join(dir, encodeKey(key)+".json")
+	return filepath.Join(dir, base64.RawURLEncoding.EncodeToString([]byte(key))+".json")
 }
 
 // deepCopyA2A clones an a2a-go struct via stdlib JSON round-trip.

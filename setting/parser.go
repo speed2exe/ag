@@ -30,7 +30,7 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
 	args := map[string][]*string{}
 	for i := 0; i < len(argv); {
 		first := argv[i]
-		if len(first) == 0 || first[0] != '-' {
+		if !strings.HasPrefix(first, "-") {
 			return nil, fmt.Errorf("unexpected positional argument: %s", first)
 		}
 		if len(first) == 1 {
@@ -63,12 +63,7 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
 		i++
 		if hasInline {
 			val = &inlineVal
-		} else if !def.isBool {
-			if i < len(argv) {
-				val = &argv[i]
-				i++
-			}
-		} else if i < len(argv) && (len(argv[i]) == 0 || argv[i][0] != '-') {
+		} else if i < len(argv) && (!def.isBool || !strings.HasPrefix(argv[i], "-")) {
 			val = &argv[i]
 			i++
 		}
@@ -103,11 +98,7 @@ func printHelp(out io.Writer, progName string, defs []flagDef, mode Mode) {
 		if f.defDisplay != "" {
 			fmt.Fprintf(out, "      default: %s\n", f.defDisplay)
 		} else if f.required {
-			envHelp := ""
-			if f.env != "" {
-				envHelp = fmt.Sprintf(" (or set %s)", f.env)
-			}
-			fmt.Fprintf(out, "      required: yes%s\n", envHelp)
+			fmt.Fprintf(out, "      required: yes (or set %s)\n", f.envName())
 		}
 		fmt.Fprintln(out)
 	}

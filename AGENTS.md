@@ -73,7 +73,7 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
 - `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
   (`json.go`), and implementations:
   - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (shared `lua.go` + cgo
-    `lua_cgo.go`/`lua_cgo_callback.go` + `!cgo` `lua_nocgo.go`), `compact`
+    `lua_cgo.go` + `!cgo` `lua_nocgo.go`), `compact`
   - `tool/mcp/` — MCP server config loader and tool adapters (`stdio`, `http`, `sse`)
   - `tool/a2a/` — A2A client discovery (`client.go`) and `a2a_`-prefixed tools (`tools.go`)
   - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader (`loader.go`) and
@@ -100,10 +100,9 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
   only import `encoding/json` (aliased as `stdjson`) when interoperating with a
   third-party type that requires v1 semantics (such as `a2a-go` types).
 - **CGo / `!cgo` parity**: `readline/` (`readline_cgo.go`, `readline_nocgo.go`)
-  and `tool/builtin/` (`lua_cgo.go`, `lua_cgo_callback.go`, `lua_nocgo.go`, with
-  shared logic in `lua.go`) maintain paired build-tagged files. Keep exported
-  signatures and behavior consistent across both modes. Keep `lua_cgo_callback.go`
-  separate from `lua_cgo.go` due to cgo `//export` rules.
+  and `tool/builtin/` (`lua_cgo.go`, `lua_nocgo.go`, with shared logic in
+  `lua.go`) maintain paired build-tagged files. Keep exported signatures and
+  behavior consistent across both modes.
 - **Provider subpackage boundary**: `llm` imports `llm/anthropic`, `llm/openai`,
   and `llm/gemini`, so provider subpackages cannot import `llm`; shared provider
   helpers live in `llm/internal/provider`.
@@ -112,8 +111,8 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
     (`Save`/`Load`) and all three providers (`llm/anthropic`, `llm/openai`,
     `llm/gemini`) — providers panic and `Save` returns an error on unknown message types.
   - New `models.Event` types should be checked against `core/stream.go`
-    (`contextRecorder`, `outputAccumulator`, `toolCallExtractor`) and
-    `render/event_printer.go` (`EventPrinter`).
+    (`outputAccumulator`, `toolCallExtractor`) and `render/event_printer.go`
+    (`EventPrinter`).
 - **Adding a built-in tool**: Define input/output structs in `models/tools.go`,
   add the name constant in `consts/const.go`, build it with `tool.NewJSONTool` in
   `tool/builtin/` (JSON schema is derived automatically via

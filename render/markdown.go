@@ -25,7 +25,7 @@ const maxRenderDepth = 4
 // wrapped to termWidth columns, with surrounding whitespace trimmed while
 // keeping ANSI escape codes intact.
 func RenderCodeBlock(lang string, termWidth int, code string) (string, error) {
-	rendered, err := renderTextDepth(max(0, termWidth), fencedCodeBlock(lang, code), 0, true)
+	rendered, err := renderMarkdown(max(0, termWidth), fencedCodeBlock(lang, code), true)
 	if err != nil {
 		return "", fmt.Errorf("failed to render code block: %w", err)
 	}
@@ -36,7 +36,42 @@ func RenderCodeBlock(lang string, termWidth int, code string) (string, error) {
 // wrapped to termWidth columns. Text already starting with an ANSI escape
 // sequence is returned as-is.
 func RenderText(termWidth int, s string) (string, error) {
-	return renderTextDepth(max(0, termWidth), s, 0, false)
+	width := max(0, termWidth)
+	for range maxRenderDepth {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "", nil
+		}
+		switch s[0] {
+		case '-':
+			if strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n") {
+				return renderMarkdown(width, fencedCodeBlock("yaml", s), false)
+			}
+		case '"':
+			var un string
+			if err := json.Unmarshal([]byte(s), &un); err == nil {
+				s = un
+				continue
+			}
+		case '{':
+			if jsontext.Value(s).IsValid() {
+				return renderMarkdown(width, fencedCodeBlock("json", s), false)
+			}
+		case '<': // likely HTML
+			if md, err := htmltomarkdown.ConvertString(s); err == nil && md != s {
+				s = md
+				continue
+			}
+		case '\033':
+			return s, nil // already contains ANSI escape codes
+		}
+		break
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	return renderMarkdown(width, s, false)
 }
 
 func fencedCodeBlock(lang, body string) string {
@@ -55,35 +90,7 @@ func fencedCodeBlock(lang, body string) string {
 	return fence + lang + "\n" + body + "\n" + fence
 }
 
-func renderTextDepth(termWidth int, s string, depth int, trimLeft bool) (string, error) {
-	s = strings.TrimSpace(s)
-	if len(s) == 0 {
-		return "", nil
-	}
-	if depth < maxRenderDepth {
-		switch s[0] {
-		case '-':
-			if strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n") {
-				return renderTextDepth(termWidth, fencedCodeBlock("yaml", s), depth+1, trimLeft)
-			}
-		case '"':
-			var un string
-			if err := json.Unmarshal([]byte(s), &un); err == nil {
-				return renderTextDepth(termWidth, un, depth+1, trimLeft)
-			}
-		case '{':
-			if jsontext.Value(s).IsValid() {
-				return renderTextDepth(termWidth, fencedCodeBlock("json", s), depth+1, trimLeft)
-			}
-		case '<': // likely HTML
-			if md, err := htmltomarkdown.ConvertString(s); err == nil && md != s {
-				return renderTextDepth(termWidth, md, depth+1, trimLeft)
-			}
-		case '\033':
-			return s, nil // already contains ANSI escape codes
-		}
-	}
-
+func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	renderer, err := newGlamourRenderer(termWidth)
 	if err != nil {
 		return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)

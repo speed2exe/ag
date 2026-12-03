@@ -85,20 +85,12 @@ func (p *Printer) writeStringLocked(s string) (int, error) {
 	return total, nil
 }
 
-func (p *Printer) updateIndentLocked() {
-	if p.indent == 0 {
-		p.indentStr = ""
-		return
-	}
-	p.indentStr = strings.Repeat("  ", p.indent)
-}
-
 // Indent increases the left indentation level by one (2 spaces).
 func (p *Printer) Indent() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.indent++
-	p.updateIndentLocked()
+	p.indentStr = strings.Repeat("  ", p.indent)
 }
 
 // UnIndent decreases the left indentation level by one, down to a minimum of 0.
@@ -107,7 +99,7 @@ func (p *Printer) UnIndent() {
 	defer p.mu.Unlock()
 	if p.indent > 0 {
 		p.indent--
-		p.updateIndentLocked()
+		p.indentStr = strings.Repeat("  ", p.indent)
 	}
 }
 

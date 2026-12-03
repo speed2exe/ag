@@ -11,14 +11,13 @@ import (
 type flagDef struct {
 	name       string
 	short      string
-	env        string
 	desc       string
 	defDisplay string
 	required   bool
 	isBool     bool
+	isSlice    bool
 	additive   bool // when true, CLI values append to env values instead of overriding them
 	parse      func(string) error
-	applyArgs  func([]*string) error
 }
 
 func (f flagDef) withShort(short string) flagDef {
@@ -26,8 +25,29 @@ func (f flagDef) withShort(short string) flagDef {
 	return f
 }
 
-func envNameForFlag(name string) string {
-	return "AG_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+func (f flagDef) envName() string {
+	return "AG_" + strings.ToUpper(strings.ReplaceAll(f.name, "-", "_"))
+}
+
+func (f flagDef) applyCLI(values []*string) error {
+	if f.isSlice {
+		parts := make([]string, len(values))
+		for i, v := range values {
+			if v == nil {
+				return errMissingFlagValue
+			}
+			parts[i] = *v
+		}
+		return f.parse(strings.Join(parts, ","))
+	}
+	val := values[len(values)-1]
+	if val == nil {
+		if f.isBool {
+			return f.parse("true")
+		}
+		return errMissingFlagValue
+	}
+	return f.parse(*val)
 }
 
 func (s *Settings) flagDefsForMode(mode Mode) []flagDef {
@@ -162,18 +182,10 @@ var errMissingFlagValue = errors.New("expected value for flag but got none")
 func valueFlag(name, desc, defDisplay string, required bool, parse func(string) error) flagDef {
 	return flagDef{
 		name:       name,
-		env:        envNameForFlag(name),
 		desc:       desc,
 		defDisplay: defDisplay,
 		required:   required,
 		parse:      parse,
-		applyArgs: func(values []*string) error {
-			val := values[len(values)-1]
-			if val == nil {
-				return errMissingFlagValue
-			}
-			return parse(*val)
-		},
 	}
 }
 
@@ -211,28 +223,18 @@ func durationFlag(dst *time.Duration, name, desc string) flagDef {
 }
 
 func boolFlag(dst *bool, name, desc string) flagDef {
-	parse := func(v string) error {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return err
-		}
-		*dst = b
-		return nil
-	}
 	return flagDef{
 		name:       name,
-		env:        envNameForFlag(name),
 		desc:       desc,
 		defDisplay: strconv.FormatBool(*dst),
 		isBool:     true,
-		parse:      parse,
-		applyArgs: func(values []*string) error {
-			val := values[len(values)-1]
-			if val == nil {
-				*dst = true // flag present without a value -> true
-				return nil
+		parse: func(v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
 			}
-			return parse(*val)
+			*dst = b
+			return nil
 		},
 	}
 }
@@ -247,9 +249,9 @@ func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
 	}
 	return flagDef{
 		name:       name,
-		env:        envNameForFlag(name),
 		desc:       desc,
 		defDisplay: defDisplay,
+		isSlice:    true,
 		additive:   !replace,
 		parse: func(v string) error {
 			items := splitCommaList(v)
@@ -257,21 +259,6 @@ func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
 				*dst = items
 			} else {
 				*dst = append(*dst, items...)
-			}
-			return nil
-		},
-		applyArgs: func(values []*string) error {
-			var parsed []string
-			for _, v := range values {
-				if v == nil {
-					return errMissingFlagValue
-				}
-				parsed = append(parsed, splitCommaList(*v)...)
-			}
-			if replace {
-				*dst = parsed
-			} else {
-				*dst = append(*dst, parsed...)
 			}
 			return nil
 		},

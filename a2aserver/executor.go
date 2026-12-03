@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -45,28 +44,22 @@ type AgentExecutor struct {
 }
 
 type activeRun struct {
-	cancel   context.CancelFunc
-	canceled atomic.Bool
+	cancel context.CancelFunc
 }
 
 var _ a2asrv.AgentExecutor = (*AgentExecutor)(nil)
 
-func buildExecutorTools(base map[string]*tool.Tool) (map[string]*tool.Tool, []*tool.Tool) {
-	toolsByName := make(map[string]*tool.Tool, len(base)+1)
-	maps.Copy(toolsByName, base)
+// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
+func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
+	toolsByName := make(map[string]*tool.Tool, len(rt.ToolsByName)+1)
+	maps.Copy(toolsByName, rt.ToolsByName)
 	if _, exists := toolsByName[consts.A2ARequestInputToolName]; !exists {
 		toolsByName[consts.A2ARequestInputToolName] = RequestInputTool()
 	}
-	return toolsByName, tool.SortedListFromMap(toolsByName)
-}
-
-// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
-func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
-	toolsByName, tools := buildExecutorTools(rt.ToolsByName)
 	return &AgentExecutor{
 		runtime:      rt,
 		toolsByName:  toolsByName,
-		tools:        tools,
+		tools:        tool.SortedListFromMap(toolsByName),
 		instructions: append(slices.Clone(rt.Instructions), a2aSystemInstruction),
 		outputModes:  parseOutputModes(outputModes),
 		contextMap:   contextMap,
@@ -118,14 +111,13 @@ func (e *AgentExecutor) executeTurn(
 
 	if execCtx.StoredTask == nil {
 		submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
-		now := time.Now().UTC().Truncate(time.Millisecond)
-		submitted.Status.Timestamp = &now
+		submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
 		if !yield(submitted, nil) {
 			return
 		}
 	}
 
-	if run.canceled.Load() || runCtx.Err() != nil {
+	if runCtx.Err() != nil {
 		return
 	}
 	if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
@@ -137,7 +129,7 @@ func (e *AgentExecutor) executeTurn(
 		return
 	}
 	defer unlock()
-	if run.canceled.Load() || runCtx.Err() != nil {
+	if runCtx.Err() != nil {
 		return
 	}
 
@@ -168,8 +160,8 @@ func (e *AgentExecutor) executeTurn(
 		yield:           yield,
 	}
 
-	lastErr, stopped := e.consumeEventStream(eventStream, execCtx, run, cancel, sink, yield)
-	if stopped || run.canceled.Load() || runCtx.Err() != nil {
+	lastErr, stopped := consumeEventStream(runCtx, cancel, eventStream, execCtx, sink, yield)
+	if stopped || runCtx.Err() != nil {
 		return
 	}
 
@@ -198,11 +190,11 @@ func (e *AgentExecutor) executeTurn(
 	yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
 }
 
-func (e *AgentExecutor) consumeEventStream(
+func consumeEventStream(
+	runCtx context.Context,
+	cancel context.CancelFunc,
 	eventStream <-chan models.Event,
 	execCtx *a2asrv.ExecutorContext,
-	run *activeRun,
-	cancel context.CancelFunc,
 	sink *artifactSink,
 	yield func(a2a.Event, error) bool,
 ) (lastErr string, stopped bool) {
@@ -216,7 +208,7 @@ func (e *AgentExecutor) consumeEventStream(
 
 	var inSummary bool
 	for rawEv := range eventStream {
-		if run.canceled.Load() {
+		if runCtx.Err() != nil {
 			drainRemaining()
 			return "", true
 		}
@@ -372,7 +364,6 @@ func (e *AgentExecutor) cancelRun(taskID a2a.TaskID) {
 	run := e.active[taskID]
 	e.mu.Unlock()
 	if run != nil {
-		run.canceled.Store(true)
 		run.cancel()
 	}
 }

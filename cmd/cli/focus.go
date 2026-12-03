@@ -24,33 +24,25 @@ func newFocusParser() focusParser {
 
 func (p *focusParser) feed(data []byte) {
 	for _, b := range data {
+		if b == 0x1b {
+			p.state = focusStateESC
+			continue
+		}
 		switch p.state {
-		case focusStateGround:
-			if b == 0x1b {
-				p.state = focusStateESC
-			}
 		case focusStateESC:
-			switch b {
-			case '[':
+			if b == '[' {
 				p.state = focusStateCSI
-			case 0x1b:
-				p.state = focusStateESC
-			default:
+			} else {
 				p.state = focusStateGround
 			}
 		case focusStateCSI:
 			switch b {
 			case 'I':
 				p.focused = true
-				p.state = focusStateGround
 			case 'O':
 				p.focused = false
-				p.state = focusStateGround
-			case 0x1b:
-				p.state = focusStateESC
-			default:
-				p.state = focusStateGround
 			}
+			p.state = focusStateGround
 		}
 	}
 }

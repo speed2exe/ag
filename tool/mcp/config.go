@@ -8,7 +8,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -238,13 +237,12 @@ func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfi
 		}
 		for k, v := range cfg.MCPServers {
 			if v == nil {
-				delete(cfg.MCPServers, k)
 				continue
 			}
 			v.name = k
 			v.path = path
+			merged[k] = v
 		}
-		maps.Copy(merged, cfg.MCPServers)
 	}
 	return merged
 }

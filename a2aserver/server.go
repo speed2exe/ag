@@ -97,18 +97,14 @@ func New(rt *app.Runtime) (*Server, error) {
 		APIKeyHeader: s.A2aServerApiKeyHeader,
 	}
 
-	_, executorTools := buildExecutorTools(rt.ToolsByName)
-	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, executorTools, httpBaseURL, grpcTarget, authCfg)
+	executor := NewAgentExecutor(rt, contextMap, nil)
+	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, executor.Tools(), httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
 	// Keep executor's negotiated output modes aligned with the final card
 	// (including any --a2a-card-path override).
-	outputModes := s.A2aServerOutputModes
-	if len(publicCard.DefaultOutputModes) > 0 {
-		outputModes = publicCard.DefaultOutputModes
-	}
-	executor := NewAgentExecutor(rt, contextMap, outputModes)
+	executor.outputModes = parseOutputModes(publicCard.DefaultOutputModes)
 
 	reqHandler, panicHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
@@ -361,16 +357,9 @@ func (s *Server) shutdown() {
 		}
 		if s.grpcServer != nil {
 			wg.Go(func() {
-				done := make(chan struct{})
-				go func() {
-					s.grpcServer.GracefulStop()
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-shutdownCtx.Done():
-					s.grpcServer.Stop()
-				}
+				stop := context.AfterFunc(shutdownCtx, s.grpcServer.Stop)
+				defer stop()
+				s.grpcServer.GracefulStop()
 			})
 		}
 		wg.Wait()

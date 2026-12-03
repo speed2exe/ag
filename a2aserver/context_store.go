@@ -74,13 +74,10 @@ func (s *ContextMapStore) LockContext(ctx context.Context, contextID string) (fu
 
 	select {
 	case entry.sem <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-entry.sem
-				s.releaseContextLock(contextID, entry)
-			})
-		}, nil
+		return sync.OnceFunc(func() {
+			<-entry.sem
+			s.releaseContextLock(contextID, entry)
+		}), nil
 	case <-ctx.Done():
 		s.releaseContextLock(contextID, entry)
 		return nil, ctx.Err()
@@ -110,9 +107,6 @@ func (s *ContextMapStore) Set(contextID, agCtxID string) error {
 	defer s.mapMu.Unlock()
 
 	next := maps.Clone(s.mapping)
-	if next == nil {
-		next = make(map[string]string, 1)
-	}
 	next[contextID] = agCtxID
 	data, err := json.Marshal(next)
 	if err != nil {

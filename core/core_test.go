@@ -187,7 +187,7 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 	}
 	ctx := state.WithState(context.Background(), st)
 	events := make(chan models.Event, 64)
-	recorder := &contextRecorder{}
+	var recorded []models.Message
 
 	runToolLoop(
 		ctx,
@@ -196,7 +196,7 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 		[]string{"inst"},
 		[]models.Message{&models.UserPrompt{Text: "hello"}},
 		events,
-		recorder,
+		&recorded,
 	)
 
 	if len(model.calls) != 4 {

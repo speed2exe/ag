@@ -39,10 +39,8 @@ func (s *Skills) BuildInstructions() []string {
 		return nil
 	}
 	var instructions []string
-	if len(s.PreloadSkillByFilePath) > 0 {
-		for _, path := range slices.Sorted(maps.Keys(s.PreloadSkillByFilePath)) {
-			instructions = append(instructions, s.PreloadSkillByFilePath[path])
-		}
+	for _, path := range slices.Sorted(maps.Keys(s.PreloadSkillByFilePath)) {
+		instructions = append(instructions, s.PreloadSkillByFilePath[path])
 	}
 	if len(s.SkillByFilePath) > 0 {
 		list := slices.SortedFunc(maps.Values(s.SkillByFilePath), func(a, b *Skill) int {

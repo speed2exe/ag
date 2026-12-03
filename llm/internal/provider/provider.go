@@ -72,12 +72,14 @@ func ParseToolArgsMap(raw string) map[string]any {
 }
 
 // MessageHandler receives normalized conversation messages from WalkMessages.
-// SystemReminder defaults to User when nil.
+// SystemReminder defaults to User when nil. When RequireLeadingUser is true,
+// assistant and tool-call messages preceding the first user message are skipped.
 type MessageHandler struct {
-	User           func(text string)
-	SystemReminder func(text string)
-	Assistant      func(text string)
-	ToolCalls      func(items []*models.ToolCall)
+	RequireLeadingUser bool
+	User               func(text string)
+	SystemReminder     func(text string)
+	Assistant          func(text string)
+	ToolCalls          func(items []*models.ToolCall)
 }
 
 // WalkMessages translates canonical conversation history messages for an LLM
@@ -88,28 +90,38 @@ type MessageHandler struct {
 //   - skips empty ToolCalls batches.
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
 	seenCallIds := make(map[string]struct{})
+	seenUser := false
 	for _, msg := range messages {
 		switch m := msg.(type) {
 		case *models.ContextId:
 			panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
 		case *models.Summary:
+			seenUser = true
 			h.User(m.Text)
 		case *models.UserPrompt:
+			seenUser = true
 			h.User(m.Text)
 		case *models.SystemReminder:
 			if h.SystemReminder != nil {
 				h.SystemReminder(m.Text)
 			} else {
+				seenUser = true
 				h.User(m.Text)
 			}
 		case *models.AgentReasoning:
 			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
 		case *models.AgentResponse:
+			if h.RequireLeadingUser && !seenUser {
+				continue
+			}
 			h.Assistant(m.Text)
 		case *models.OutputErr:
+			if h.RequireLeadingUser && !seenUser {
+				continue
+			}
 			h.Assistant(m.Err)
 		case *models.ToolCalls:
-			if len(m.Items) == 0 {
+			if (h.RequireLeadingUser && !seenUser) || len(m.Items) == 0 {
 				continue
 			}
 			items := make([]*models.ToolCall, 0, len(m.Items))

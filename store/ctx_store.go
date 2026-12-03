@@ -124,25 +124,20 @@ func (s *CtxStore) load(contextId string, visited map[string]bool) ([]models.Mes
 			return nil, fmt.Errorf("failed to read file: %w", err)
 		}
 
-		if suffix == suffixContext {
-			var contextMsg models.ContextId
-			if err := json.Unmarshal(bs, &contextMsg); err != nil {
-				return nil, fmt.Errorf("failed to unmarshal context message: %w", err)
-			}
-			prevCtxMessages, err := s.load(contextMsg.Id, visited)
-			if err != nil {
-				return nil, fmt.Errorf("failed to load previous context: %w", err)
-			}
-			messages = append(prevCtxMessages, messages...)
-			continue
-		}
-
 		msg, err := newMessageForSuffix(suffix)
 		if err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(bs, msg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", suffix, err)
+		}
+		if ctxMsg, ok := msg.(*models.ContextId); ok {
+			prevCtxMessages, err := s.load(ctxMsg.Id, visited)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load previous context: %w", err)
+			}
+			messages = append(prevCtxMessages, messages...)
+			continue
 		}
 		messages = append(messages, msg)
 	}
@@ -183,6 +178,8 @@ func newMessageForSuffix(suffix string) (models.Message, error) {
 	switch suffix {
 	case suffixSummary:
 		return &models.Summary{}, nil
+	case suffixContext:
+		return &models.ContextId{}, nil
 	case suffixUser:
 		return &models.UserPrompt{}, nil
 	case suffixAgentReasoning:

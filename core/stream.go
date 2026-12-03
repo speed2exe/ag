@@ -1,11 +1,9 @@
 package core
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/store"
 )
 
 // toolCallExtractor collects streaming OutputFnCall and OutputFnArgs events
@@ -15,7 +13,7 @@ type toolCallExtractor struct {
 	currentToolName string
 	currentArgs     strings.Builder
 
-	toolCalls *models.ToolCalls
+	toolCalls models.ToolCalls
 }
 
 func (t *toolCallExtractor) extract(event models.Event) {
@@ -96,23 +94,4 @@ func (o *outputAccumulator) finalize() {
 		o.recorded = append(o.recorded, msg)
 		o.reasoning.Reset()
 	}
-}
-
-// contextRecorder records the messages of a conversation turn so they can be
-// persisted to store.CtxStore and reloaded on subsequent turns.
-type contextRecorder struct {
-	store    *store.CtxStore
-	messages []models.Message
-}
-
-func (c *contextRecorder) reset(messages []models.Message) {
-	c.messages = slices.Clone(messages)
-}
-
-func (c *contextRecorder) append(msgs ...models.Message) {
-	c.messages = append(c.messages, msgs...)
-}
-
-func (c *contextRecorder) saveToStore(ctxId string) error {
-	return c.store.Save(ctxId, c.messages)
 }
