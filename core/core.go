@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/speed2exe/ag/consts"
@@ -134,6 +135,7 @@ func runToolLoop(
 
 	maxSteps := st.Settings.MaxStepsAfterUserPrompt
 	step := 0
+	lastInputTokens := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -146,16 +148,20 @@ func runToolLoop(
 		if compacted {
 			recorder.reset(messages)
 			step = 0
+			lastInputTokens = 0
 		}
 
 		step++
-		callMessages := appendStepReminder(messages, step, maxSteps)
+		callMessages := appendStepReminder(messages, step, maxSteps, lastInputTokens, time.Now())
 		extractor := &toolCallExtractor{toolCalls: &models.ToolCalls{}}
 		output := &outputAccumulator{}
 		for ev := range model.GenerateStream(ctx, instructions, tools, callMessages) {
 			events <- ev
 			extractor.extract(ev)
 			output.collect(ev)
+			if u, ok := ev.(*models.TokenUsage); ok && u.InputTokens > 0 {
+				lastInputTokens = u.InputTokens
+			}
 		}
 
 		output.finalize()
@@ -184,13 +190,13 @@ func runToolLoop(
 }
 
 // appendStepReminder returns a copy of messages with an ephemeral
-// SystemReminder appended at the tail so the agent knows its current step and
-// checkpoint budget without mutating the cached prompt prefix or persisted
-// conversation history.
-func appendStepReminder(messages []models.Message, step, maxSteps int) []models.Message {
+// SystemReminder appended at the tail so the agent knows the current date/time,
+// approximate context size, step, and checkpoint budget without mutating the
+// cached prompt prefix or persisted conversation history.
+func appendStepReminder(messages []models.Message, step, maxSteps, contextTokens int, now time.Time) []models.Message {
 	out := make([]models.Message, len(messages)+1)
 	copy(out, messages)
-	out[len(messages)] = &models.SystemReminder{Text: formatStepReminder(step, maxSteps)}
+	out[len(messages)] = &models.SystemReminder{Text: formatStepReminder(step, maxSteps, contextTokens, now)}
 	return out
 }
 
@@ -198,25 +204,46 @@ func appendStepReminder(messages []models.Message, step, maxSteps int) []models.
 // step reminder starts suggesting an on-demand compact before the forced checkpoint.
 const compactReminderThreshold = 5
 
-func formatStepReminder(step, maxSteps int) string {
+const stepReminderTimeLayout = "Mon, 2006-01-02 15:04 MST"
+
+func formatTokenCount(tokens int) string {
+	if tokens >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(tokens)/1000)
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+func formatStepReminder(step, maxSteps, contextTokens int, now time.Time) string {
+	parts := make([]string, 0, 3)
+	if !now.IsZero() {
+		parts = append(parts, "Now: "+now.Format(stepReminderTimeLayout))
+	}
+	if contextTokens > 0 {
+		parts = append(parts, fmt.Sprintf("Context: ~%s tokens", formatTokenCount(contextTokens)))
+	}
+	parts = append(parts, formatStepStatus(step, maxSteps))
+	return "<system-reminder>" + strings.Join(parts, " | ") + "</system-reminder>"
+}
+
+func formatStepStatus(step, maxSteps int) string {
 	if maxSteps <= 0 {
-		return fmt.Sprintf("<system-reminder>Agent loop step %d.</system-reminder>", step)
+		return fmt.Sprintf("Agent loop step %d.", step)
 	}
 	remaining := maxSteps - step
 	switch {
 	case remaining <= 1:
 		return fmt.Sprintf(
-			"<system-reminder>Agent loop step %d/%d. You MUST call `compact` right now.</system-reminder>",
+			"Agent loop step %d/%d. You MUST call `compact` right now.",
 			step, maxSteps,
 		)
 	case remaining <= compactReminderThreshold:
 		return fmt.Sprintf(
-			"<system-reminder>Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.</system-reminder>",
+			"Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.",
 			step, maxSteps, remaining,
 		)
 	default:
 		return fmt.Sprintf(
-			"<system-reminder>Agent loop step %d/%d.</system-reminder>",
+			"Agent loop step %d/%d.",
 			step, maxSteps,
 		)
 	}
