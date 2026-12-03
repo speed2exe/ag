@@ -71,18 +71,22 @@ func New(rt *app.Runtime) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	cleanupListeners := func() {
+	ok := false
+	defer func() {
+		if ok {
+			return
+		}
 		_ = httpLn.Close()
 		if grpcLn != nil {
 			_ = grpcLn.Close()
 		}
-	}
+	}()
 
 	httpBaseURL := strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/")
 	if httpBaseURL == "" {
 		httpBaseURL = defaultHTTPURL(httpLn.Addr().String())
 	}
-	grpcTarget := s.A2aServerGrpcURL
+	grpcTarget := strings.TrimSpace(s.A2aServerGrpcURL)
 	if grpcTarget == "" && grpcLn != nil {
 		grpcTarget = defaultGRPCURL(grpcLn.Addr().String())
 	}
@@ -93,21 +97,21 @@ func New(rt *app.Runtime) (*Server, error) {
 		APIKeyHeader: s.A2aServerApiKeyHeader,
 	}
 
-	executor := NewAgentExecutor(rt, contextMap, s.A2aServerOutputModes)
-	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, executor.Tools(), httpBaseURL, grpcTarget, authCfg)
+	_, executorTools := buildExecutorTools(rt.ToolsByName)
+	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, executorTools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
-		cleanupListeners()
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
 	// Keep executor's negotiated output modes aligned with the final card
 	// (including any --a2a-card-path override).
+	outputModes := s.A2aServerOutputModes
 	if len(publicCard.DefaultOutputModes) > 0 {
-		executor.SetOutputModes(publicCard.DefaultOutputModes)
+		outputModes = publicCard.DefaultOutputModes
 	}
+	executor := NewAgentExecutor(rt, contextMap, outputModes)
 
 	reqHandler, panicHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
-		cleanupListeners()
 		return nil, err
 	}
 
@@ -134,6 +138,7 @@ func New(rt *app.Runtime) (*Server, error) {
 		}
 	}
 
+	ok = true
 	return &Server{
 		publicCard:   publicCard,
 		extendedCard: extendedCard,

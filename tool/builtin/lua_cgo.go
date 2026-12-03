@@ -178,7 +178,6 @@ static int ag_lua_execute(
 		goto cleanup;
 	}
 	if (ag_go_capture_lua_result(state, result_handle, lua_gettop(state)) != 0) {
-		*error_message = ag_lua_error_message(state, "failed to capture Lua result");
 		goto cleanup;
 	}
 
@@ -251,8 +250,8 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		C.ag_cancel_flag_free(cancelFlag)
 	}()
 
-	var result any
-	handle := cgo.NewHandle(&result)
+	var capture luaCapture
+	handle := cgo.NewHandle(&capture)
 	defer handle.Delete()
 
 	name := C.CString(input.Name)
@@ -274,6 +273,9 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if capture.err != nil {
+			return nil, fmt.Errorf("failed to capture Lua result: %w", capture.err)
+		}
 		messageText := "unknown Lua error"
 		if message != nil {
 			messageText = C.GoString(message)
@@ -286,14 +288,18 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 	return &models.LuaOutput{
 		Stdout: C.GoStringN(stdout, C.int(stdoutSize)),
 		Stderr: C.GoStringN(stderr, C.int(stderrSize)),
-		Result: result,
+		Result: capture.result,
 	}, nil
 }
 
+type luaCapture struct {
+	result any
+	err    error
+}
+
 func captureLuaResult(state *C.lua_State, handle uintptr, resultCount int) C.int {
-	resultPtr, ok := cgo.Handle(handle).Value().(*any)
+	capture, ok := cgo.Handle(handle).Value().(*luaCapture)
 	if !ok {
-		pushLuaError(state, "invalid Lua result callback")
 		return -1
 	}
 	if resultCount == 0 {
@@ -304,22 +310,13 @@ func captureLuaResult(state *C.lua_State, handle uintptr, resultCount int) C.int
 	for index := range values {
 		val, err := readLuaJSONValue(state, C.int(index-resultCount), make(map[unsafe.Pointer]bool), 0)
 		if err != nil {
-			pushLuaError(state, fmt.Sprintf("failed to capture Lua result: %v", err))
+			capture.err = err
 			return -1
 		}
 		values[index] = val
 	}
-	*resultPtr = unwrapLuaResults(values)
+	capture.result = unwrapLuaResults(values)
 	return 0
-}
-
-func pushLuaError(state *C.lua_State, message string) {
-	if C.lua_checkstack(state, 1) == 0 {
-		return
-	}
-	text := C.CBytes([]byte(message))
-	defer C.free(text)
-	C.lua_pushlstring(state, (*C.char)(text), C.size_t(len(message)))
 }
 
 func readLuaJSONValue(
@@ -369,7 +366,8 @@ func readLuaJSONValue(
 				tb.addString(C.GoStringN(key, C.int(length)), value)
 			case C.LUA_TNUMBER:
 				keyNum := float64(C.ag_lua_tonumber(state, -2))
-				if _, ok := luaTableIndex(keyNum); !ok {
+				idx, ok := luaTableIndex(keyNum)
+				if !ok {
 					C.ag_lua_pop(state, 2)
 					return nil, errLuaInvalidKey
 				}
@@ -378,7 +376,7 @@ func readLuaJSONValue(
 					C.ag_lua_pop(state, 2)
 					return nil, err
 				}
-				_ = tb.addNumber(keyNum, value)
+				tb.addIndex(idx, value)
 			default:
 				C.ag_lua_pop(state, 2)
 				return nil, errLuaInvalidKey

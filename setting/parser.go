@@ -15,6 +15,9 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
 		"help": {name: "help", short: "h", isBool: true},
 	}
 	for _, def := range defs {
+		if _, exists := defByLong[def.name]; exists {
+			panic(fmt.Sprintf("duplicate option: --%s", def.name))
+		}
 		defByLong[def.name] = def
 		if def.short != "" {
 			if _, exists := longByShort[def.short]; exists {

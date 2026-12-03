@@ -225,6 +225,16 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 	} else if pageSize < 1 || pageSize > maxListPageSize {
 		return nil, fmt.Errorf("page size must be between 1 and %d inclusive, got %d: %w", maxListPageSize, pageSize, a2a.ErrInvalidRequest)
 	}
+	var (
+		cursorTime time.Time
+		cursorID   a2a.TaskID
+	)
+	if req.PageToken != "" {
+		cursorTime, cursorID, err = decodePageToken(req.PageToken)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	filtered := s.filterTasks(userName, req)
 	totalSize := len(filtered)
@@ -232,10 +242,7 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 		return compareTaskDesc(a.LastUpdated, a.Task.ID, b.LastUpdated, b.Task.ID)
 	})
 
-	page, nextPageToken, err := paginateTasks(filtered, req.PageToken, pageSize)
-	if err != nil {
-		return nil, err
-	}
+	page, nextPageToken := paginateTasks(filtered, req.PageToken != "", cursorTime, cursorID, pageSize)
 
 	result, err := projectTaskPage(page, req)
 	if err != nil {
@@ -279,13 +286,9 @@ func (s *FileTaskStore) filterTasks(userName string, req *a2a.ListTasksRequest) 
 	return filtered
 }
 
-func paginateTasks(sorted []*persistedTask, pageToken string, pageSize int) ([]*persistedTask, string, error) {
+func paginateTasks(sorted []*persistedTask, hasCursor bool, cursorTime time.Time, cursorID a2a.TaskID, pageSize int) ([]*persistedTask, string) {
 	page := sorted
-	if pageToken != "" {
-		cursorTime, cursorID, err := decodePageToken(pageToken)
-		if err != nil {
-			return nil, "", err
-		}
+	if hasCursor {
 		idx, found := slices.BinarySearchFunc(sorted, struct{}{}, func(rec *persistedTask, _ struct{}) int {
 			return compareTaskDesc(rec.LastUpdated, rec.Task.ID, cursorTime, cursorID)
 		})
@@ -301,19 +304,19 @@ func paginateTasks(sorted []*persistedTask, pageToken string, pageSize int) ([]*
 		nextPageToken = encodePageToken(last.LastUpdated, last.Task.ID)
 		page = page[:pageSize]
 	}
-	return page, nextPageToken, nil
+	return page, nextPageToken
 }
 
 func projectTaskPage(page []*persistedTask, req *a2a.ListTasksRequest) ([]*a2a.Task, error) {
+	historyLen := defaultListHistoryLength
+	if req.HistoryLength != nil {
+		historyLen = *req.HistoryLength
+	}
 	result := make([]*a2a.Task, 0, len(page))
 	for _, rec := range page {
 		taskCopy, err := deepCopyA2A(rec.Task)
 		if err != nil {
 			return nil, err
-		}
-		historyLen := defaultListHistoryLength
-		if req.HistoryLength != nil {
-			historyLen = *req.HistoryLength
 		}
 		if historyLen <= 0 {
 			taskCopy.History = []*a2a.Message{}

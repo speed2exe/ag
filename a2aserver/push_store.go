@@ -81,10 +81,9 @@ func (s *FilePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	toSave.TaskID = taskID
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	configs := s.configs[taskID]
 	if _, exists := configs[toSave.ID]; !exists && len(configs) >= maxPushConfigsPerTask {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: task %s already has the maximum number of push notification configs (%d)", a2a.ErrInvalidParams, taskID, maxPushConfigsPerTask)
 	}
 
@@ -95,36 +94,37 @@ func (s *FilePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	next[toSave.ID] = toSave
 
 	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
 	}
 	s.configs[taskID] = next
+	s.mu.Unlock()
+
 	return deepCopyA2A(toSave)
 }
 
 // Get implements push.ConfigStore.
 func (s *FilePushConfigStore) Get(_ context.Context, taskID a2a.TaskID, configID string) (*a2a.PushConfig, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	cfg := s.configs[taskID][configID]
+	s.mu.RUnlock()
 
-	if configs, ok := s.configs[taskID]; ok {
-		if cfg, ok := configs[configID]; ok {
-			return deepCopyA2A(cfg)
-		}
+	if cfg == nil {
+		return nil, push.ErrPushConfigNotFound
 	}
-	return nil, push.ErrPushConfigNotFound
+	return deepCopyA2A(cfg)
 }
 
 // List implements push.ConfigStore.
 func (s *FilePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a.PushConfig, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	configs := s.configs[taskID]
+	s.mu.RUnlock()
+
 	if len(configs) == 0 {
 		return []*a2a.PushConfig{}, nil
 	}
-	ids := slices.Collect(maps.Keys(configs))
-	slices.Sort(ids)
+	ids := slices.Sorted(maps.Keys(configs))
 
 	result := make([]*a2a.PushConfig, 0, len(ids))
 	for _, id := range ids {

@@ -37,6 +37,39 @@ func New(s *setting.Settings) *Client {
 	}
 }
 
+// usageAccumulator tracks Anthropic's separate uncached, cache-creation, and
+// cache-read input counters across message_start and message_delta events so
+// TokenUsage.InputTokens reports total input tokens consistently with OpenAI
+// and Gemini.
+type usageAccumulator struct {
+	inputTokens           int
+	cacheCreationTokens   int
+	cacheReadTokens       int
+	outputTokens          int
+	outputTokensReasoning int
+}
+
+func (u *usageAccumulator) updateInput(input, cacheCreate, cacheRead int64) {
+	if input > 0 {
+		u.inputTokens = int(input)
+	}
+	if cacheCreate > 0 {
+		u.cacheCreationTokens = int(cacheCreate)
+	}
+	if cacheRead > 0 {
+		u.cacheReadTokens = int(cacheRead)
+	}
+}
+
+func (u *usageAccumulator) toModel() *models.TokenUsage {
+	return &models.TokenUsage{
+		InputTokens:           u.inputTokens + u.cacheCreationTokens + u.cacheReadTokens,
+		InputTokensCached:     u.cacheReadTokens,
+		OutputTokens:          u.outputTokens,
+		OutputTokensReasoning: u.outputTokensReasoning,
+	}
+}
+
 // GenerateStream streams a Messages API response as models.Event values.
 func (c *Client) GenerateStream(
 	ctx context.Context,
@@ -61,13 +94,13 @@ func (c *Client) GenerateStream(
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		var usage models.TokenUsage
+		var usage usageAccumulator
 		for stream.Next() {
 			anEvent := stream.Current()
 			switch anEvent.Type {
 			case "message_start":
-				usage.InputTokens = int(anEvent.Message.Usage.InputTokens)
-				usage.InputTokensCached = int(anEvent.Message.Usage.CacheReadInputTokens)
+				u := anEvent.Message.Usage
+				usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
 			case "content_block_start":
 				if anEvent.ContentBlock.Type == "tool_use" {
 					if !emit(&models.OutputFnCall{
@@ -92,17 +125,12 @@ func (c *Client) GenerateStream(
 					return nil
 				}
 			case "message_delta":
-				if anEvent.Usage.InputTokens > 0 {
-					usage.InputTokens = int(anEvent.Usage.InputTokens)
-				}
-				if anEvent.Usage.CacheReadInputTokens > 0 {
-					usage.InputTokensCached = int(anEvent.Usage.CacheReadInputTokens)
-				}
-				usage.OutputTokens = int(anEvent.Usage.OutputTokens)
-				usage.OutputTokensReasoning = int(anEvent.Usage.OutputTokensDetails.ThinkingTokens)
+				u := anEvent.Usage
+				usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
+				usage.outputTokens = int(u.OutputTokens)
+				usage.outputTokensReasoning = int(u.OutputTokensDetails.ThinkingTokens)
 				if anEvent.Delta.StopReason != "" {
-					u := usage
-					if !emit(&u) {
+					if !emit(usage.toModel()) {
 						return nil
 					}
 				}
@@ -132,35 +160,29 @@ func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamR
 
 func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
-	for _, msg := range messages {
-		switch m := msg.(type) {
-		case *models.ContextId:
-			panic("ContextId must be expanded before calling Anthropic API")
-		case *models.Summary:
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, textBlock(m.Text))
-		case *models.UserPrompt:
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, textBlock(m.Text))
-		case *models.SystemReminder:
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, textBlock(m.Text))
-		case *models.AgentReasoning:
-			// Omitted: plain reasoning text lacks Anthropic thinking signatures.
-		case *models.AgentResponse:
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, textBlock(m.Text))
-		case *models.OutputErr:
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, textBlock(m.Err))
-		case *models.ToolCalls:
-			if len(m.Items) == 0 {
-				continue
+	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
+		User: func(text string) {
+			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, textBlock(text))
+		},
+		Assistant: func(text string) {
+			// Anthropic Messages API requires the first message to have role "user".
+			if len(res) == 0 {
+				return
 			}
-			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.Items))
-			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.Items))
-			for _, tc := range m.Items {
+			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, textBlock(text))
+		},
+		ToolCalls: func(items []*models.ToolCall) {
+			if len(res) == 0 {
+				return
+			}
+			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+			for _, tc := range items {
 				useBlocks = append(useBlocks, anthropic.ContentBlockParamUnion{
 					OfToolUse: &anthropic.ToolUseBlockParam{
-						ID:     tc.CallId,
-						Input:  provider.ParseToolArgsMap(tc.Args),
-						Name:   tc.Name,
-						Caller: anthropic.ToolUseBlockParamCallerUnion{OfDirect: &anthropic.DirectCallerParam{}},
+						ID:    tc.CallId,
+						Input: provider.ParseToolArgsMap(tc.Args),
+						Name:  tc.Name,
 					},
 				})
 				resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
@@ -174,10 +196,8 @@ func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
-		default:
-			panic(fmt.Sprintf("unsupported message type: %T", msg))
-		}
-	}
+		},
+	})
 	return res
 }
 

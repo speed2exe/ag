@@ -31,7 +31,7 @@ const (
 )
 
 // AgentExecutor adapts the ag agentic loop (core.GenerateStream) to the
-// a2asrv.AgentExecutor and a2asrv.AgentExecutionCleaner interfaces.
+// a2asrv.AgentExecutor interface.
 type AgentExecutor struct {
 	runtime      *app.Runtime
 	toolsByName  map[string]*tool.Tool
@@ -49,34 +49,29 @@ type activeRun struct {
 	canceled atomic.Bool
 }
 
-var (
-	_ a2asrv.AgentExecutor         = (*AgentExecutor)(nil)
-	_ a2asrv.AgentExecutionCleaner = (*AgentExecutor)(nil)
-)
+var _ a2asrv.AgentExecutor = (*AgentExecutor)(nil)
 
-// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
-func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
-	toolsByName := make(map[string]*tool.Tool, len(rt.ToolsByName)+1)
-	maps.Copy(toolsByName, rt.ToolsByName)
+func buildExecutorTools(base map[string]*tool.Tool) (map[string]*tool.Tool, []*tool.Tool) {
+	toolsByName := make(map[string]*tool.Tool, len(base)+1)
+	maps.Copy(toolsByName, base)
 	if _, exists := toolsByName[consts.A2ARequestInputToolName]; !exists {
 		toolsByName[consts.A2ARequestInputToolName] = RequestInputTool()
 	}
+	return toolsByName, tool.SortedListFromMap(toolsByName)
+}
 
+// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
+func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
+	toolsByName, tools := buildExecutorTools(rt.ToolsByName)
 	return &AgentExecutor{
 		runtime:      rt,
 		toolsByName:  toolsByName,
-		tools:        tool.SortedListFromMap(toolsByName),
+		tools:        tools,
 		instructions: append(slices.Clone(rt.Instructions), a2aSystemInstruction),
 		outputModes:  parseOutputModes(outputModes),
 		contextMap:   contextMap,
 		active:       make(map[a2a.TaskID]*activeRun),
 	}
-}
-
-// SetOutputModes replaces the negotiated output MIME types (used to align the
-// executor with final AgentCard overrides before serving requests).
-func (e *AgentExecutor) SetOutputModes(outputModes []string) {
-	e.outputModes = parseOutputModes(outputModes)
 }
 
 // Tools returns the sorted tool list exposed to the LLM (including a2a_request_input).
@@ -178,10 +173,6 @@ func (e *AgentExecutor) executeTurn(
 		return
 	}
 
-	if err := e.contextMap.Set(execCtx.ContextID, nextAgCtxID); err != nil {
-		log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
-	}
-
 	if lastErr != "" {
 		if sink.streamText && !sink.flushFinal() {
 			return
@@ -189,6 +180,10 @@ func (e *AgentExecutor) executeTurn(
 		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(lastErr))
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg), nil)
 		return
+	}
+
+	if err := e.contextMap.Set(execCtx.ContextID, nextAgCtxID); err != nil {
+		log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
 	}
 
 	if !sink.flushFinal() {
@@ -227,9 +222,12 @@ func (e *AgentExecutor) consumeEventStream(
 		}
 		switch ev := rawEv.(type) {
 		case *models.Log:
-			inSummary = !strings.HasPrefix(ev.Text, "Finished")
-		case *models.Compacted:
-			inSummary = false
+			switch ev.Kind {
+			case models.LogSummaryStart:
+				inSummary = true
+			case models.LogSummaryEnd:
+				inSummary = false
+			}
 		case *models.OutputText:
 			if inSummary || ev.Text == "" {
 				continue
@@ -325,7 +323,7 @@ func buildInputRequiredEvent(
 	if outputMediaType == jsonOutputMimeType {
 		payload := map[string]any{"prompt": inputPrompt}
 		if len(inputMeta) > 0 {
-			payload["metadata"] = inputMeta
+			payload["metadata"] = maps.Clone(inputMeta)
 		}
 		statusPart = &a2a.Part{
 			Content:   a2a.Data{Value: payload},
@@ -334,11 +332,11 @@ func buildInputRequiredEvent(
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)
 	if len(inputMeta) > 0 {
-		msg.Metadata = inputMeta
+		msg.Metadata = maps.Clone(inputMeta)
 	}
 	statusEv := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, msg)
 	if len(inputMeta) > 0 {
-		statusEv.Metadata = inputMeta
+		statusEv.Metadata = maps.Clone(inputMeta)
 	}
 	return statusEv
 }
@@ -353,11 +351,6 @@ func (e *AgentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContex
 		e.cancelRun(execCtx.TaskID)
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
 	}
-}
-
-// Cleanup implements a2asrv.AgentExecutionCleaner.
-func (e *AgentExecutor) Cleanup(_ context.Context, execCtx *a2asrv.ExecutorContext, _ a2a.SendMessageResult, _ error) {
-	e.cancelRun(execCtx.TaskID)
 }
 
 func (e *AgentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) {

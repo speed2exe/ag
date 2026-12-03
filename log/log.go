@@ -8,6 +8,7 @@ import (
 	"io"
 	stdlog "log"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 )
@@ -16,25 +17,31 @@ var (
 	enabled atomic.Bool
 	mu      sync.RWMutex
 	logFile *os.File
+	logger  = stdlog.New(io.Discard, "", stdlog.LstdFlags)
 )
 
-// Init truncates or creates filepath and redirects the standard library logger
-// to it. Calling Init with an empty filepath disables logging and closes any
-// previously opened log file.
-func Init(filepath string) error {
+// Init truncates or creates path and directs package log output to it.
+// Calling Init with an empty path disables logging and closes any previously
+// opened log file.
+func Init(path string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
 	closeLocked()
-	if filepath == "" {
+	if path == "" {
 		return nil
 	}
-	f, err := os.Create(filepath)
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("failed to create log directory: %w", err)
+		}
+	}
+	f, err := os.Create(path)
 	if err != nil {
 		return fmt.Errorf("failed to open log file: %w", err)
 	}
 	logFile = f
-	stdlog.SetOutput(f)
+	logger.SetOutput(f)
 	enabled.Store(true)
 	return nil
 }
@@ -48,7 +55,7 @@ func Close() error {
 
 func closeLocked() error {
 	enabled.Store(false)
-	stdlog.SetOutput(io.Discard)
+	logger.SetOutput(io.Discard)
 	if logFile == nil {
 		return nil
 	}
@@ -66,7 +73,7 @@ func logf(prefix, format string, v ...any) {
 	if logFile == nil {
 		return
 	}
-	stdlog.Printf(prefix+format, v...)
+	logger.Printf(prefix+format, v...)
 }
 
 // Infof logs a formatted message at INFO level. It is a no-op when logging is disabled.

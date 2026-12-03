@@ -12,12 +12,9 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-// StreamBufferSize is the default channel buffer capacity for provider event streams.
-const StreamBufferSize = 64
+const streamBufferSize = 64
 
-// Emit sends ev on events unless ctx is cancelled first. Returns false if ctx
-// was cancelled before the event could be sent.
-func Emit(ctx context.Context, events chan<- models.Event, ev models.Event) bool {
+func emit(ctx context.Context, events chan<- models.Event, ev models.Event) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -33,14 +30,14 @@ func Emit(ctx context.Context, events chan<- models.Event, ev models.Event) bool
 // event channel that closes when run returns. If run returns a non-nil error
 // while ctx is still active, the error is emitted as a *models.OutputErr.
 func Stream(ctx context.Context, run func(emit func(models.Event) bool) error) <-chan models.Event {
-	events := make(chan models.Event, StreamBufferSize)
+	events := make(chan models.Event, streamBufferSize)
 	go func() {
 		defer close(events)
-		emit := func(ev models.Event) bool {
-			return Emit(ctx, events, ev)
+		send := func(ev models.Event) bool {
+			return emit(ctx, events, ev)
 		}
-		if err := run(emit); err != nil && ctx.Err() == nil {
-			emit(&models.OutputErr{Err: err.Error()})
+		if err := run(send); err != nil && ctx.Err() == nil {
+			send(&models.OutputErr{Err: err.Error()})
 		}
 	}()
 	return events
@@ -68,5 +65,68 @@ func ParseToolArgsMap(raw string) map[string]any {
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &args)
 	}
+	if args == nil {
+		args = map[string]any{}
+	}
 	return args
+}
+
+// MessageHandler receives normalized conversation messages from WalkMessages.
+// SystemReminder defaults to User when nil.
+type MessageHandler struct {
+	User           func(text string)
+	SystemReminder func(text string)
+	Assistant      func(text string)
+	ToolCalls      func(items []*models.ToolCall)
+}
+
+// WalkMessages translates canonical conversation history messages for an LLM
+// provider, enforcing shared invariants:
+//   - panics on unexpanded *models.ContextId or unknown message types,
+//   - omits *models.AgentReasoning (providers lack persisted signatures/IDs),
+//   - deduplicates repeated non-empty ToolCall.CallId entries, and
+//   - skips empty ToolCalls batches.
+func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
+	seenCallIds := make(map[string]struct{})
+	for _, msg := range messages {
+		switch m := msg.(type) {
+		case *models.ContextId:
+			panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
+		case *models.Summary:
+			h.User(m.Text)
+		case *models.UserPrompt:
+			h.User(m.Text)
+		case *models.SystemReminder:
+			if h.SystemReminder != nil {
+				h.SystemReminder(m.Text)
+			} else {
+				h.User(m.Text)
+			}
+		case *models.AgentReasoning:
+			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
+		case *models.AgentResponse:
+			h.Assistant(m.Text)
+		case *models.OutputErr:
+			h.Assistant(m.Err)
+		case *models.ToolCalls:
+			if len(m.Items) == 0 {
+				continue
+			}
+			items := make([]*models.ToolCall, 0, len(m.Items))
+			for _, tc := range m.Items {
+				if tc.CallId != "" {
+					if _, seen := seenCallIds[tc.CallId]; seen {
+						continue
+					}
+					seenCallIds[tc.CallId] = struct{}{}
+				}
+				items = append(items, tc)
+			}
+			if len(items) > 0 {
+				h.ToolCalls(items)
+			}
+		default:
+			panic(fmt.Sprintf("unsupported message type: %T", msg))
+		}
+	}
 }

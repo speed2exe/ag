@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"testing"
 	"time"
 
@@ -71,5 +72,27 @@ func TestBashCancelKillsChildProcessGroup(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("bash cancel took too long (%v), child process may have leaked", elapsed)
+	}
+}
+
+func TestLuaCaptureErrorParity(t *testing.T) {
+	luaTool := Lua()
+	tests := []struct {
+		name   string
+		script string
+		want   error
+	}{
+		{name: "cyclic table", script: "local t = {}; t.self = t; return t", want: errLuaCyclicTable},
+		{name: "non-finite number", script: "return 0/0", want: errLuaNonFinite},
+		{name: "invalid key", script: "return {[true] = 1}", want: errLuaInvalidKey},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args, _ := json.Marshal(models.LuaInput{Name: "err.lua", Script: tc.script})
+			_, err := luaTool.Call(t.Context(), args)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want errors.Is(_, %v)", err, tc.want)
+			}
+		})
 	}
 }

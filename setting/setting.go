@@ -146,10 +146,11 @@ func InitA2AServer() (*Settings, error) {
 }
 
 func initWithMode(mode Mode) (*Settings, error) {
-	s, err := parseConfig(mode, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
+	p := defaultSettings()
+	defs := p.flagDefsForMode(mode)
+	s, err := parseConfigWithDefs(mode, &p, defs, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
 	if errors.Is(err, errHelp) {
-		p := defaultSettings()
-		printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(mode), mode)
+		printHelp(os.Stdout, os.Args[0], defs, mode)
 		os.Exit(0)
 	}
 	return s, err
@@ -165,8 +166,18 @@ func parseConfig(
 	stdin io.Reader,
 ) (*Settings, error) {
 	p := defaultSettings()
-	defs := p.flagDefsForMode(mode)
+	return parseConfigWithDefs(mode, &p, p.flagDefsForMode(mode), argv, lookupEnv, stdinIsTerm, stdin)
+}
 
+func parseConfigWithDefs(
+	mode Mode,
+	p *Settings,
+	defs []flagDef,
+	argv []string,
+	lookupEnv func(string) (string, bool),
+	stdinIsTerm bool,
+	stdin io.Reader,
+) (*Settings, error) {
 	cliArgs, err := parseCliArgs(argv, defs)
 	if err != nil {
 		if errors.Is(err, errHelp) {
@@ -177,7 +188,8 @@ func parseConfig(
 
 	for _, f := range defs {
 		applied := false
-		if f.env != "" {
+		cliValues, hasCLI := cliArgs[f.name]
+		if f.env != "" && (!hasCLI || f.additive) {
 			if value, ok := lookupEnv(f.env); ok {
 				if err := f.parse(value); err != nil {
 					return nil, fmt.Errorf("error initializing settings: error parsing environment variable %s: %w", f.env, err)
@@ -185,8 +197,8 @@ func parseConfig(
 				applied = true
 			}
 		}
-		if values, ok := cliArgs[f.name]; ok {
-			if err := f.applyArgs(values); err != nil {
+		if hasCLI {
+			if err := f.applyArgs(cliValues); err != nil {
 				return nil, fmt.Errorf("error initializing settings: error parsing command-line argument --%s: %w", f.name, err)
 			}
 			applied = true
@@ -214,5 +226,5 @@ func parseConfig(
 		}
 	}
 
-	return &p, nil
+	return p, nil
 }

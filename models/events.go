@@ -41,8 +41,21 @@ type TokenUsage struct {
 
 func (*TokenUsage) isEvent() {}
 
+// LogKind categorizes a Log lifecycle event so consumers (such as A2A servers)
+// can identify internal summarization boundaries without parsing English text.
+type LogKind int
+
+const (
+	LogInfo LogKind = iota
+	LogSummaryStart
+	LogSummaryEnd
+)
+
 // Log carries a status or progress message (e.g. summarization start/finish).
-type Log struct{ Text string }
+type Log struct {
+	Text string
+	Kind LogKind
+}
 
 func (*Log) isEvent() {}
 
@@ -51,9 +64,3 @@ func (*Log) isEvent() {}
 type Spin struct{}
 
 func (*Spin) isEvent() {}
-
-// Compacted notifies listeners that the active conversation history was
-// replaced by Messages after compaction.
-type Compacted struct{ Messages []Message }
-
-func (*Compacted) isEvent() {}

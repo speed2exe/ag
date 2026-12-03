@@ -84,14 +84,15 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 			tb.addString(name, converted)
 		case lua.NumberKind:
 			number, _ := key.AsNumber()
-			if _, ok := luaTableIndex(number); !ok {
+			idx, ok := luaTableIndex(number)
+			if !ok {
 				return nil, errLuaInvalidKey
 			}
 			converted, err := luaValueToJSON(value, ancestors, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			_ = tb.addNumber(number, converted)
+			tb.addIndex(idx, converted)
 		default:
 			return nil, errLuaInvalidKey
 		}

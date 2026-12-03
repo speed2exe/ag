@@ -60,7 +60,7 @@ func validateLuaNumber(number float64) (float64, error) {
 
 func luaTableIndex(number float64) (int, bool) {
 	if math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number ||
-		number < 1 || number >= float64(int(^uint(0)>>1)) {
+		number < 1 || number >= float64(math.MaxInt) {
 		return 0, false
 	}
 	return int(number), true
@@ -82,13 +82,8 @@ func (b *luaTableBuilder) addString(key string, val any) {
 	b.object[key] = val
 }
 
-func (b *luaTableBuilder) addNumber(key float64, val any) error {
-	idx, ok := luaTableIndex(key)
-	if !ok {
-		return errLuaInvalidKey
-	}
+func (b *luaTableBuilder) addIndex(idx int, val any) {
 	b.array[idx] = val
-	return nil
 }
 
 func (b *luaTableBuilder) finalize() (any, error) {

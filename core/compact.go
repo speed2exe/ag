@@ -9,6 +9,7 @@ import (
 
 	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/llm"
+	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/state"
@@ -88,11 +89,11 @@ func maybeCompactMessages(
 		if ctx.Err() != nil {
 			return messages, false, false
 		}
+		log.Warnf("failed to %s messages: %v", action, err)
 		st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to %s messages: %v\n", action, err), printer.Reset)
 		return messages, false, true
 	}
 
-	events <- &models.Compacted{Messages: slices.Clone(next)}
 	events <- &models.Spin{}
 	return next, true, true
 }
@@ -189,11 +190,19 @@ func summarizeMessagesWithPrompt(
 	messages []models.Message,
 	summaryPrompt, startLog, endLog string,
 	listener chan<- models.Event,
-) (*models.Summary, error) {
-	listener <- &models.Log{Text: startLog}
+) (summary *models.Summary, retErr error) {
+	listener <- &models.Log{Text: startLog, Kind: models.LogSummaryStart}
 	listener <- &models.Spin{}
 	defer func() {
-		listener <- &models.Log{Text: endLog}
+		endText := endLog
+		if retErr != nil {
+			if ctx.Err() != nil {
+				endText = "Cancelled summarizing messages."
+			} else {
+				endText = "Failed summarizing messages."
+			}
+		}
+		listener <- &models.Log{Text: endText, Kind: models.LogSummaryEnd}
 	}()
 
 	// Pass the active instructions and tools alongside the cloned history so

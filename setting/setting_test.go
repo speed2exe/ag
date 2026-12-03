@@ -66,3 +66,29 @@ func TestParseConfigSliceMissingValueErrors(t *testing.T) {
 		t.Fatal("expected error for missing value on --a2a-input-modes, got nil")
 	}
 }
+
+func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
+	env := map[string]string{
+		"AG_LLM_PROVIDER": "",
+		"AG_CONTEXT_TTL":  "not-a-duration",
+		"AG_SKILL_PATHS":  "env1,env2",
+	}
+	lookup := func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	}
+	s, err := parseConfig(ModeCLI, []string{
+		"--llm-provider=openai",
+		"--context-ttl=1h",
+		"--skill-paths=cli1",
+	}, lookup, true, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s.LlmProvider != LlmProviderOpenAI {
+		t.Fatalf("LlmProvider = %q, want openai", s.LlmProvider)
+	}
+	if !slices.Equal(s.SkillPaths, []string{"env1", "env2", "cli1"}) {
+		t.Fatalf("SkillPaths = %v, want [env1 env2 cli1]", s.SkillPaths)
+	}
+}

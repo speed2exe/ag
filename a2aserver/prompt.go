@@ -2,7 +2,8 @@ package a2aserver
 
 import (
 	"encoding/base64"
-	stdjson "encoding/json" // required for a2a-go v1 custom JSON marshalers
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"mime"
 	"strings"
@@ -68,7 +69,7 @@ func mediaTypeMatches(pattern, candidate string) bool {
 func emitJSONArtifact(execCtx *a2asrv.ExecutorContext, text string, yield func(a2a.Event, error) bool) bool {
 	var payload any
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || stdjson.Unmarshal([]byte(trimmed), &payload) != nil {
+	if trimmed == "" || json.Unmarshal([]byte(trimmed), &payload) != nil {
 		payload = map[string]any{"text": text}
 	}
 	part := &a2a.Part{
@@ -97,12 +98,12 @@ func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
 	}
 
 	if len(execCtx.Message.Metadata) > 0 {
-		if bs, err := stdjson.Marshal(execCtx.Message.Metadata); err == nil {
+		if bs, err := json.Marshal(execCtx.Message.Metadata); err == nil {
 			sections = append(sections, "[Message Metadata]\n"+string(bs))
 		}
 	}
 	if len(execCtx.Metadata) > 0 {
-		if bs, err := stdjson.Marshal(execCtx.Metadata); err == nil {
+		if bs, err := json.Marshal(execCtx.Metadata); err == nil {
 			sections = append(sections, "[Request Metadata]\n"+string(bs))
 		}
 	}
@@ -123,7 +124,7 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 		case a2a.Text:
 			chunks = append(chunks, string(content))
 		case a2a.Data:
-			bs, err := stdjson.MarshalIndent(content.Value, "", "  ")
+			bs, err := json.Marshal(content.Value, jsontext.WithIndent("  "))
 			if err != nil {
 				return "", fmt.Errorf("parts[%d]: failed to encode data part (%w): %w", i, err, a2a.ErrInvalidParams)
 			}

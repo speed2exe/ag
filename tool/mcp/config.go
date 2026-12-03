@@ -162,9 +162,17 @@ func (headers headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Tool) (*tool.Tool, error) {
-	schema, err := json.Marshal(mt.InputSchema, json.Deterministic(true))
+	rawSchema := mt.InputSchema
+	if rawSchema == nil {
+		rawSchema = map[string]any{"type": "object"}
+	}
+	schema, err := json.Marshal(rawSchema, json.Deterministic(true))
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal input schema: %w", err)
+	}
+	trimmed := bytes.TrimSpace(schema)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("input schema must be a JSON object, got %s", string(trimmed))
 	}
 	return &tool.Tool{
 		Name:        fmt.Sprintf("%s_%s", cfg.name, mt.Name),

@@ -16,6 +16,7 @@ type flagDef struct {
 	defDisplay string
 	required   bool
 	isBool     bool
+	additive   bool // when true, CLI values append to env values instead of overriding them
 	parse      func(string) error
 	applyArgs  func([]*string) error
 }
@@ -249,6 +250,7 @@ func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
 		env:        envNameForFlag(name),
 		desc:       desc,
 		defDisplay: defDisplay,
+		additive:   !replace,
 		parse: func(v string) error {
 			items := splitCommaList(v)
 			if replace {

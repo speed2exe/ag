@@ -6,7 +6,7 @@ package a2a
 import (
 	"context"
 	"crypto/tls"
-	stdjson "encoding/json" // required for a2a-go v1 custom JSON unmarshalers
+	stdjson "encoding/json" // required for *stdjson.SyntaxError returned by a2av0.NewAgentCardParser
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -57,37 +57,35 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 		return &Clients{}
 	}
 
-	logf := func(format string, args ...any) {
-		if log != nil {
-			log(fmt.Sprintf(format, args...))
-		}
-	}
-
 	resolver := &agentcard.Resolver{CardParser: compatCardParser()}
 	factory := newClientFactory()
 
 	results := make([]*agent, len(unique))
+	logs := make([]string, len(unique))
 	var wg sync.WaitGroup
 	for i, rawURL := range unique {
 		wg.Go(func() {
 			card, err := resolveCard(ctx, resolver, rawURL)
 			if err != nil {
-				logf("warning: failed to resolve A2A agent card %q: %v; skipping\n", rawURL, err)
+				logs[i] = fmt.Sprintf("warning: failed to resolve A2A agent card %q: %v; skipping\n", rawURL, err)
 				return
 			}
 			client, err := factory.CreateFromCard(ctx, card)
 			if err != nil {
-				logf("warning: failed to create A2A client for %q (%s): %v; skipping\n", rawURL, card.Name, err)
+				logs[i] = fmt.Sprintf("warning: failed to create A2A client for %q (%s): %v; skipping\n", rawURL, card.Name, err)
 				return
 			}
 			results[i] = &agent{URL: rawURL, Card: card, client: client}
-			logf("loaded A2A agent %q from %s (%d skills)\n", card.Name, rawURL, len(card.Skills))
+			logs[i] = fmt.Sprintf("loaded A2A agent %q from %s (%d skills)\n", card.Name, rawURL, len(card.Skills))
 		})
 	}
 	wg.Wait()
 
 	c := &Clients{}
-	for _, a := range results {
+	for i, a := range results {
+		if log != nil && logs[i] != "" {
+			log(logs[i])
+		}
 		if a != nil {
 			c.agents = append(c.agents, a)
 		}
@@ -175,21 +173,30 @@ func compatCardParser() agentcard.Parser {
 		if err != nil {
 			return nil, err
 		}
-		if len(card.SupportedInterfaces) == 0 {
-			var legacy struct {
-				URL             string                  `json:"url"`
-				ProtocolVersion a2acore.ProtocolVersion `json:"protocolVersion"`
+		var legacy struct {
+			URL                string                  `json:"url"`
+			PreferredTransport string                  `json:"preferredTransport"`
+			ProtocolVersion    a2acore.ProtocolVersion `json:"protocolVersion"`
+		}
+		if err := json.Unmarshal(body, &legacy); err == nil && legacy.URL != "" && legacy.PreferredTransport == "" {
+			hasPrimary := false
+			for _, iface := range card.SupportedInterfaces {
+				if iface != nil && iface.URL == legacy.URL {
+					hasPrimary = true
+					break
+				}
 			}
-			if err := json.Unmarshal(body, &legacy); err == nil && legacy.URL != "" {
+			if !hasPrimary {
 				ver := legacy.ProtocolVersion
 				if ver == "" {
 					ver = a2av0.Version
 				}
-				card.SupportedInterfaces = []*a2acore.AgentInterface{{
+				primary := &a2acore.AgentInterface{
 					URL:             legacy.URL,
 					ProtocolBinding: a2acore.TransportProtocolJSONRPC,
 					ProtocolVersion: ver,
-				}}
+				}
+				card.SupportedInterfaces = append([]*a2acore.AgentInterface{primary}, card.SupportedInterfaces...)
 			}
 		}
 		if len(card.SupportedInterfaces) == 0 {

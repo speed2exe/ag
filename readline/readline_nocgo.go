@@ -17,7 +17,10 @@ import (
 // reader is shared across calls so that buffered-but-unread bytes are not
 // lost between consecutive ReadLine invocations. Unlike bufio.Scanner,
 // bufio.Reader has no fixed line-length cap.
-var reader = bufio.NewReader(os.Stdin)
+var (
+	reader               = bufio.NewReader(os.Stdin)
+	promptMarkerReplacer = strings.NewReplacer("\001", "", "\002", "")
+)
 
 // ReadLine reads a line from stdin using a plain bufio.Reader.
 // Readline width-hint markers (\001 and \002) are stripped from prompt for
@@ -26,7 +29,7 @@ var reader = bufio.NewReader(os.Stdin)
 // Returns (line, nil) on success, ("", io.EOF) on EOF (Ctrl+D), or any
 // underlying read error.
 func ReadLine(prompt string) (string, error) {
-	cleanPrompt := strings.NewReplacer("\001", "", "\002", "").Replace(prompt)
+	cleanPrompt := promptMarkerReplacer.Replace(prompt)
 	fmt.Print(cleanPrompt)
 	line, err := reader.ReadString('\n')
 	if err != nil {

@@ -2,6 +2,7 @@
 package gemini
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/util"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
 	"google.golang.org/genai/interactions/models/operations"
@@ -21,11 +21,14 @@ import (
 const maxCachedThoughts = 4096
 
 // thoughtCache stores a bounded FIFO cache of thought steps keyed by tool call ID
-// so long-running processes (e.g. a2aserver) do not leak unbounded memory.
+// using a fixed-size ring buffer so long-running processes (e.g. a2aserver) do
+// not leak unbounded memory or churn backing slices.
 type thoughtCache struct {
 	mu      sync.Mutex
 	entries map[string][]interactions.Step
-	order   []string
+	ring    [maxCachedThoughts]string
+	head    int
+	count   int
 }
 
 func (c *thoughtCache) put(callID string, steps []interactions.Step) {
@@ -35,12 +38,14 @@ func (c *thoughtCache) put(callID string, steps []interactions.Step) {
 		c.entries = make(map[string][]interactions.Step)
 	}
 	if _, exists := c.entries[callID]; !exists {
-		if len(c.order) >= maxCachedThoughts {
-			evict := c.order[0]
-			c.order = c.order[1:]
-			delete(c.entries, evict)
+		if c.count == maxCachedThoughts {
+			delete(c.entries, c.ring[c.head])
+			c.ring[c.head] = callID
+			c.head = (c.head + 1) % maxCachedThoughts
+		} else {
+			c.ring[(c.head+c.count)%maxCachedThoughts] = callID
+			c.count++
 		}
-		c.order = append(c.order, callID)
 	}
 	c.entries[callID] = steps
 }
@@ -83,7 +88,7 @@ func (c *Client) GenerateStream(
 	req := operations.CreateInteractionRequest{
 		Body: operations.NewCreateInteractionRequestBody(interactions.CreateModelInteraction{
 			Model:             interactions.Model(c.model),
-			SystemInstruction: util.OptPtr(provider.JoinInstructions(instructions)),
+			SystemInstruction: optPtr(provider.JoinInstructions(instructions)),
 			Input:             new(interactions.NewInteractionsInput(c.toSteps(messages))),
 			Tools:             toTools(tools),
 			Stream:            new(true),
@@ -121,10 +126,12 @@ func (c *Client) GenerateStream(
 					return nil
 				}
 				if len(fc.Arguments) > 0 {
-					if bs, err := json.Marshal(fc.Arguments); err == nil {
-						if !emit(&models.OutputFnArgs{Args: string(bs)}) {
-							return nil
-						}
+					bs, err := json.Marshal(fc.Arguments)
+					if err != nil {
+						return fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
+					}
+					if !emit(&models.OutputFnArgs{Args: string(bs)}) {
+						return nil
 					}
 				}
 			case interactions.InteractionSSEEventTypeStepDelta:
@@ -167,13 +174,8 @@ func (c *Client) GenerateStream(
 				}
 			case interactions.InteractionSSEEventTypeError:
 				errObj := ev.GetDataError().GetError()
-				msg := deref(errObj.GetMessage())
-				if msg == "" {
-					msg = deref(errObj.GetCode())
-				}
-				if !emit(&models.OutputErr{Err: "interaction error: " + msg}) {
-					return nil
-				}
+				msg := cmp.Or(deref(errObj.GetMessage()), deref(errObj.GetCode()), "unknown error")
+				return fmt.Errorf("interaction error: %s", msg)
 			}
 		}
 
@@ -189,35 +191,22 @@ func textContent(text string) []interactions.Content {
 }
 
 func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) {
-	for _, msg := range messages {
-		switch m := msg.(type) {
-		case *models.ContextId:
-			panic("ContextId must be expanded before calling Gemini API")
-		case *models.Summary:
-			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
-		case *models.UserPrompt:
-			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
-		case *models.SystemReminder:
-			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(m.Text)}))
-		case *models.AgentReasoning:
-			// Omitted: Gemini requires signed ThoughtStep blocks (cached in c.thoughts)
-			// rather than plain reasoning summary text.
-		case *models.AgentResponse:
+	provider.WalkMessages("Gemini", messages, provider.MessageHandler{
+		User: func(text string) {
+			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(text)}))
+		},
+		Assistant: func(text string) {
 			// Gemini Interactions API requires history to begin with a user input step.
 			if len(steps) == 0 {
-				continue
+				return
 			}
-			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(m.Text)}))
-		case *models.OutputErr:
+			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(text)}))
+		},
+		ToolCalls: func(items []*models.ToolCall) {
 			if len(steps) == 0 {
-				continue
+				return
 			}
-			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(m.Err)}))
-		case *models.ToolCalls:
-			if len(steps) == 0 {
-				continue
-			}
-			for _, tc := range m.Items {
+			for _, tc := range items {
 				if t, ok := c.thoughts.get(tc.CallId); ok {
 					steps = append(steps, t...)
 				}
@@ -227,17 +216,15 @@ func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) 
 					Arguments: provider.ParseToolArgsMap(tc.Args),
 				}))
 			}
-			for _, tc := range m.Items {
+			for _, tc := range items {
 				steps = append(steps, interactions.NewStep(interactions.FunctionResultStep{
 					CallID: tc.CallId,
 					Name:   new(tc.Name),
 					Result: interactions.NewFunctionResultStepResultUnion(tc.Result),
 				}))
 			}
-		default:
-			panic(fmt.Sprintf("unsupported message type: %T", msg))
-		}
-	}
+		},
+	})
 	return steps
 }
 
@@ -257,4 +244,12 @@ func deref[T any](p *T) (v T) {
 		v = *p
 	}
 	return v
+}
+
+func optPtr[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+	return &v
 }

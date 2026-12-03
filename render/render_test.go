@@ -1,10 +1,15 @@
 package render
 
 import (
+	"bytes"
 	"strings"
+	"sync"
 	"testing"
 
 	xansi "github.com/charmbracelet/x/ansi"
+	"github.com/speed2exe/ag/consts"
+	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/printer"
 )
 
 func TestCountTextLines(t *testing.T) {
@@ -49,5 +54,62 @@ func TestRenderTextBulletListNotWrappedAsYAML(t *testing.T) {
 	// Glamour renders Markdown bullet lists using "•", whereas a YAML code block keeps "- ".
 	if !strings.Contains(plain, "•") {
 		t.Fatalf("expected bullet list rendering (not YAML code block), got %q", plain)
+	}
+}
+
+type syncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestTrimANSISpace(t *testing.T) {
+	tests := []struct {
+		in          string
+		left, right bool
+		want        string
+	}{
+		{"\x1b[31m  hello  \x1b[0m", false, true, "\x1b[31m  hello\x1b[0m"},
+		{"\x1b[31m  hello  \x1b[0m", true, false, "\x1b[31mhello  \x1b[0m"},
+		{"\x1b[31m  hello  \x1b[0m", true, true, "\x1b[31mhello\x1b[0m"},
+		{"\x1b[31m   \x1b[0m", true, true, ""},
+		{"plain", true, true, "plain"},
+	}
+	for _, tc := range tests {
+		if got := trimANSISpace(tc.in, tc.left, tc.right); got != tc.want {
+			t.Fatalf("trimANSISpace(%q, %v, %v) = %q, want %q", tc.in, tc.left, tc.right, got, tc.want)
+		}
+	}
+}
+
+func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
+	var buf syncBuf
+	p := printer.New(t.Context(), &buf)
+	ep := NewEventPrinter(p)
+	ep.Print(&models.OutputFnCall{CallId: "1", Name: "compact"})
+	ep.Print(&models.OutputFnCall{CallId: "2", Name: "bash"})
+	ep.Print(&models.ToolCalls{Items: []*models.ToolCall{
+		{CallId: "3", Name: consts.AgentToolName, Result: "failed to call tool agent: tool foo not found"},
+	}})
+	ep.FinishCurrentOutput()
+	p.Flush()
+
+	plain := xansi.Strip(buf.String())
+	if !strings.Contains(plain, "$ compact\n$ bash\n") {
+		t.Fatalf("expected separate lines for consecutive fn calls, got %q", plain)
+	}
+	if !strings.Contains(plain, "tool foo not found") {
+		t.Fatalf("expected non-JSON agent error to be printed, got %q", plain)
 	}
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/a2a"
 	"github.com/speed2exe/ag/tool/skill"
-	"github.com/speed2exe/ag/util"
 )
 
 // Agent returns the built-in subagent delegation tool.
@@ -50,15 +49,13 @@ func Agent() *tool.Tool {
 			subSkills := &skill.Skills{
 				SkillByFilePath: make(map[string]*skill.Skill, len(input.SkillPaths)),
 			}
+			var parentSkills map[string]*skill.Skill
 			if st.Skills != nil {
 				subSkills.PreloadSkillByFilePath = st.Skills.PreloadSkillByFilePath
+				parentSkills = st.Skills.SkillByFilePath
 			}
 			for _, path := range input.SkillPaths {
-				var s *skill.Skill
-				var ok bool
-				if st.Skills != nil {
-					s, ok = st.Skills.SkillByFilePath[path]
-				}
+				s, ok := parentSkills[path]
 				if !ok {
 					return nil, fmt.Errorf("skill %s not found", path)
 				}
@@ -83,10 +80,11 @@ func Agent() *tool.Tool {
 			var textBuf strings.Builder
 			var lastText string
 			var lastErr *models.OutputErr
-			util.StreamActions(eventStream, eventPrinter.Print, func(event models.Event) {
+			for event := range eventStream {
+				eventPrinter.Print(event)
 				if e, ok := event.(*models.OutputText); ok {
 					textBuf.WriteString(e.Text)
-					return
+					continue
 				}
 				if textBuf.Len() > 0 {
 					lastText = textBuf.String()
@@ -95,26 +93,25 @@ func Agent() *tool.Tool {
 				if e, ok := event.(*models.OutputErr); ok {
 					lastErr = e
 				}
-			})
+			}
 			if textBuf.Len() > 0 {
 				lastText = textBuf.String()
 			}
 			eventPrinter.FinishCurrentOutput()
 			st.Printer.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
 
-			if lastErr != nil {
-				return &models.AgentOutput{
-					Error: new(fmt.Sprintf("error generating response: %s", lastErr.Err)),
-				}, nil
-			}
-
-			return &models.AgentOutput{
-				LastResponseText:           lastText,
+			out := &models.AgentOutput{
 				TotalInputTokens:           eventPrinter.TotalInputTokens,
 				TotalInputTokensCached:     eventPrinter.TotalInputTokensCached,
 				TotalOutputTokens:          eventPrinter.TotalOutputTokens,
 				TotalOutputTokensReasoning: eventPrinter.TotalOutputTokensReasoning,
-			}, nil
+			}
+			if lastErr != nil {
+				out.Error = new(fmt.Sprintf("error generating response: %s", lastErr.Err))
+			} else {
+				out.LastResponseText = lastText
+			}
+			return out, nil
 		},
 	)
 }

@@ -2,7 +2,7 @@
 
 // Package readline provides interactive line reading with history support.
 // With CGo enabled it binds GNU readline; with CGO_ENABLED=0 it falls back to
-// a plain bufio.Scanner implementation in readline_nocgo.go.
+// a plain bufio.Reader implementation in readline_nocgo.go.
 package readline
 
 /*

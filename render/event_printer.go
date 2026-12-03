@@ -137,7 +137,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 	ep.prevOutput = ep.currentOutput
 	ep.currentOutput = classifyOutput(event)
 
-	isNew := ep.prevOutput != ep.currentOutput
+	isNew := ep.prevOutput != ep.currentOutput || ep.currentOutput == outputFnCall
 	if isNew {
 		ep.finishPrevOutput()
 	}
@@ -184,9 +184,6 @@ func (ep *EventPrinter) Print(event models.Event) {
 			ep.printToolCallResult(toolCall)
 		}
 		ep.spin()
-	case *models.Compacted:
-		// History compaction is an internal persistence event; progress is
-		// already reported via models.Log events.
 	default:
 		if ep.currentOutput != outputNone {
 			panic(fmt.Sprintf("unsupported output event type: %T", event))
@@ -268,6 +265,7 @@ func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 		var agentOutput models.AgentOutput
 		if err := json.Unmarshal([]byte(toolCall.Result), &agentOutput); err != nil {
 			log.Errorf("invalid agent output JSON: %v", err)
+			ep.printToolResult(toolCall.Result)
 			return
 		}
 		ep.TotalInputTokens += agentOutput.TotalInputTokens
@@ -285,6 +283,7 @@ func (ep *EventPrinter) finishPrevOutput() {
 	case outputNone:
 	case outputFnCall:
 		if ep.currentOutput != outputFnArgs {
+			ep.toolCallName = ""
 			ep.printer.Print(printer.Reset, "\n")
 		}
 	case outputText:

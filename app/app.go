@@ -4,10 +4,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/speed2exe/ag/agentsmd"
@@ -36,6 +38,8 @@ type Runtime struct {
 	Tools        []*tool.Tool
 	CtxStore     *store.CtxStore
 	Instructions []string
+
+	bgWg sync.WaitGroup
 }
 
 // Init initializes logging, LLM client, skills, outbound A2A clients, tools,
@@ -53,7 +57,6 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		return nil, ctx, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
-	go RemoveOldContexts(settings.ContextDir, settings.ContextTtl)
 	skills := skill.New(settings, p.Log)
 	a2aClients := a2a.New(ctx, p.Log, settings.A2aUrls)
 	mcpClients := mcp.New(ctx, p.Log, settings.McpConfPaths)
@@ -71,6 +74,9 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		CtxStore:     ctxStore,
 		Instructions: BuildInstructions(p, settings, skills, a2aClients),
 	}
+	rt.bgWg.Go(func() {
+		RemoveOldContexts(settings.ContextDir, settings.ContextTtl)
+	})
 
 	ctx = state.WithState(ctx, rt.NewState(p))
 	return rt, ctx, nil
@@ -91,12 +97,13 @@ func (r *Runtime) NewState(p *printer.Printer) *state.State {
 	}
 }
 
-// Close releases resources held by the runtime, including outbound A2A clients
-// and any open debug log file.
+// Close releases resources held by the runtime, including outbound A2A/MCP
+// clients, background cleanup tasks, and any open debug log file.
 func (r *Runtime) Close() {
 	if r == nil {
 		return
 	}
+	r.bgWg.Wait()
 	if r.A2aClients != nil {
 		r.A2aClients.Close()
 	}
@@ -147,13 +154,20 @@ func BuildInstructions(p *printer.Printer, settings *setting.Settings, skills *s
 }
 
 func loadInstructionFile(p *printer.Printer, path string) string {
+	if path == "" {
+		return ""
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		log.Warnf("load instructions from %s error: %s", path, err.Error())
 		return ""
 	}
+	content := strings.TrimSpace(string(data))
+	if content == "" {
+		return ""
+	}
 	p.Log(fmt.Sprintf("loaded %s\n", path))
-	return strings.TrimSpace(string(data))
+	return content
 }
 
 // RemoveOldContexts deletes context directories in contextDir whose modification
@@ -165,7 +179,9 @@ func RemoveOldContexts(contextDir string, contextTtl time.Duration) {
 	deadline := time.Now().Add(-contextTtl)
 	files, err := os.ReadDir(contextDir)
 	if err != nil {
-		log.Warnf("failed to remove old contexts: failed to read context dir %s: %v", contextDir, err)
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("failed to remove old contexts: failed to read context dir %s: %v", contextDir, err)
+		}
 		return
 	}
 	for _, file := range files {

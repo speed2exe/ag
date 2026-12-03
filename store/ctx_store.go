@@ -150,7 +150,7 @@ func (s *CtxStore) load(contextId string, visited map[string]bool) ([]models.Mes
 }
 
 func (s *CtxStore) contextDir(contextId string) (string, error) {
-	if contextId == "" || contextId == "." || contextId == ".." || strings.ContainsAny(contextId, `/\`) {
+	if !filepath.IsLocal(contextId) || strings.ContainsAny(contextId, `/\`) {
 		return "", fmt.Errorf("invalid context ID: %q", contextId)
 	}
 	return filepath.Join(s.dir, contextId), nil

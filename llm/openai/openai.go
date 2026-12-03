@@ -2,6 +2,7 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -78,20 +79,12 @@ func (c *Client) GenerateStream(
 				if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
 					return nil
 				}
-				reason := ev.Response.IncompleteDetails.Reason
-				if reason == "" {
-					reason = "unknown reason"
-				}
-				out = &models.OutputErr{Err: fmt.Sprintf("response incomplete: %s", reason)}
+				return fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
 			case "response.failed":
-				msg := ev.Response.Error.Message
-				if msg == "" {
-					msg = string(ev.Response.Error.Code)
-				}
-				out = &models.OutputErr{Err: fmt.Sprintf("response failed: %s", msg)}
+				return fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
 			case "error":
 				e := ev.AsError()
-				out = &models.OutputErr{Err: fmt.Sprintf("response error: %s", e.Message)}
+				return fmt.Errorf("response error: %s", cmp.Or(e.Message, e.Code, "unknown error"))
 			}
 			if out != nil && !emit(out) {
 				return nil
@@ -125,38 +118,18 @@ func easyMsgString(role responses.EasyInputMessageRole, text string) responses.R
 
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 	var input responses.ResponseInputParam
-	// The Responses API rejects the whole request when a call_id shows up more
-	// than once, so only the first occurrence of a tool call is sent.
-	seenCallIds := make(map[string]struct{})
-	for _, msg := range messages {
-		switch m := msg.(type) {
-		case *models.ContextId:
-			panic("ContextId must be expanded before calling OpenAI API")
-		case *models.Summary:
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, m.Text))
-		case *models.UserPrompt:
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, m.Text))
-		case *models.SystemReminder:
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleDeveloper, m.Text))
-		case *models.AgentReasoning:
-			// Omitted: replaying ResponseReasoningItemParam requires server-issued
-			// item IDs and encrypted content that are not persisted.
-		case *models.AgentResponse:
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleAssistant, m.Text))
-		case *models.OutputErr:
-			input = append(input, easyMsgString(responses.EasyInputMessageRoleAssistant, m.Err))
-		case *models.ToolCalls:
-			callItems := make([]*models.ToolCall, 0, len(m.Items))
-			for _, tc := range m.Items {
-				if tc.CallId != "" {
-					if _, seen := seenCallIds[tc.CallId]; seen {
-						continue
-					}
-					seenCallIds[tc.CallId] = struct{}{}
-				}
-				callItems = append(callItems, tc)
-			}
-			for _, tc := range callItems {
+	provider.WalkMessages("OpenAI", messages, provider.MessageHandler{
+		User: func(text string) {
+			input = append(input, easyMsgString(responses.EasyInputMessageRoleUser, text))
+		},
+		SystemReminder: func(text string) {
+			input = append(input, easyMsgString(responses.EasyInputMessageRoleDeveloper, text))
+		},
+		Assistant: func(text string) {
+			input = append(input, easyMsgString(responses.EasyInputMessageRoleAssistant, text))
+		},
+		ToolCalls: func(items []*models.ToolCall) {
+			for _, tc := range items {
 				input = append(input, responses.ResponseInputItemUnionParam{
 					OfFunctionCall: &responses.ResponseFunctionToolCallParam{
 						CallID:    tc.CallId,
@@ -165,7 +138,7 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 					},
 				})
 			}
-			for _, tc := range callItems {
+			for _, tc := range items {
 				input = append(input, responses.ResponseInputItemUnionParam{
 					OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
 						CallID: tc.CallId,
@@ -173,10 +146,8 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 					},
 				})
 			}
-		default:
-			panic(fmt.Sprintf("unsupported message type: %T", msg))
-		}
-	}
+		},
+	})
 	return input
 }
 

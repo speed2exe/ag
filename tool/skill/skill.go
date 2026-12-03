@@ -40,15 +40,12 @@ func (s *Skills) BuildInstructions() []string {
 	}
 	var instructions []string
 	if len(s.PreloadSkillByFilePath) > 0 {
-		paths := slices.Collect(maps.Keys(s.PreloadSkillByFilePath))
-		slices.Sort(paths)
-		for _, path := range paths {
+		for _, path := range slices.Sorted(maps.Keys(s.PreloadSkillByFilePath)) {
 			instructions = append(instructions, s.PreloadSkillByFilePath[path])
 		}
 	}
 	if len(s.SkillByFilePath) > 0 {
-		list := slices.Collect(maps.Values(s.SkillByFilePath))
-		slices.SortFunc(list, func(a, b *Skill) int {
+		list := slices.SortedFunc(maps.Values(s.SkillByFilePath), func(a, b *Skill) int {
 			return cmp.Compare(a.FilePath, b.FilePath)
 		})
 		if bs, err := json.Marshal(list, json.Deterministic(true)); err == nil {

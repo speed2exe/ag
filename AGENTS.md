@@ -90,7 +90,6 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
 - `readline/` — GNU readline (`cgo`) with `bufio.Reader` (`!cgo`) fallback.
 - `consts/` — Built-in tool name constants (`const.go`) and `//go:embed`
   summarization/compaction prompts (`prompts.go`, `prompts/*.md`).
-- `util/` — Zero-dependency helpers (`OptPtr`, `StreamActions`).
 - `log/` — Optional file logger enabled via `--logging-enabled` (`Close()` on shutdown).
 
 ## Architecture & Conventions

@@ -19,7 +19,6 @@ import (
 	"github.com/speed2exe/ag/readline"
 	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
-	"github.com/speed2exe/ag/util"
 )
 
 func main() {
@@ -58,7 +57,7 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 	settings := rt.Settings
 	ctxId := settings.ContextId
 
-	// Restore and persist session-key -> context-ID mapping when enabled.
+	// Restore session-key -> context-ID mapping when enabled.
 	if settings.SessionKey != "" {
 		ctxIdBySessionKey := map[string]string{}
 		if loadJSONFile(settings.SessionPath, "session key", &ctxIdBySessionKey) {
@@ -68,15 +67,6 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 				log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
 			}
 		}
-		defer func() {
-			if ctxId == "" {
-				return
-			}
-			latest := map[string]string{}
-			loadJSONFile(settings.SessionPath, "session key", &latest)
-			latest[settings.SessionKey] = ctxId
-			saveJSONFile(settings.SessionPath, "session key", latest)
-		}()
 	}
 
 	// Restore and persist interactive prompt history.
@@ -106,6 +96,12 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 		readline.AddHistory(userPrompt)
 
 		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt, settings.BellOnDone)
+		if settings.SessionKey != "" && ctxId != "" {
+			latest := map[string]string{}
+			loadJSONFile(settings.SessionPath, "session key", &latest)
+			latest[settings.SessionKey] = ctxId
+			saveJSONFile(settings.SessionPath, "session key", latest)
+		}
 	}
 }
 
@@ -130,13 +126,42 @@ func saveJSONFile(path, label string, src any) {
 		log.Errorf("failed to marshal %s file %s: %v", label, path, err)
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Errorf("failed to create directory for %s file %s: %v", label, path, err)
 		return
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		log.Errorf("failed to write %s file %s: %v", label, path, err)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		log.Errorf("failed to create temp file for %s file %s: %v", label, path, err)
+		return
 	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		log.Errorf("failed to write %s file %s: %v", label, path, err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		log.Errorf("failed to sync %s file %s: %v", label, path, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		log.Errorf("failed to close %s file %s: %v", label, path, err)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		log.Errorf("failed to commit %s file %s: %v", label, path, err)
+		return
+	}
+	committed = true
 }
 
 func processPrompt(
@@ -159,7 +184,9 @@ func processPrompt(
 	}
 
 	nextCtxId, eventStream := core.GenerateStream(ctx, rt.Model, rt.Tools, rt.Instructions, contextId, userPrompt)
-	util.StreamActions(eventStream, eventPrinter.Print)
+	for ev := range eventStream {
+		eventPrinter.Print(ev)
+	}
 	eventPrinter.FinishCurrentOutput()
 	p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
 	if focus != nil && !focus.Stop() && ctx.Err() == nil {

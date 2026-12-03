@@ -20,6 +20,10 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
+// toolCancelGrace bounds how long executeToolCall waits for a cancelled tool
+// goroutine to unwind cleanly before detaching.
+const toolCancelGrace = 2 * time.Second
+
 func newContextID() string {
 	var suffix [4]byte
 	_, _ = rand.Read(suffix[:])
@@ -48,6 +52,7 @@ func GenerateStream(
 	if ctxId != "" {
 		var err error
 		if messages, err = st.CtxStore.Load(ctxId); err != nil {
+			log.Warnf("failed to get context for id %s: %v", ctxId, err)
 			st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to get context for id %s: %v\n", ctxId, err), printer.Reset)
 			ctxId = ""
 		}
@@ -60,6 +65,17 @@ func GenerateStream(
 		defer close(events)
 
 		recorder := &contextRecorder{store: st.CtxStore}
+		if ctxId != "" {
+			recorder.messages = []models.Message{&models.ContextId{Id: ctxId}}
+		}
+		defer func() {
+			if err := recorder.saveToStore(newCtxId); err != nil {
+				log.Errorf("failed to save context for id %s: %v", newCtxId, err)
+			} else {
+				log.Infof("saved context for id %s", newCtxId)
+			}
+		}()
+
 		if maxMsgs := st.Settings.MaxMessagesBeforeUserPrompt; maxMsgs > 0 && len(messages) > maxMsgs {
 			summary, err := summarizeMessagesWithPrompt(ctx, model, tools, instructions, messages,
 				consts.SummarizerBeforeLastUserPrompt,
@@ -70,6 +86,7 @@ func GenerateStream(
 				if ctx.Err() != nil {
 					return
 				}
+				log.Warnf("failed to summarize messages: %v", err)
 				st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to summarize messages: %v\n", err), printer.Reset)
 				// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 				// aligned to a user turn so providers do not reject a leading tool/model turn.
@@ -82,21 +99,14 @@ func GenerateStream(
 				// Keep the last message after the summary so a pending assistant question is not lost.
 				messages = []models.Message{summary, messages[len(messages)-1]}
 			}
-		} else if ctxId != "" {
-			recorder.messages = []models.Message{&models.ContextId{Id: ctxId}}
 		}
 
 		// Add current user prompt.
-		recorder.messages = append(recorder.messages, userPrompt)
+		recorder.append(userPrompt)
 		messages = append(messages, userPrompt)
 
 		events <- &models.Spin{}
 		runToolLoop(ctx, model, tools, instructions, messages, events, recorder)
-		if err := recorder.saveToStore(newCtxId); err != nil {
-			log.Errorf("failed to save context for id %s: %v", newCtxId, err)
-		} else {
-			log.Infof("saved context for id %s", newCtxId)
-		}
 	}()
 
 	return newCtxId, events
@@ -146,11 +156,11 @@ func runToolLoop(
 			events <- ev
 			extractor.extract(ev)
 			output.collect(ev)
-			recorder.record(ev)
 		}
 
 		output.finalize()
-		messages = append(messages, output.messages...)
+		recorder.append(output.recorded...)
+		messages = append(messages, output.model...)
 
 		extractor.finalize()
 		if len(extractor.toolCalls.Items) == 0 {
@@ -163,9 +173,12 @@ func runToolLoop(
 			}
 			toolCall.Result = executeToolCall(ctx, toolsByName, toolCall)
 		}
+		if ctx.Err() != nil {
+			return
+		}
 
 		events <- extractor.toolCalls
-		recorder.record(extractor.toolCalls)
+		recorder.append(extractor.toolCalls)
 		messages = append(messages, extractor.toolCalls)
 	}
 }
@@ -226,6 +239,14 @@ func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc 
 	}()
 	select {
 	case <-ctx.Done():
+		// Give cooperative tools (e.g. bash, subagents) a short window to finish
+		// unwinding before detaching so shared resources like Printer stay consistent.
+		timer := time.NewTimer(toolCancelGrace)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 		return fmt.Sprintf("failed to call tool %s: tool call cancelled: %v", tc.Name, ctx.Err())
 	case <-done:
 		if err != nil {

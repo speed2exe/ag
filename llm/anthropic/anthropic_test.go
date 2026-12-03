@@ -38,3 +38,17 @@ func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 		t.Fatal("expected tool_result blocks in user message")
 	}
 }
+
+func TestUsageAccumulatorIncludesCacheTokens(t *testing.T) {
+	var u usageAccumulator
+	u.updateInput(100, 200, 300)
+	// Simulate message_delta with 0 input counters and updated output tokens.
+	u.updateInput(0, 0, 0)
+	u.outputTokens = 50
+	u.outputTokensReasoning = 10
+
+	got := u.toModel()
+	if got.InputTokens != 600 || got.InputTokensCached != 300 || got.OutputTokens != 50 || got.OutputTokensReasoning != 10 {
+		t.Fatalf("got %+v, want Input=600 Cached=300 Out=50 Reasoning=10", got)
+	}
+}

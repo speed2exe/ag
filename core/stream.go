@@ -53,11 +53,14 @@ func (t *toolCallExtractor) finalize() {
 }
 
 // outputAccumulator coalesces consecutive OutputText and OutputReasoning chunks
-// into AgentResponse and AgentReasoning messages.
+// into AgentResponse and AgentReasoning messages once per step, tracking both
+// the messages passed back to the model and the full recorded history (which
+// also preserves interleaved OutputErr events).
 type outputAccumulator struct {
 	reasoning strings.Builder
 	text      strings.Builder
-	messages  []models.Message
+	model     []models.Message
+	recorded  []models.Message
 }
 
 func (o *outputAccumulator) collect(event models.Event) {
@@ -72,6 +75,9 @@ func (o *outputAccumulator) collect(event models.Event) {
 			o.finalize()
 		}
 		o.text.WriteString(e.Text)
+	case *models.OutputErr:
+		o.finalize()
+		o.recorded = append(o.recorded, e)
 	default:
 		o.finalize()
 	}
@@ -79,11 +85,15 @@ func (o *outputAccumulator) collect(event models.Event) {
 
 func (o *outputAccumulator) finalize() {
 	if o.text.Len() > 0 {
-		o.messages = append(o.messages, &models.AgentResponse{Text: o.text.String()})
+		msg := &models.AgentResponse{Text: o.text.String()}
+		o.model = append(o.model, msg)
+		o.recorded = append(o.recorded, msg)
 		o.text.Reset()
 	}
 	if o.reasoning.Len() > 0 {
-		o.messages = append(o.messages, &models.AgentReasoning{Reasoning: o.reasoning.String()})
+		msg := &models.AgentReasoning{Reasoning: o.reasoning.String()}
+		o.model = append(o.model, msg)
+		o.recorded = append(o.recorded, msg)
 		o.reasoning.Reset()
 	}
 }
@@ -91,23 +101,18 @@ func (o *outputAccumulator) finalize() {
 // contextRecorder records the messages of a conversation turn so they can be
 // persisted to store.CtxStore and reloaded on subsequent turns.
 type contextRecorder struct {
-	outputAccumulator
-	store *store.CtxStore
+	store    *store.CtxStore
+	messages []models.Message
 }
 
 func (c *contextRecorder) reset(messages []models.Message) {
-	c.outputAccumulator = outputAccumulator{messages: slices.Clone(messages)}
+	c.messages = slices.Clone(messages)
 }
 
-func (c *contextRecorder) record(event models.Event) {
-	c.collect(event)
-	switch e := event.(type) {
-	case *models.OutputErr, *models.ToolCalls:
-		c.messages = append(c.messages, e.(models.Message))
-	}
+func (c *contextRecorder) append(msgs ...models.Message) {
+	c.messages = append(c.messages, msgs...)
 }
 
 func (c *contextRecorder) saveToStore(ctxId string) error {
-	c.finalize()
 	return c.store.Save(ctxId, c.messages)
 }

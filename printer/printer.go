@@ -4,7 +4,6 @@ package printer
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"io"
 	"strings"
@@ -22,11 +21,10 @@ const flushInterval = 177 * time.Millisecond
 // still call Flush before blocking for interactive input. All methods are safe
 // for concurrent use.
 type Printer struct {
-	mu          sync.Mutex
-	output      *bufio.Writer
-	indent      int
-	indentBytes []byte
-	indentStr   string
+	mu        sync.Mutex
+	output    *bufio.Writer
+	indent    int
+	indentStr string
 }
 
 // New creates a Printer writing to w and starts a background flush goroutine
@@ -56,67 +54,43 @@ func New(ctx context.Context, w io.Writer) *Printer {
 func (p *Printer) Write(data []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.indent == 0 {
-		return p.output.Write(data)
-	}
-	total := 0
-	for len(data) > 0 {
-		idx := bytes.IndexAny(data, "\r\n")
-		if idx == -1 {
-			n, err := p.output.Write(data)
-			return total + n, err
-		}
-		end := idx + 1
-		if data[idx] == '\r' && end < len(data) && data[end] == '\n' {
-			end++
-		}
-		n, err := p.output.Write(data[:end])
-		total += n
-		if err != nil {
-			return total, err
-		}
-		if _, err := p.output.Write(p.indentBytes); err != nil {
-			return total, err
-		}
-		data = data[end:]
-	}
-	return total, nil
+	return p.writeStringLocked(string(data))
 }
 
-func (p *Printer) writeStringLocked(s string) error {
+func (p *Printer) writeStringLocked(s string) (int, error) {
 	if p.indent == 0 {
-		_, err := p.output.WriteString(s)
-		return err
+		return p.output.WriteString(s)
 	}
+	total := 0
 	for len(s) > 0 {
 		idx := strings.IndexAny(s, "\r\n")
 		if idx == -1 {
-			_, err := p.output.WriteString(s)
-			return err
+			n, err := p.output.WriteString(s)
+			return total + n, err
 		}
 		end := idx + 1
 		if s[idx] == '\r' && end < len(s) && s[end] == '\n' {
 			end++
 		}
-		if _, err := p.output.WriteString(s[:end]); err != nil {
-			return err
+		n, err := p.output.WriteString(s[:end])
+		total += n
+		if err != nil {
+			return total, err
 		}
 		if _, err := p.output.WriteString(p.indentStr); err != nil {
-			return err
+			return total, err
 		}
 		s = s[end:]
 	}
-	return nil
+	return total, nil
 }
 
 func (p *Printer) updateIndentLocked() {
 	if p.indent == 0 {
 		p.indentStr = ""
-		p.indentBytes = nil
 		return
 	}
 	p.indentStr = strings.Repeat("  ", p.indent)
-	p.indentBytes = []byte(p.indentStr)
 }
 
 // Indent increases the left indentation level by one (2 spaces).
@@ -163,7 +137,7 @@ func (p *Printer) Print(strs ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, s := range strs {
-		if err := p.writeStringLocked(s); err != nil {
+		if _, err := p.writeStringLocked(s); err != nil {
 			return
 		}
 	}

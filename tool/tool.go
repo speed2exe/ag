@@ -24,9 +24,7 @@ type Tool struct {
 // SortedListFromMap returns all tools in toolsByName sorted by Tool.Name so
 // system/tool prompt prefixes stay deterministic for LLM prompt caching.
 func SortedListFromMap(toolsByName map[string]*Tool) []*Tool {
-	tools := slices.Collect(maps.Values(toolsByName))
-	slices.SortFunc(tools, func(a, b *Tool) int {
+	return slices.SortedFunc(maps.Values(toolsByName), func(a, b *Tool) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-	return tools
 }

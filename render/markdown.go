@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode"
 
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/charmbracelet/glamour"
@@ -133,12 +132,9 @@ func GetTerminalWidth() int {
 // trimANSISpace trims whitespace from the requested sides of s while keeping
 // surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, left, right bool) string {
-	type token struct {
-		value string
-		ansi  bool
-	}
-	var tokens []token
-	first, last := -1, -1
+	var leadingANSI, trailingANSI strings.Builder
+	firstStart, lastEnd := -1, -1
+	offset := 0
 	for state, rest := xansi.NormalState, s; len(rest) > 0; {
 		seq, _, size, nextState := xansi.DecodeSequence(rest, state, nil)
 		if size <= 0 {
@@ -146,37 +142,45 @@ func trimANSISpace(s string, left, right bool) string {
 			seq = rest[:1]
 		}
 		isANSI := len(seq) > 0 && (seq[0] == '\x1b' || seq[0] >= 0x80 && seq[0] <= 0x9f) && xansi.Strip(seq) == ""
-		if !isANSI && strings.TrimSpace(seq) != "" {
-			if first == -1 {
-				first = len(tokens)
+		if isANSI {
+			if firstStart == -1 {
+				leadingANSI.WriteString(seq)
+			} else {
+				trailingANSI.WriteString(seq)
 			}
-			last = len(tokens)
+		} else if strings.TrimSpace(seq) != "" {
+			if firstStart == -1 {
+				firstStart = offset
+			}
+			lastEnd = offset + size
+			trailingANSI.Reset()
 		}
-		tokens = append(tokens, token{value: seq, ansi: isANSI})
 		state = nextState
+		offset += size
 		rest = rest[size:]
 	}
-	if first == -1 {
+	if firstStart == -1 {
 		return ""
+	}
+	start := 0
+	if left {
+		start = firstStart
+	}
+	end := len(s)
+	if right {
+		end = lastEnd
+	}
+	if start == 0 && end == len(s) {
+		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for i, tok := range tokens {
-		if tok.ansi {
-			b.WriteString(tok.value)
-			continue
-		}
-		if (left && i < first) || (right && i > last) {
-			continue
-		}
-		v := tok.value
-		if left && i == first {
-			v = strings.TrimLeftFunc(v, unicode.IsSpace)
-		}
-		if right && i == last {
-			v = strings.TrimRightFunc(v, unicode.IsSpace)
-		}
-		b.WriteString(v)
+	if left && leadingANSI.Len() > 0 {
+		b.WriteString(leadingANSI.String())
+	}
+	b.WriteString(s[start:end])
+	if right && trailingANSI.Len() > 0 {
+		b.WriteString(trailingANSI.String())
 	}
 	return b.String()
 }
