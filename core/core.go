@@ -41,7 +41,7 @@ func warnAndPrint(p *printer.Printer, format string, args ...any) {
 // instructions, optionally continuing from prior conversation ctxId.
 //
 // Precondition: ctx must carry a populated *state.State via state.WithState
-// (CtxStore, Printer, and Settings are required).
+// (Store, Printer, and Settings are required).
 //
 // Returns the newly generated context ID and a streaming event channel that
 // closes once the turn finishes (and the new context has been persisted).
@@ -58,7 +58,7 @@ func GenerateStream(
 	var messages []models.Message
 	if ctxId != "" {
 		var err error
-		if messages, err = st.CtxStore.Load(ctxId); err != nil {
+		if messages, err = st.Store.LoadContext(ctxId); err != nil {
 			warnAndPrint(st.Printer, "failed to get context for id %s: %v", ctxId, err)
 			ctxId = ""
 		}
@@ -75,7 +75,7 @@ func GenerateStream(
 			recorded = []models.Message{&models.ContextId{Id: ctxId}}
 		}
 		defer func() {
-			if err := st.CtxStore.Save(newCtxId, recorded); err != nil {
+			if err := st.Store.SaveContext(newCtxId, recorded); err != nil {
 				log.Errorf("failed to save context for id %s: %v", newCtxId, err)
 			} else {
 				log.Infof("saved context for id %s", newCtxId)

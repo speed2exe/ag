@@ -10,7 +10,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/mattn/go-runewidth v0.0.31
-	github.com/mmcdole/lunar v0.1.3
+	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/openai/openai-go v1.12.0
 	golang.org/x/sys v0.50.0

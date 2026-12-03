@@ -4,10 +4,8 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +34,7 @@ type Runtime struct {
 	McpClients   *mcp.Clients
 	ToolsByName  map[string]*tool.Tool
 	Tools        []*tool.Tool
-	CtxStore     *store.CtxStore
+	Store        *store.Store
 	Instructions []string
 
 	bgWg sync.WaitGroup
@@ -51,8 +49,15 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		}
 	}
 
+	st, err := store.Open(settings.DBPath)
+	if err != nil {
+		_ = log.Close()
+		return nil, ctx, fmt.Errorf("failed to initialize sqlite store: %w", err)
+	}
+
 	model, err := llm.New(settings)
 	if err != nil {
+		_ = st.Close()
 		_ = log.Close()
 		return nil, ctx, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
@@ -61,7 +66,6 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 	a2aClients := a2a.New(ctx, p.Log, settings.A2aUrls)
 	mcpClients := mcp.New(ctx, p.Log, settings.McpConfPaths)
 	toolsByName := BuildTools(p, mcpClients, a2aClients)
-	ctxStore := store.NewCtxStore(settings.ContextDir)
 
 	rt := &Runtime{
 		Settings:     settings,
@@ -71,11 +75,11 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		McpClients:   mcpClients,
 		ToolsByName:  toolsByName,
 		Tools:        tool.SortedListFromMap(toolsByName),
-		CtxStore:     ctxStore,
+		Store:        st,
 		Instructions: BuildInstructions(p, settings, skills, a2aClients),
 	}
 	rt.bgWg.Go(func() {
-		RemoveOldContexts(settings.ContextDir, settings.ContextTtl)
+		RemoveOldContexts(st, settings.ContextTtl)
 	})
 
 	ctx = state.WithState(ctx, rt.NewState(p))
@@ -93,7 +97,7 @@ func (r *Runtime) NewState(p *printer.Printer) *state.State {
 		ToolsByName: r.ToolsByName,
 		Skills:      r.Skills,
 		A2a:         r.A2aClients,
-		CtxStore:    r.CtxStore,
+		Store:       r.Store,
 	}
 }
 
@@ -109,6 +113,11 @@ func (r *Runtime) Close() {
 	}
 	if r.McpClients != nil {
 		r.McpClients.Close()
+	}
+	if r.Store != nil {
+		if err := r.Store.Close(); err != nil {
+			log.Warnf("failed to close sqlite store: %v", err)
+		}
 	}
 	_ = log.Close()
 }
@@ -170,36 +179,17 @@ func loadInstructionFile(p *printer.Printer, path string) string {
 	return content
 }
 
-// RemoveOldContexts deletes context directories in contextDir whose modification
-// time is older than contextTtl.
-func RemoveOldContexts(contextDir string, contextTtl time.Duration) {
-	if contextTtl <= 0 {
+// RemoveOldContexts deletes persisted contexts older than contextTtl from st.
+func RemoveOldContexts(st *store.Store, contextTtl time.Duration) {
+	if st == nil || contextTtl <= 0 {
 		return
 	}
-	deadline := time.Now().Add(-contextTtl)
-	files, err := os.ReadDir(contextDir)
+	removed, err := st.RemoveOldContexts(contextTtl)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Warnf("failed to remove old contexts: failed to read context dir %s: %v", contextDir, err)
-		}
+		log.Warnf("failed to remove old contexts: %v", err)
 		return
 	}
-	for _, file := range files {
-		if !file.IsDir() {
-			continue
-		}
-		info, err := file.Info()
-		if err != nil {
-			log.Warnf("failed to get info for context folder %s: %v", file.Name(), err)
-			continue
-		}
-		if info.ModTime().Before(deadline) {
-			path := filepath.Join(contextDir, file.Name())
-			if err := os.RemoveAll(path); err != nil {
-				log.Warnf("failed to remove old context folder %s: %v", path, err)
-			} else {
-				log.Infof("removed old context folder %s", path)
-			}
-		}
+	if removed > 0 {
+		log.Infof("removed %d old context(s)", removed)
 	}
 }

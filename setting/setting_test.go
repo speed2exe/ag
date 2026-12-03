@@ -2,7 +2,9 @@ package setting
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -90,5 +92,24 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 	}
 	if !slices.Equal(s.SkillPaths, []string{"env1", "env2", "cli1"}) {
 		t.Fatalf("SkillPaths = %v, want [env1 env2 cli1]", s.SkillPaths)
+	}
+}
+
+func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
+	s, err := parseConfig(ModeCLI, []string{"--llm-provider=openai"}, emptyEnv, true, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantSuffix := filepath.Join(".ag", "sqlite3.db")
+	if !strings.HasSuffix(s.DBPath, wantSuffix) {
+		t.Fatalf("default DBPath = %q, want suffix %q", s.DBPath, wantSuffix)
+	}
+
+	s2, err := parseConfig(ModeCLI, []string{"--llm-provider=openai", "--db-path=/tmp/custom.db"}, emptyEnv, true, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s2.DBPath != "/tmp/custom.db" {
+		t.Fatalf("DBPath = %q, want /tmp/custom.db", s2.DBPath)
 	}
 }

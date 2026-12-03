@@ -22,7 +22,7 @@ import (
 // or ctx is cancelled. Provider and transport errors are emitted on the channel
 // as *models.OutputErr events.
 //
-// Callers must expand any *models.ContextId entries (via store.CtxStore.Load)
+// Callers must expand any *models.ContextId entries (via store.Store.LoadContext)
 // before calling GenerateStream; providers panic on *models.ContextId or
 // unknown models.Message types.
 type Model interface {

@@ -16,7 +16,7 @@ type contextLock struct {
 	refs int
 }
 
-// ContextMapStore persists the mapping between A2A contextIds and ag CtxStore
+// ContextMapStore persists the mapping between A2A contextIds and ag store.Store
 // context IDs on disk and provides per-context serialization locks so multi-turn
 // conversations in the same contextId stay consistent across concurrent requests.
 type ContextMapStore struct {
@@ -93,14 +93,14 @@ func (s *ContextMapStore) releaseContextLock(contextID string, entry *contextLoc
 	s.lockMu.Unlock()
 }
 
-// Get returns the latest ag CtxStore ID for the given A2A contextId, or "".
+// Get returns the latest ag store.Store context ID for the given A2A contextId, or "".
 func (s *ContextMapStore) Get(contextID string) string {
 	s.mapMu.RLock()
 	defer s.mapMu.RUnlock()
 	return s.mapping[contextID]
 }
 
-// Set updates and atomically persists the latest ag CtxStore ID for an A2A
+// Set updates and atomically persists the latest ag store.Store context ID for an A2A
 // contextId. In-memory state is only updated once disk persistence succeeds.
 func (s *ContextMapStore) Set(contextID, agCtxID string) error {
 	s.mapMu.Lock()

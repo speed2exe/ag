@@ -30,7 +30,7 @@ type State struct {
 	ToolsByName map[string]*tool.Tool
 	Skills      *skill.Skills
 	A2a         *a2a.Clients
-	CtxStore    *store.CtxStore
+	Store       *store.Store
 }
 
 // WithState returns a derived context carrying s.

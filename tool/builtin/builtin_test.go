@@ -75,7 +75,7 @@ func TestBashCancelKillsChildProcessGroup(t *testing.T) {
 	}
 }
 
-func TestLuaCaptureErrorParity(t *testing.T) {
+func TestLuaCaptureErrors(t *testing.T) {
 	luaTool := Lua()
 	tests := []struct {
 		name   string

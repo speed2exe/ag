@@ -69,19 +69,14 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 		}
 	}
 
-	// Restore and persist interactive prompt history.
-	var historyPrompts []string
-	if loadJSONFile(settings.HistoryFilePath, "history", &historyPrompts) {
+	// Restore interactive prompt history from SQLite.
+	if historyPrompts, err := rt.Store.LoadHistory(settings.HistoryMaxCount); err != nil {
+		log.Warnf("failed to load prompt history: %v", err)
+	} else {
 		for _, prompt := range historyPrompts {
 			readline.AddHistory(prompt)
 		}
 	}
-	defer func() {
-		if settings.HistoryMaxCount >= 0 && len(historyPrompts) > settings.HistoryMaxCount {
-			historyPrompts = historyPrompts[len(historyPrompts)-settings.HistoryMaxCount:]
-		}
-		saveJSONFile(settings.HistoryFilePath, "history", historyPrompts)
-	}()
 
 	for {
 		p.Flush() // flush before blocking for user input to ensure all output is visible
@@ -92,8 +87,10 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 			}
 			return
 		}
-		historyPrompts = append(historyPrompts, userPrompt)
 		readline.AddHistory(userPrompt)
+		if err := rt.Store.AddHistory(userPrompt, settings.HistoryMaxCount); err != nil {
+			log.Errorf("failed to save prompt history: %v", err)
+		}
 
 		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt, settings.BellOnDone)
 		if settings.SessionKey != "" && ctxId != "" {

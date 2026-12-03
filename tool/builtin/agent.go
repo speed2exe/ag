@@ -1,5 +1,5 @@
 // Package builtin provides the built-in tools registered with the agent
-// runtime: bash, agent (isolated subagent), lua (cgo + pure-Go), and compact.
+// runtime: bash, agent (isolated subagent), lua (C Lua via CGo), and compact.
 package builtin
 
 import (

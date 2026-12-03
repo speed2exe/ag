@@ -1,7 +1,7 @@
 package models
 
 // Message is a sealed interface implemented by all conversation history entries
-// persisted on disk by store.CtxStore and translated by LLM providers.
+// persisted in SQLite by store.Store and translated by LLM providers.
 type Message interface{ isMessage() }
 
 // UserPrompt is a prompt submitted by the user.
@@ -29,8 +29,8 @@ type ToolCalls struct{ Items []*ToolCall }
 func (*ToolCalls) isMessage() {}
 func (*ToolCalls) isEvent()   {}
 
-// ContextId links a persisted context directory to its parent context ID on
-// disk. It is expanded by store.CtxStore.Load and never sent to LLM providers.
+// ContextId links a persisted context to its parent context ID in SQLite.
+// It is expanded by store.Store.LoadContext and never sent to LLM providers.
 type ContextId struct{ Id string }
 
 func (*ContextId) isMessage() {}

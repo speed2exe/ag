@@ -21,9 +21,8 @@ It streams syntax-highlighted Markdown to your terminal, persists conversation c
 
 ### Requirements
 
-- **Go 1.27+**
-- For the default **cgo** build (GNU `readline` editing + C `lua` interpreter): `pkg-config`, `readline`, and `lua`.
-- Alternatively, build with **`CGO_ENABLED=0`** for a pure-Go binary with no C dependencies (uses `bufio.Scanner` for input and [`lunar`](https://github.com/mmcdole/lunar) for Lua).
+- **Go 1.27+** with **CGo enabled** (`CGO_ENABLED=1` is mandatory; there are no non-CGo fallbacks). CGo is required for SQLite via [`mattn/go-sqlite3`](https://github.com/mattn/go-sqlite3), GNU `readline` editing, and the C `lua` interpreter.
+- C dependencies: a C compiler, `pkg-config`, `readline`, and `lua`.
 
 ### Build from source
 
@@ -50,13 +49,6 @@ go build -o ag-a2a ./cmd/a2a
 
 ```sh
 nix-shell -p lua pkg-config readline --run 'go build -o ag ./cmd/cli && go build -o ag-a2a ./cmd/a2a'
-```
-
-**Pure Go (no C dependencies):**
-
-```sh
-CGO_ENABLED=0 go build -o ag ./cmd/cli
-CGO_ENABLED=0 go build -o ag-a2a ./cmd/a2a
 ```
 
 Or install directly into `$GOBIN`:
@@ -273,7 +265,7 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | `--preload-skill-paths` | `AG_PRELOAD_SKILL_PATHS` | | Comma-separated paths/dirs for preloaded `SKILL.md` files |
 | `--mcp-conf-paths` | `AG_MCP_CONF_PATHS` | | Comma-separated paths to MCP JSON config files |
 | `--a2a-urls` | `AG_A2A_URLS` | | Comma-separated remote A2A agent URLs |
-| `--context-dir` | `AG_CONTEXT_DIR` | `~/.ag/contexts` | Directory for persisted conversation contexts |
+| `--db-path` | `AG_DB_PATH` | `~/.ag/sqlite3.db` | SQLite database file storing conversation contexts and prompt history |
 | `--context-ttl` | `AG_CONTEXT_TTL` | `168h0m0s` (7d) | Auto-delete contexts older than this duration |
 | `--max-messages-before-user-prompt` | `AG_MAX_MESSAGES_BEFORE_USER_PROMPT` | `32` | Summarize history before a new user turn once exceeded |
 | `--max-steps-after-user-prompt` | `AG_MAX_STEPS_AFTER_USER_PROMPT` | `32` | Maximum agent loop steps mid-turn before forcing a progress checkpoint summary (`<= 0` disables) |
@@ -287,7 +279,6 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | `-s`, `--session-key` | `AG_SESSION_KEY` | | Named session key to create or resume (interactive mode) |
 | `-c`, `--context-id` | `AG_CONTEXT_ID` | | Context ID from a prior run to continue |
 | `--session-path` | `AG_SESSION_PATH` | `~/.ag/sessions.json` | JSON file mapping session keys to context IDs |
-| `--history-file-path` | `AG_HISTORY_FILE_PATH` | `~/.ag/history.json` | File storing interactive prompt history |
 | `--history-max-count` | `AG_HISTORY_MAX_COUNT` | `128` | Maximum number of history entries to keep |
 
 ### A2A server options (`ag-a2a`)
@@ -327,8 +318,7 @@ By default, `ag` stores local state under `~/.ag/`:
 ~/.ag/
 ├── instruction.md   # Optional global system prompt instructions
 ├── sessions.json    # Session key -> context ID mappings
-├── history.json     # Interactive prompt history
-├── contexts/        # Conversation transcripts (auto-pruned after --context-ttl)
+├── sqlite3.db       # SQLite database for conversation contexts (auto-pruned after --context-ttl) and prompt history
 └── a2a/             # A2A server tasks, push configs, context mappings, and uploads
 ```
 
@@ -337,9 +327,8 @@ By default, `ag` stores local state under `~/.ag/`:
 For repository architecture, coding conventions, and contributor guidelines, see [AGENTS.md](AGENTS.md).
 
 ```sh
-# Build & vet (both cgo and pure-Go modes)
+# Build & vet (CGo required)
 go build ./... && go vet ./...
-CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./...
 
 # Run tests
 go test -race ./...

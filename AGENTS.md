@@ -7,10 +7,9 @@ tools (`bash`, `agent`, `lua`, `compact`), MCP servers, A2A agents, Agent Skills
 
 ## Build & Verify
 
-Requires **Go 1.27+** (see `go.mod`). Default builds use cgo for GNU `readline`
-and C `lua` (resolved via `pkg-config`). Pure-Go fallbacks exist for
-`CGO_ENABLED=0` (`bufio.Reader` for readline and `github.com/mmcdole/lunar` for
-Lua).
+Requires **Go 1.27+** (see `go.mod`) and **CGo** (`CGO_ENABLED=1` is mandatory;
+non-CGo builds are unsupported) for SQLite (`github.com/mattn/go-sqlite3`), GNU
+`readline`, and C `lua` (resolved via `pkg-config`).
 
 ### Nix
 
@@ -20,7 +19,7 @@ nix-shell -p lua pkg-config readline --run 'go build ./...'
 
 ### macOS (Homebrew)
 
-Requires Go plus the C dependencies for cgo (`readline` and `lua`, resolved via
+Requires Go plus the C dependencies for CGo (`readline` and `lua`, resolved via
 `pkg-config`):
 
 ```sh
@@ -30,12 +29,10 @@ brew install go pkg-config readline lua
 
 ### Verification
 
-Run both cgo and non-cgo builds, `go vet`, and tests before finishing changes
-(especially when touching `readline/` or `tool/builtin/lua_*`):
+Run build, `go vet`, and tests (with CGo enabled) before finishing changes:
 
 ```sh
 go build ./... && go vet ./... && go test -race ./...
-CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
 ```
 
 - Build binaries explicitly with `go build -o /tmp/ag ./cmd/cli` and
@@ -72,8 +69,8 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
   and built-in tool input/output structs (`tools.go`).
 - `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
   (`json.go`), and implementations:
-  - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (shared `lua.go` + cgo
-    `lua_cgo.go` + `!cgo` `lua_nocgo.go`), `compact`
+  - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (C Lua via CGo in
+    `lua.go`), `compact`
   - `tool/mcp/` — MCP server config loader and tool adapters (`stdio`, `http`, `sse`)
   - `tool/a2a/` — A2A client discovery (`client.go`) and `a2a_`-prefixed tools (`tools.go`)
   - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader (`loader.go`) and
@@ -81,13 +78,14 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
 - `setting/` — Settings struct & defaults (`setting.go`), flag/env definitions
   (`flags.go`), and custom CLI/env parser (`parser.go`).
 - `state/` — Request-scoped `context.Context` container (`Printer`, `Settings`,
-  `Llm`, `ToolsByName`, `Skills`, `A2a`, `CtxStore`).
-- `store/` — On-disk context persistence (`~/.ag/contexts/<rfc3339nano>/`,
-  zero-padded JSON message files linked via `ContextId`).
+  `Llm`, `ToolsByName`, `Skills`, `A2a`, `Store`).
+- `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
+  CGo required) for conversation contexts (linked via `ContextId`) and
+  interactive prompt history.
 - `agentsmd/` — Walks from working directory up to `.git` root collecting
   `AGENTS.md` files outermost-first.
 - `printer/` — Thread-safe buffered ANSI terminal writer with indentation support.
-- `readline/` — GNU readline (`cgo`) with `bufio.Reader` (`!cgo`) fallback.
+- `readline/` — GNU readline bindings via CGo (`readline.go`).
 - `consts/` — Built-in tool name constants (`const.go`) and `//go:embed`
   summarization/compaction prompts (`prompts.go`, `prompts/*.md`).
 - `log/` — Optional file logger enabled via `--logging-enabled` (`Close()` on shutdown).
@@ -99,17 +97,16 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
   `new(expr)`, and `slices`/`maps` helpers. Prefer `encoding/json/v2` for JSON;
   only import `encoding/json` (aliased as `stdjson`) when interoperating with a
   third-party type that requires v1 semantics (such as `a2a-go` types).
-- **CGo / `!cgo` parity**: `readline/` (`readline_cgo.go`, `readline_nocgo.go`)
-  and `tool/builtin/` (`lua_cgo.go`, `lua_nocgo.go`, with shared logic in
-  `lua.go`) maintain paired build-tagged files. Keep exported signatures and
-  behavior consistent across both modes.
+- **CGo mandatory**: Compilation requires `CGO_ENABLED=1` (there are no `!cgo`
+  fallbacks). `store/` (`github.com/mattn/go-sqlite3`), `readline/` (GNU
+  `readline`), and `tool/builtin/lua.go` (C `lua`) all require CGo (`//go:build cgo`).
 - **Provider subpackage boundary**: `llm` imports `llm/anthropic`, `llm/openai`,
   and `llm/gemini`, so provider subpackages cannot import `llm`; shared provider
   helpers live in `llm/internal/provider`.
 - **Adding `models.Message` or `models.Event` types**:
-  - New `models.Message` types must be handled in `store/ctx_store.go`
-    (`Save`/`Load`) and all three providers (`llm/anthropic`, `llm/openai`,
-    `llm/gemini`) — providers panic and `Save` returns an error on unknown message types.
+  - New `models.Message` types must be handled in `store/store.go`
+    (`SaveContext`/`LoadContext`) and all three providers (`llm/anthropic`, `llm/openai`,
+    `llm/gemini`) — providers panic and `SaveContext` returns an error on unknown message types.
   - New `models.Event` types should be checked against `core/stream.go`
     (`outputAccumulator`, `toolCallExtractor`) and `render/event_printer.go`
     (`EventPrinter`).

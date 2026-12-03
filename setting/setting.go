@@ -52,10 +52,9 @@ type Settings struct {
 	InstructionPath             string
 	SessionPath                 string
 	SessionKey                  string
-	ContextDir                  string
+	DBPath                      string
 	ContextId                   string
 	ContextTtl                  time.Duration
-	HistoryFilePath             string
 	HistoryMaxCount             int
 	BellOnDone                  bool
 	MaxMessagesBeforeUserPrompt int
@@ -114,9 +113,8 @@ func defaultSettings() Settings {
 		LogFilePath:                 "./ag.log",
 		InstructionPath:             filepath.Join(homeDir, ".ag", "instruction.md"),
 		SessionPath:                 filepath.Join(homeDir, ".ag", "sessions.json"),
-		ContextDir:                  filepath.Join(homeDir, ".ag", "contexts"),
+		DBPath:                      filepath.Join(homeDir, ".ag", "sqlite3.db"),
 		ContextTtl:                  7 * 24 * time.Hour,
-		HistoryFilePath:             filepath.Join(homeDir, ".ag", "history.json"),
 		HistoryMaxCount:             128,
 		BellOnDone:                  true,
 		MaxMessagesBeforeUserPrompt: 32,
