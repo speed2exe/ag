@@ -2,16 +2,13 @@ package core
 
 import (
 	"context"
-	"io"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
-	"github.com/speed2exe/ag/setting"
-	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -49,6 +46,30 @@ func (f *fakeModel) GenerateStream(
 	}
 	close(ch)
 	return ch
+}
+
+type memStore struct {
+	contexts map[string][]models.Message
+	loadErr  error
+}
+
+func (m *memStore) LoadContext(id string) ([]models.Message, error) {
+	if m.loadErr != nil {
+		return nil, m.loadErr
+	}
+	msgs, ok := m.contexts[id]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return slices.Clone(msgs), nil
+}
+
+func (m *memStore) SaveContext(id string, messages []models.Message) error {
+	if m.contexts == nil {
+		m.contexts = make(map[string][]models.Message)
+	}
+	m.contexts[id] = slices.Clone(messages)
+	return nil
 }
 
 func TestFormatStepReminder(t *testing.T) {
@@ -141,6 +162,42 @@ func TestFormatStepReminder(t *testing.T) {
 	}
 }
 
+func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
+	store := &memStore{loadErr: errors.New("boom")}
+	model := &fakeModel{
+		events: []models.Event{&models.OutputText{Text: "hello back"}},
+	}
+	agent := &Agent{
+		Model:        model,
+		Store:        store,
+		Instructions: []string{"sys"},
+	}
+
+	ctxID, stream := agent.Run(t.Context(), "missing-ctx", "hi")
+	var gotWarn bool
+	var gotText string
+	for ev := range stream {
+		switch e := ev.(type) {
+		case *models.Log:
+			if e.Kind == models.LogWarn && strings.Contains(e.Text, "missing-ctx") {
+				gotWarn = true
+			}
+		case *models.OutputText:
+			gotText += e.Text
+		}
+	}
+	if !gotWarn {
+		t.Fatal("expected LogWarn event on LoadContext failure")
+	}
+	if gotText != "hello back" {
+		t.Fatalf("gotText = %q, want %q", gotText, "hello back")
+	}
+	saved, ok := store.contexts[ctxID]
+	if !ok || len(saved) != 2 {
+		t.Fatalf("saved context = %+v, want [UserPrompt, AgentResponse]", saved)
+	}
+}
+
 func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 	noopTool := &tool.Tool{
 		Name: "noop",
@@ -181,23 +238,20 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 		},
 	}
 
-	st := &state.State{
-		Printer:  printer.New(t.Context(), io.Discard),
-		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 10},
-	}
-	ctx := state.WithState(t.Context(), st)
 	events := make(chan models.Event, 64)
 	var recorded []models.Message
 
 	runner := &turnRunner{
-		st:           st,
-		model:        model,
-		tools:        []*tool.Tool{noopTool, compactTool},
-		instructions: []string{"inst"},
-		events:       events,
+		agent: &Agent{
+			Model:                   model,
+			Tools:                   []*tool.Tool{noopTool, compactTool},
+			Instructions:            []string{"inst"},
+			MaxStepsAfterUserPrompt: 10,
+		},
+		events: events,
 	}
 	runner.runToolLoop(
-		ctx,
+		t.Context(),
 		[]models.Message{&models.UserPrompt{Text: "hello"}},
 		&recorded,
 	)
@@ -242,10 +296,12 @@ func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 	events := make(chan models.Event, 16)
 
 	runner := &turnRunner{
-		model:        model,
-		tools:        tools,
-		instructions: instructions,
-		events:       events,
+		agent: &Agent{
+			Model:        model,
+			Tools:        tools,
+			Instructions: instructions,
+		},
+		events: events,
 	}
 	summary, err := runner.summarizeMessagesWithPrompt(
 		t.Context(),
@@ -282,10 +338,12 @@ func TestSummarizeMessagesWithPromptRejectsEmptyOutput(t *testing.T) {
 	events := make(chan models.Event, 16)
 
 	runner := &turnRunner{
-		model:        model,
-		tools:        []*tool.Tool{{Name: "bash"}},
-		instructions: []string{"sys"},
-		events:       events,
+		agent: &Agent{
+			Model:        model,
+			Tools:        []*tool.Tool{{Name: "bash"}},
+			Instructions: []string{"sys"},
+		},
+		events: events,
 	}
 	_, err := runner.summarizeMessagesWithPrompt(
 		t.Context(),
@@ -307,11 +365,6 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		&models.AgentResponse{Text: "working"},
 	}
 
-	st := &state.State{
-		Printer:  printer.New(t.Context(), io.Discard),
-		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 5},
-	}
-
 	t.Run("requested compact", func(t *testing.T) {
 		model := &fakeModel{
 			events: []models.Event{&models.OutputText{Text: "# Compacted"}},
@@ -320,12 +373,14 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		events := make(chan models.Event, 16)
 
 		runner := &turnRunner{
-			st:           st,
-			model:        model,
-			tools:        tools,
-			instructions: instructions,
-			events:       events,
-			compactReq:   req,
+			agent: &Agent{
+				Model:                   model,
+				Tools:                   tools,
+				Instructions:            instructions,
+				MaxStepsAfterUserPrompt: 5,
+			},
+			events:     events,
+			compactReq: req,
 		}
 		next, compacted, ok := runner.maybeCompactMessages(t.Context(), history, 1)
 		if !ok || !compacted {
@@ -347,12 +402,14 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		events := make(chan models.Event, 16)
 
 		runner := &turnRunner{
-			st:           st,
-			model:        model,
-			tools:        tools,
-			instructions: instructions,
-			events:       events,
-			compactReq:   req,
+			agent: &Agent{
+				Model:                   model,
+				Tools:                   tools,
+				Instructions:            instructions,
+				MaxStepsAfterUserPrompt: 5,
+			},
+			events:     events,
+			compactReq: req,
 		}
 		next, compacted, ok := runner.maybeCompactMessages(t.Context(), history, 5)
 		if !ok || !compacted {

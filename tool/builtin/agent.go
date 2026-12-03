@@ -4,105 +4,104 @@ package builtin
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/speed2exe/ag/consts"
-	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
-	"github.com/speed2exe/ag/render"
-	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/tool/a2a"
 )
 
+// SubagentRunner launches an isolated subagent turn scoped to the requested
+// tool names and skill paths, returning the new context ID and event stream.
+type SubagentRunner func(ctx context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error)
+
+// TurnObserver optionally observes a subagent turn's streaming events
+// (for example, to render indented terminal output in CLI mode).
+type TurnObserver func() (onEvent func(models.Event), onDone func(ctxID string))
+
 // Agent returns the built-in subagent delegation tool.
-// Each invocation shallow-copies the parent state.State with allow-listed
-// tools and skills so subagents cannot mutate the parent's state.
-func Agent() *tool.Tool {
+func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 	return tool.NewJSONTool(
-		consts.AgentToolName,
+		models.AgentToolName,
 		"Delegate task to an subagent that DOES NOT have context of the parent agent, and can only use the tools and skills provided.",
-		runAgent,
+		func(ctx context.Context, input *models.AgentInput) (*models.AgentOutput, error) {
+			if run == nil {
+				return nil, errors.New("subagent runner is not configured")
+			}
+			nextCtxId, eventStream, err := run(ctx, input.ToolNames, input.SkillPaths, input.Prompts)
+			if err != nil {
+				return nil, err
+			}
+
+			var (
+				onEvent func(models.Event)
+				onDone  func(string)
+			)
+			if observe != nil {
+				onEvent, onDone = observe()
+			}
+			if onDone != nil {
+				defer onDone(nextCtxId)
+			}
+
+			var (
+				tokens   models.TokenUsage
+				textBuf  strings.Builder
+				lastText string
+				lastErr  *models.OutputErr
+			)
+			for event := range eventStream {
+				if onEvent != nil {
+					onEvent(event)
+				}
+				if e, ok := event.(*models.OutputText); ok {
+					textBuf.WriteString(e.Text)
+					continue
+				}
+				if textBuf.Len() > 0 {
+					lastText = textBuf.String()
+					textBuf.Reset()
+				}
+				switch e := event.(type) {
+				case *models.TokenUsage:
+					tokens.Add(*e)
+				case *models.ToolCalls:
+					for _, tc := range e.Items {
+						if tc.Name != models.AgentToolName {
+							continue
+						}
+						var subOut models.AgentOutput
+						if err := json.Unmarshal([]byte(tc.Result), &subOut); err == nil {
+							tokens.Add(models.TokenUsage{
+								InputTokens:           subOut.TotalInputTokens,
+								InputTokensCached:     subOut.TotalInputTokensCached,
+								OutputTokens:          subOut.TotalOutputTokens,
+								OutputTokensReasoning: subOut.TotalOutputTokensReasoning,
+							})
+						}
+					}
+				case *models.OutputErr:
+					lastErr = e
+				}
+			}
+			if textBuf.Len() > 0 {
+				lastText = textBuf.String()
+			}
+
+			out := &models.AgentOutput{
+				TotalInputTokens:           tokens.InputTokens,
+				TotalInputTokensCached:     tokens.InputTokensCached,
+				TotalOutputTokens:          tokens.OutputTokens,
+				TotalOutputTokensReasoning: tokens.OutputTokensReasoning,
+			}
+			if lastErr != nil {
+				out.Error = new(fmt.Sprintf("error generating response: %s", lastErr.Err))
+			} else {
+				out.LastResponseText = lastText
+			}
+			return out, nil
+		},
 	)
-}
-
-func runAgent(ctx context.Context, input *models.AgentInput) (*models.AgentOutput, error) {
-	st := state.GetState(ctx)
-	if st == nil {
-		return nil, errors.New("agent state missing from context")
-	}
-	st.Printer.Indent()
-	defer st.Printer.UnIndent()
-
-	hasA2aTool := false
-	subTools := make(map[string]*tool.Tool, len(input.ToolNames))
-	for _, name := range input.ToolNames {
-		subTool, ok := st.ToolsByName[name]
-		if !ok {
-			return nil, fmt.Errorf("tool %s not found", name)
-		}
-		subTools[name] = subTool
-		if strings.HasPrefix(name, a2a.ToolPrefix) {
-			hasA2aTool = true
-		}
-	}
-
-	subSkills, err := st.Skills.Subset(input.SkillPaths)
-	if err != nil {
-		return nil, err
-	}
-
-	// Attach a scoped copy of State so the subagent cannot mutate the parent's tools/skills.
-	subState := *st
-	subState.ToolsByName = subTools
-	subState.Skills = subSkills
-	subCtx := state.WithState(ctx, &subState)
-
-	instructions := subSkills.BuildInstructions()
-	if hasA2aTool {
-		if s := st.A2a.BuildInstructions(); s != "" {
-			instructions = append(instructions, s)
-		}
-	}
-
-	nextCtxId, eventStream := core.GenerateStream(subCtx, st.Llm, tool.SortedListFromMap(subTools), instructions, "", input.Prompts)
-	eventPrinter := render.NewEventPrinter(st.Printer)
-	var textBuf strings.Builder
-	var lastText string
-	var lastErr *models.OutputErr
-	for event := range eventStream {
-		eventPrinter.Print(event)
-		if e, ok := event.(*models.OutputText); ok {
-			textBuf.WriteString(e.Text)
-			continue
-		}
-		if textBuf.Len() > 0 {
-			lastText = textBuf.String()
-			textBuf.Reset()
-		}
-		if e, ok := event.(*models.OutputErr); ok {
-			lastErr = e
-		}
-	}
-	if textBuf.Len() > 0 {
-		lastText = textBuf.String()
-	}
-	eventPrinter.FinishCurrentOutput()
-	st.Printer.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
-
-	out := &models.AgentOutput{
-		TotalInputTokens:           eventPrinter.TotalInputTokens,
-		TotalInputTokensCached:     eventPrinter.TotalInputTokensCached,
-		TotalOutputTokens:          eventPrinter.TotalOutputTokens,
-		TotalOutputTokensReasoning: eventPrinter.TotalOutputTokensReasoning,
-	}
-	if lastErr != nil {
-		out.Error = new(fmt.Sprintf("error generating response: %s", lastErr.Err))
-	} else {
-		out.LastResponseText = lastText
-	}
-	return out, nil
 }

@@ -233,7 +233,6 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
@@ -253,7 +252,7 @@ var (
 // Lua returns the built-in Lua script execution tool backed by C Lua via CGo.
 func Lua() *tool.Tool {
 	return tool.NewJSONTool(
-		consts.LuaToolName,
+		models.LuaToolName,
 		`Executes Lua scripts and returns stdout, stderr, and the script's return value; multiple returned values are returned as an array.`,
 		func(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
 			// C.CString requires NUL-free script names.

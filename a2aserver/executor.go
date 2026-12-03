@@ -4,23 +4,17 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"io"
 	"iter"
 	"maps"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
-	"github.com/speed2exe/ag/app"
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
-	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -30,15 +24,11 @@ const (
 	jsonOutputMimeType    = "application/json"
 )
 
-// AgentExecutor adapts the ag agentic loop (core.GenerateStream) to the
-// a2asrv.AgentExecutor interface.
+// AgentExecutor adapts a core.Agent to the a2asrv.AgentExecutor interface.
 type AgentExecutor struct {
-	runtime      *app.Runtime
-	toolsByName  map[string]*tool.Tool
-	tools        []*tool.Tool
-	instructions []string
-	outputModes  []string
-	contextMap   *ContextMapStore
+	agent       *core.Agent
+	outputModes []string
+	contextMap  *ContextMapStore
 
 	mu     sync.Mutex
 	active map[a2a.TaskID]*context.CancelFunc
@@ -46,32 +36,19 @@ type AgentExecutor struct {
 
 var _ a2asrv.AgentExecutor = (*AgentExecutor)(nil)
 
-func executorTools(rt *app.Runtime) (map[string]*tool.Tool, []*tool.Tool) {
-	toolsByName := make(map[string]*tool.Tool, len(rt.ToolsByName)+1)
-	maps.Copy(toolsByName, rt.ToolsByName)
-	if _, exists := toolsByName[consts.A2ARequestInputToolName]; !exists {
-		toolsByName[consts.A2ARequestInputToolName] = RequestInputTool()
-	}
-	return toolsByName, tool.SortedListFromMap(toolsByName)
-}
-
-// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
-func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
-	toolsByName, tools := executorTools(rt)
+// NewAgentExecutor constructs an AgentExecutor backed by agent and contextMap.
+func NewAgentExecutor(agent *core.Agent, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
 	return &AgentExecutor{
-		runtime:      rt,
-		toolsByName:  toolsByName,
-		tools:        tools,
-		instructions: append(slices.Clone(rt.Instructions), a2aSystemInstruction),
-		outputModes:  parseOutputModes(outputModes),
-		contextMap:   contextMap,
-		active:       make(map[a2a.TaskID]*context.CancelFunc),
+		agent:       agent,
+		outputModes: parseOutputModes(outputModes),
+		contextMap:  contextMap,
+		active:      make(map[a2a.TaskID]*context.CancelFunc),
 	}
 }
 
 // Tools returns the sorted tool list exposed to the LLM (including a2a_request_input).
 func (e *AgentExecutor) Tools() []*tool.Tool {
-	return e.tools
+	return e.agent.Tools
 }
 
 // Execute runs one agent turn for execCtx and emits A2A lifecycle, artifact,
@@ -135,25 +112,11 @@ func (e *AgentExecutor) executeTurn(
 		return
 	}
 
-	// Isolate Printer and State per execution so concurrent tasks never race
-	// on indentation or mutate shared tool/skill maps.
-	execPrinter := printer.New(runCtx, io.Discard)
-	defer execPrinter.Flush()
-
-	execState := e.runtime.NewState(execPrinter)
-	execState.ToolsByName = e.toolsByName
 	inputReq := &inputRequest{}
-	genCtx := withInputRequest(state.WithState(runCtx, execState), inputReq)
+	genCtx := withInputRequest(runCtx, inputReq)
 
 	prevAgCtxID := e.contextMap.Get(execCtx.ContextID)
-	nextAgCtxID, eventStream := core.GenerateStream(
-		genCtx,
-		e.runtime.Model,
-		e.tools,
-		e.instructions,
-		prevAgCtxID,
-		prompt,
-	)
+	nextAgCtxID, eventStream := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
 	sink := &artifactSink{
 		execCtx:         execCtx,
@@ -203,7 +166,7 @@ func consumeEventStream(
 			return
 		}
 		cancel()
-		// Drain synchronously so core.GenerateStream finishes persisting and
+		// Drain synchronously so core.Agent.Run finishes persisting and
 		// exits before the per-context lock is released.
 		for range eventStream {
 		}

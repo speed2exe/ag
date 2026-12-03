@@ -1,7 +1,7 @@
 package models
 
 // Event is a sealed interface implemented by all items emitted on streaming
-// event channels from LLM providers and core.GenerateStream.
+// event channels from LLM providers and core.Agent.Run.
 type Event interface{ isEvent() }
 
 // OutputText is an incremental chunk of assistant response text.
@@ -41,17 +41,27 @@ type TokenUsage struct {
 
 func (*TokenUsage) isEvent() {}
 
-// LogKind categorizes a Log lifecycle event so consumers (such as A2A servers)
-// can identify internal summarization boundaries without parsing English text.
+// Add accumulates other into u.
+func (u *TokenUsage) Add(other TokenUsage) {
+	u.InputTokens += other.InputTokens
+	u.InputTokensCached += other.InputTokensCached
+	u.OutputTokens += other.OutputTokens
+	u.OutputTokensReasoning += other.OutputTokensReasoning
+}
+
+// LogKind categorizes a Log lifecycle event so consumers (such as terminal
+// renderers and A2A servers) can handle warnings and summarization boundaries
+// without parsing English text.
 type LogKind int
 
 const (
 	LogInfo LogKind = iota
+	LogWarn
 	LogSummaryStart
 	LogSummaryEnd
 )
 
-// Log carries a status or progress message (e.g. summarization start/finish).
+// Log carries a status, warning, or progress message (e.g. summarization start/finish).
 type Log struct {
 	Text string
 	Kind LogKind

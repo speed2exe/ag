@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	xansi "github.com/charmbracelet/x/ansi"
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 )
@@ -100,7 +99,7 @@ func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 	ep.Print(&models.OutputFnCall{CallId: "1", Name: "compact"})
 	ep.Print(&models.OutputFnCall{CallId: "2", Name: "bash"})
 	ep.Print(&models.ToolCalls{Items: []*models.ToolCall{
-		{CallId: "3", Name: consts.AgentToolName, Result: "failed to call tool agent: tool foo not found"},
+		{CallId: "3", Name: models.AgentToolName, Result: "failed to call tool agent: tool foo not found"},
 	}})
 	ep.FinishCurrentOutput()
 	p.Flush()

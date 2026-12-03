@@ -1,5 +1,13 @@
 package models
 
+// Built-in tool names registered with the agent runtime.
+const (
+	BashToolName    = "bash"
+	AgentToolName   = "agent"
+	LuaToolName     = "lua"
+	CompactToolName = "compact"
+)
+
 // BashInput is the JSON input schema for the bash built-in tool.
 type BashInput struct {
 	Command string `json:"command"`
@@ -50,17 +58,5 @@ type CompactInput struct {
 // CompactOutput is the JSON output returned by the compact built-in tool.
 type CompactOutput struct {
 	Compacted bool   `json:"compacted"`
-	Message   string `json:"message"`
-}
-
-// A2ARequestInputInput is the JSON input schema for the a2a_request_input tool.
-type A2ARequestInputInput struct {
-	Prompt   string         `json:"prompt" jsonschema:"Clear question or instructions describing the additional input needed from the caller."`
-	Metadata map[string]any `json:"metadata,omitempty" jsonschema:"Optional structured metadata to include with the input-required status update."`
-}
-
-// A2ARequestInputOutput is the JSON output returned by the a2a_request_input tool.
-type A2ARequestInputOutput struct {
-	Requested bool   `json:"requested"`
 	Message   string `json:"message"`
 }

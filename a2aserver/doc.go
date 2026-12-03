@@ -4,7 +4,7 @@
 //
 // Files are organized by concern:
 //   - server.go: Server lifecycle, HTTP/gRPC wiring, and route path constants.
-//   - executor.go: AgentExecutor bridging A2A tasks to core.GenerateStream.
+//   - executor.go: AgentExecutor bridging A2A tasks to core.Agent.Run.
 //   - prompt.go: MIME output negotiation and A2A message/part prompt formatting.
 //   - card.go: Public and extended AgentCard construction and merging.
 //   - auth.go: Optional Bearer token and API key authentication interceptor.

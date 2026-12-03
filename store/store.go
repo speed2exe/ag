@@ -17,47 +17,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/speed2exe/ag/models"
 )
-
-type messageCodec struct {
-	kind string
-	new  func() models.Message
-}
-
-var (
-	kindByType  = map[reflect.Type]string{}
-	codecByKind = map[string]messageCodec{}
-)
-
-func registerMessageKind[T any](kind string) {
-	var zero *T
-	if _, ok := any(zero).(models.Message); !ok {
-		panic(fmt.Sprintf("*%T does not implement models.Message", *new(T)))
-	}
-	typ := reflect.TypeFor[*T]()
-	kindByType[typ] = kind
-	codecByKind[kind] = messageCodec{
-		kind: kind,
-		new:  func() models.Message { return any(new(T)).(models.Message) },
-	}
-}
-
-func init() {
-	registerMessageKind[models.Summary]("summary")
-	registerMessageKind[models.ContextId]("context")
-	registerMessageKind[models.UserPrompt]("user")
-	registerMessageKind[models.AgentReasoning]("agent_reasoning")
-	registerMessageKind[models.AgentResponse]("agent_response")
-	registerMessageKind[models.ToolCalls]("tools")
-	registerMessageKind[models.OutputErr]("error")
-	registerMessageKind[models.SystemReminder]("system_reminder")
-}
 
 const schemaSQL = `
 PRAGMA foreign_keys = ON;
@@ -378,17 +343,47 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 }
 
 func messageKind(msg models.Message) (string, error) {
-	if msg != nil {
-		if kind, ok := kindByType[reflect.TypeOf(msg)]; ok {
-			return kind, nil
-		}
+	switch msg.(type) {
+	case *models.Summary:
+		return "summary", nil
+	case *models.ContextId:
+		return "context", nil
+	case *models.UserPrompt:
+		return "user", nil
+	case *models.AgentReasoning:
+		return "agent_reasoning", nil
+	case *models.AgentResponse:
+		return "agent_response", nil
+	case *models.ToolCalls:
+		return "tools", nil
+	case *models.OutputErr:
+		return "error", nil
+	case *models.SystemReminder:
+		return "system_reminder", nil
+	default:
+		return "", fmt.Errorf("unsupported message type: %T", msg)
 	}
-	return "", fmt.Errorf("unsupported message type: %T", msg)
 }
 
 func newMessageForKind(kind string) (models.Message, error) {
-	if codec, ok := codecByKind[kind]; ok {
-		return codec.new(), nil
+	switch kind {
+	case "summary":
+		return &models.Summary{}, nil
+	case "context":
+		return &models.ContextId{}, nil
+	case "user":
+		return &models.UserPrompt{}, nil
+	case "agent_reasoning":
+		return &models.AgentReasoning{}, nil
+	case "agent_response":
+		return &models.AgentResponse{}, nil
+	case "tools":
+		return &models.ToolCalls{}, nil
+	case "error":
+		return &models.OutputErr{}, nil
+	case "system_reminder":
+		return &models.SystemReminder{}, nil
+	default:
+		return nil, fmt.Errorf("unsupported message kind: %q", kind)
 	}
-	return nil, fmt.Errorf("unsupported message kind: %q", kind)
 }

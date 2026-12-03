@@ -16,6 +16,7 @@ import (
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/internal/fileutil"
 	"github.com/speed2exe/ag/log"
+	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/readline"
 	"github.com/speed2exe/ag/render"
@@ -39,22 +40,37 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		return fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
 	}
 
-	rt, ctx, err := app.Init(ctx, p, settings)
+	rt, err := app.Init(ctx, settings, app.Options{Log: p.Log})
 	if err != nil {
 		return err
 	}
 	defer rt.Close()
 
+	agent := rt.NewAgent(app.AgentOptions{
+		SubagentObserver: newSubagentObserver(p),
+	})
 	eventPrinter := render.NewEventPrinter(p)
 	if setting.StdinIsTerm {
-		runInteractive(ctx, p, eventPrinter, rt)
+		runInteractive(ctx, p, eventPrinter, rt, agent)
 	} else {
-		processPrompt(ctx, p, eventPrinter, rt, settings.ContextId, settings.UserInput, false)
+		processPrompt(ctx, p, eventPrinter, agent, settings.ContextId, settings.UserInput, false)
 	}
 	return nil
 }
 
-func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *render.EventPrinter, rt *app.Runtime) {
+func newSubagentObserver(p *printer.Printer) func() (func(models.Event), func(string)) {
+	return func() (func(models.Event), func(string)) {
+		p.Indent()
+		ep := render.NewEventPrinter(p)
+		return ep.Print, func(ctxID string) {
+			ep.FinishCurrentOutput()
+			p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
+			p.UnIndent()
+		}
+	}
+}
+
+func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *render.EventPrinter, rt *app.Runtime, agent *core.Agent) {
 	settings := rt.Settings
 	ctxId := settings.ContextId
 
@@ -89,7 +105,7 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 			log.Errorf("failed to save prompt history: %v", err)
 		}
 
-		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt, settings.BellOnDone)
+		ctxId = processPrompt(ctx, p, eventPrinter, agent, ctxId, userPrompt, settings.BellOnDone)
 		if settings.SessionKey != "" && ctxId != "" {
 			if err := saveSession(settings.SessionPath, settings.SessionKey, ctxId); err != nil {
 				log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
@@ -133,7 +149,7 @@ func processPrompt(
 	ctx context.Context,
 	p *printer.Printer,
 	eventPrinter *render.EventPrinter,
-	rt *app.Runtime,
+	agent *core.Agent,
 	contextId string,
 	userPrompt string,
 	notifyWhenUnfocused bool,
@@ -148,7 +164,7 @@ func processPrompt(
 		defer focus.Stop()
 	}
 
-	nextCtxId, eventStream := core.GenerateStream(ctx, rt.Model, rt.Tools, rt.Instructions, contextId, userPrompt)
+	nextCtxId, eventStream := agent.Run(ctx, contextId, userPrompt)
 	for ev := range eventStream {
 		eventPrinter.Print(ev)
 	}

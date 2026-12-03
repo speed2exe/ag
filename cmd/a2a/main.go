@@ -34,7 +34,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		return fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
 	}
 
-	rt, _, err := app.Init(ctx, p, settings)
+	rt, err := app.Init(ctx, settings, app.Options{Log: p.Log})
 	if err != nil {
 		return err
 	}

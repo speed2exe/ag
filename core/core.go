@@ -14,8 +14,6 @@ import (
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
-	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -23,16 +21,27 @@ import (
 // goroutine to unwind cleanly before detaching.
 const toolCancelGrace = 2 * time.Second
 
+// ContextStore persists and loads conversation histories keyed by context ID.
+type ContextStore interface {
+	LoadContext(contextId string) ([]models.Message, error)
+	SaveContext(contextId string, messages []models.Message) error
+}
+
+// Agent runs streaming agentic turns against an LLM with a fixed set of tools,
+// system instructions, optional persistence, and context compaction limits.
+type Agent struct {
+	Model                       llm.Model
+	Store                       ContextStore // optional; when nil, contexts are not loaded or saved
+	Tools                       []*tool.Tool
+	Instructions                []string
+	MaxMessagesBeforeUserPrompt int
+	MaxStepsAfterUserPrompt     int
+}
+
 func newContextID() string {
 	var suffix [4]byte
 	_, _ = rand.Read(suffix[:])
 	return fmt.Sprintf("%s-%x", time.Now().Format(time.RFC3339Nano), suffix)
-}
-
-func warnAndPrint(p *printer.Printer, format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
-	log.Warnf("%s", msg)
-	p.Print(printer.ColorRed, msg, "\n", printer.Reset)
 }
 
 func appendMessage(messages []models.Message, msg models.Message) []models.Message {
@@ -43,66 +52,58 @@ func appendMessage(messages []models.Message, msg models.Message) []models.Messa
 }
 
 type turnRunner struct {
-	st           *state.State
-	model        llm.Model
-	tools        []*tool.Tool
-	instructions []string
-	events       chan<- models.Event
-	compactReq   *compactRequest
+	agent      *Agent
+	events     chan<- models.Event
+	compactReq *compactRequest
 }
 
-// GenerateStream runs a full agentic user turn against model with tools and
-// instructions, optionally continuing from prior conversation ctxId.
-//
-// Precondition: ctx must carry a populated *state.State via state.WithState
-// (Store, Printer, and Settings are required).
-//
-// Returns the newly generated context ID and a streaming event channel that
-// closes once the turn finishes (and the new context has been persisted).
-func GenerateStream(
-	ctx context.Context,
-	model llm.Model,
-	tools []*tool.Tool,
-	instructions []string,
-	ctxId string,
-	prompt string,
-) (string, <-chan models.Event) {
-	st := state.GetState(ctx)
-	userPrompt := &models.UserPrompt{Text: prompt}
-	var messages []models.Message
-	if ctxId != "" {
-		var err error
-		if messages, err = st.Store.LoadContext(ctxId); err != nil {
-			warnAndPrint(st.Printer, "failed to get context for id %s: %v", ctxId, err)
-			ctxId = ""
-		}
-		messages = dropLeadingNonUserMessages(messages)
-	}
-	newCtxId := newContextID()
+func (r *turnRunner) warnf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Warnf("%s", msg)
+	r.events <- &models.Log{Text: msg, Kind: models.LogWarn}
+}
 
+// Run executes a full agentic user turn, optionally continuing from prior
+// conversation ctxId.
+//
+// It returns the newly generated context ID and a streaming event channel that
+// closes once the turn finishes (and the new context has been persisted, if
+// a.Store is non-nil).
+func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <-chan models.Event) {
+	newCtxId := newContextID()
 	events := make(chan models.Event, 1)
+
 	go func() {
 		defer close(events)
+
+		runner := &turnRunner{
+			agent:      a,
+			events:     events,
+			compactReq: &compactRequest{},
+		}
+
+		var messages []models.Message
+		if a.Store != nil && ctxId != "" {
+			var err error
+			if messages, err = a.Store.LoadContext(ctxId); err != nil {
+				runner.warnf("failed to get context for id %s: %v", ctxId, err)
+				ctxId = ""
+			}
+			messages = dropLeadingNonUserMessages(messages)
+		}
 
 		var recorded []models.Message
 		if ctxId != "" {
 			recorded = []models.Message{&models.ContextId{Id: ctxId}}
 		}
-		defer func() {
-			if err := st.Store.SaveContext(newCtxId, recorded); err != nil {
-				log.Errorf("failed to save context for id %s: %v", newCtxId, err)
-			} else {
-				log.Infof("saved context for id %s", newCtxId)
-			}
-		}()
-
-		runner := &turnRunner{
-			st:           st,
-			model:        model,
-			tools:        tools,
-			instructions: instructions,
-			events:       events,
-			compactReq:   &compactRequest{},
+		if a.Store != nil {
+			defer func() {
+				if err := a.Store.SaveContext(newCtxId, recorded); err != nil {
+					log.Errorf("failed to save context for id %s: %v", newCtxId, err)
+				} else {
+					log.Infof("saved context for id %s", newCtxId)
+				}
+			}()
 		}
 
 		var ok bool
@@ -110,7 +111,7 @@ func GenerateStream(
 			return
 		}
 
-		// Add current user prompt.
+		userPrompt := &models.UserPrompt{Text: prompt}
 		recorded = append(recorded, userPrompt)
 		messages = append(messages, userPrompt)
 
@@ -129,12 +130,12 @@ func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message,
 	}
 	ctx = context.WithValue(ctx, compactRequestKey{}, r.compactReq)
 
-	toolsByName := make(map[string]*tool.Tool, len(r.tools))
-	for _, t := range r.tools {
+	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
+	for _, t := range r.agent.Tools {
 		toolsByName[t.Name] = t
 	}
 
-	maxSteps := r.st.Settings.MaxStepsAfterUserPrompt
+	maxSteps := r.agent.MaxStepsAfterUserPrompt
 	step := 0
 	lastInputTokens := 0
 	for {
@@ -155,7 +156,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message,
 		step++
 		callMessages := appendStepReminder(messages, step, maxSteps, lastInputTokens, time.Now())
 		var collector stepCollector
-		for ev := range r.model.GenerateStream(ctx, r.instructions, r.tools, callMessages) {
+		for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
 			r.events <- ev
 			collector.collect(ev)
 		}
@@ -265,7 +266,7 @@ func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc 
 	select {
 	case <-ctx.Done():
 		// Give cooperative tools (e.g. bash, subagents) a short window to finish
-		// unwinding before detaching so shared resources like Printer stay consistent.
+		// unwinding before detaching so shared resources stay consistent.
 		select {
 		case <-done:
 		case <-time.After(toolCancelGrace):

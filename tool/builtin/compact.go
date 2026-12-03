@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
@@ -14,7 +13,7 @@ import (
 // on-demand history summarization via core.RequestCompact.
 func Compact() *tool.Tool {
 	return tool.NewJSONTool(
-		consts.CompactToolName,
+		models.CompactToolName,
 		`Compact the conversation history into a summary to reduce context size. Use this when the context becomes long or noisy (e.g., after finishing a subtask or accumulating large tool outputs), or when the user asks to compact the conversation.`,
 		func(ctx context.Context, input *models.CompactInput) (*models.CompactOutput, error) {
 			if !core.RequestCompact(ctx, input.Instructions) {

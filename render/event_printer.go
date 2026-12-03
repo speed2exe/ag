@@ -10,7 +10,6 @@ import (
 	"unicode"
 
 	"github.com/mattn/go-runewidth"
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
@@ -66,11 +65,7 @@ type EventPrinter struct {
 	toolCallName    string
 	toolCallArgsBuf strings.Builder
 
-	// Cumulative token counts across all TokenUsage events and completed subagents.
-	TotalInputTokens           int
-	TotalInputTokensCached     int
-	TotalOutputTokens          int
-	TotalOutputTokensReasoning int
+	totalTokens models.TokenUsage
 
 	stopSpin chan struct{}
 	spinWG   sync.WaitGroup
@@ -125,13 +120,6 @@ func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
 	ep.printer.Print(slices.Concat([]string{bgColor, " ", printer.Reset, " "}, trailing)...)
 }
 
-func (ep *EventPrinter) addTokens(in, cached, out, reasoning int) {
-	ep.TotalInputTokens += in
-	ep.TotalInputTokensCached += cached
-	ep.TotalOutputTokens += out
-	ep.TotalOutputTokensReasoning += reasoning
-}
-
 func (ep *EventPrinter) renderWidth() (termWidth, leftOffset int) {
 	return GetTerminalWidth(), ep.printer.GetIndent() * indentSpaces
 }
@@ -167,7 +155,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 		if isNew {
 			ep.printer.Print(printer.ColorCyan)
 		}
-		if ep.toolCallName == consts.BashToolName || ep.toolCallName == consts.LuaToolName {
+		if ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName {
 			ep.toolCallArgsBuf.WriteString(e.Args)
 		}
 		ep.printer.Print(e.Args)
@@ -179,7 +167,11 @@ func (ep *EventPrinter) Print(event models.Event) {
 	case *models.Spin:
 		ep.spin()
 	case *models.Log:
-		ep.printBadge(printer.BgYellow, printer.ColorYellow, e.Text, printer.Reset, "\n")
+		if e.Kind == models.LogWarn {
+			ep.printBadge(printer.BgRed, printer.ColorRed, e.Text, printer.Reset, "\n")
+		} else {
+			ep.printBadge(printer.BgYellow, printer.ColorYellow, e.Text, printer.Reset, "\n")
+		}
 	case *models.TokenUsage:
 		ep.accumulatePrint(e)
 	case *models.ToolCalls:
@@ -191,11 +183,11 @@ func (ep *EventPrinter) Print(event models.Event) {
 }
 
 func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
-	ep.addTokens(usage.InputTokens, usage.InputTokensCached, usage.OutputTokens, usage.OutputTokensReasoning)
+	ep.totalTokens.Add(*usage)
 	ep.printBadge(printer.BgYellow, printer.ColorYellow,
 		fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)\n",
 			usage.InputTokens, usage.InputTokensCached, usage.OutputTokens, usage.OutputTokensReasoning,
-			ep.TotalInputTokens, ep.TotalInputTokensCached, ep.TotalOutputTokens, ep.TotalOutputTokensReasoning),
+			ep.totalTokens.InputTokens, ep.totalTokens.InputTokensCached, ep.totalTokens.OutputTokens, ep.totalTokens.OutputTokensReasoning),
 		printer.Reset,
 	)
 }
@@ -246,19 +238,24 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 
 func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 	switch toolCall.Name {
-	case consts.LuaToolName:
+	case models.LuaToolName:
 		if out, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); ok {
 			ep.printToolResult(formatCommandOutput(0, out.Stderr, out.Stdout, out.Result))
 			return
 		}
-	case consts.BashToolName:
+	case models.BashToolName:
 		if out, ok := unmarshalJSON[models.BashOutput](toolCall.Result, "bash_command output"); ok {
 			ep.printToolResult(formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil))
 			return
 		}
-	case consts.AgentToolName:
+	case models.AgentToolName:
 		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
-			ep.addTokens(out.TotalInputTokens, out.TotalInputTokensCached, out.TotalOutputTokens, out.TotalOutputTokensReasoning)
+			ep.totalTokens.Add(models.TokenUsage{
+				InputTokens:           out.TotalInputTokens,
+				InputTokensCached:     out.TotalInputTokensCached,
+				OutputTokens:          out.TotalOutputTokens,
+				OutputTokensReasoning: out.TotalOutputTokensReasoning,
+			})
 			return
 		}
 	}
@@ -301,14 +298,14 @@ func (ep *EventPrinter) finishFnArgs() {
 
 	var rendered bool
 	switch toolName {
-	case consts.BashToolName:
+	case models.BashToolName:
 		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok {
-			rendered = ep.renderCodeArgs("bash", consts.BashToolName, rawArgs, input.Command,
+			rendered = ep.renderCodeArgs("bash", models.BashToolName, rawArgs, input.Command,
 				printer.ColorBlue, "$ ", printer.Reset)
 		}
-	case consts.LuaToolName:
+	case models.LuaToolName:
 		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok {
-			rendered = ep.renderCodeArgs("lua", consts.LuaToolName, rawArgs, input.Script,
+			rendered = ep.renderCodeArgs("lua", models.LuaToolName, rawArgs, input.Script,
 				printer.ColorPurple, "$ ", input.Name, printer.Reset, "\n")
 		}
 	}

@@ -7,16 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/speed2exe/ag/agentsmd"
+	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
-	"github.com/speed2exe/ag/printer"
+	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
-	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/a2a"
@@ -25,6 +26,23 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
+// Options configures Runtime initialization.
+type Options struct {
+	// Log receives human-readable startup messages (loaded skills, MCP/A2A servers, etc.).
+	// If nil, startup messages are discarded.
+	Log func(string)
+}
+
+// AgentOptions customizes a core.Agent constructed from a Runtime.
+type AgentOptions struct {
+	// ExtraTools are registered alongside built-in, MCP, and A2A tools.
+	ExtraTools []*tool.Tool
+	// ExtraInstructions are appended after Runtime.Instructions.
+	ExtraInstructions []string
+	// SubagentObserver optionally observes subagent streaming events (e.g. for CLI rendering).
+	SubagentObserver builtin.TurnObserver
+}
+
 // Runtime bundles initialized agent dependencies shared by CLI and server binaries.
 type Runtime struct {
 	Settings     *setting.Settings
@@ -32,17 +50,16 @@ type Runtime struct {
 	Skills       *skill.Skills
 	A2aClients   *a2a.Clients
 	McpClients   *mcp.Clients
-	ToolsByName  map[string]*tool.Tool
-	Tools        []*tool.Tool
 	Store        *store.Store
 	Instructions []string
 
-	bgWg sync.WaitGroup
+	logFn func(string)
+	bgWg  sync.WaitGroup
 }
 
-// Init initializes logging, LLM client, skills, outbound A2A clients, tools,
-// context store, and instructions, returning a Runtime and a context carrying state.State.
-func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (*Runtime, context.Context, error) {
+// Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
+// MCP clients, and system instructions, returning a ready Runtime.
+func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runtime, error) {
 	var (
 		ok bool
 		st *store.Store
@@ -59,19 +76,19 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 
 	if settings.LoggingEnabled {
 		if err := log.Init(settings.LogFilePath); err != nil {
-			return nil, ctx, fmt.Errorf("failed to initialize log: %w", err)
+			return nil, fmt.Errorf("failed to initialize log: %w", err)
 		}
 	}
 
 	var err error
 	st, err = store.Open(settings.DBPath)
 	if err != nil {
-		return nil, ctx, fmt.Errorf("failed to initialize sqlite store: %w", err)
+		return nil, fmt.Errorf("failed to initialize sqlite store: %w", err)
 	}
 
 	model, err := llm.New(settings)
 	if err != nil {
-		return nil, ctx, fmt.Errorf("failed to initialize LLM client: %w", err)
+		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
 	var (
@@ -80,12 +97,10 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		mcpClients *mcp.Clients
 		initWg     sync.WaitGroup
 	)
-	initWg.Go(func() { skills = skill.New(settings, p.Log) })
-	initWg.Go(func() { a2aClients = a2a.New(ctx, p.Log, settings.A2aUrls) })
-	initWg.Go(func() { mcpClients = mcp.New(ctx, p.Log, settings.McpConfPaths) })
+	initWg.Go(func() { skills = skill.New(settings, opts.Log) })
+	initWg.Go(func() { a2aClients = a2a.New(ctx, opts.Log, settings.A2aUrls) })
+	initWg.Go(func() { mcpClients = mcp.New(ctx, opts.Log, settings.McpConfPaths) })
 	initWg.Wait()
-
-	toolsByName := BuildTools(p, mcpClients, a2aClients)
 
 	rt := &Runtime{
 		Settings:     settings,
@@ -93,31 +108,117 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		Skills:       skills,
 		A2aClients:   a2aClients,
 		McpClients:   mcpClients,
-		ToolsByName:  toolsByName,
-		Tools:        tool.SortedListFromMap(toolsByName),
 		Store:        st,
-		Instructions: BuildInstructions(p, settings, skills, a2aClients),
+		Instructions: BuildInstructions(opts.Log, settings, skills, a2aClients),
+		logFn:        opts.Log,
 	}
 	rt.bgWg.Go(func() {
 		RemoveOldContexts(st, settings.ContextTtl)
 	})
 
 	ok = true
-	return rt, state.WithState(ctx, rt.NewState(p)), nil
+	return rt, nil
 }
 
-// NewState constructs a *state.State backed by this Runtime and the given Printer.
-// Both CLI initialization and per-request A2A server executions use this helper
-// so all State fields stay populated from a single source of truth.
-func (r *Runtime) NewState(p *printer.Printer) *state.State {
-	return &state.State{
-		Printer:     p,
-		Settings:    r.Settings,
-		Llm:         r.Model,
-		ToolsByName: r.ToolsByName,
-		Skills:      r.Skills,
-		A2a:         r.A2aClients,
-		Store:       r.Store,
+// NewAgent builds a core.Agent wired with built-in, MCP, A2A, and any extra
+// tools and instructions, with isolated recursive subagent delegation.
+func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
+	toolsByName := make(map[string]*tool.Tool)
+	addTools := func(tools []*tool.Tool) {
+		for _, t := range tools {
+			if t == nil {
+				continue
+			}
+			if _, exists := toolsByName[t.Name]; exists {
+				r.logf("warning: tool %s already exists, skipping\n", t.Name)
+				continue
+			}
+			toolsByName[t.Name] = t
+		}
+	}
+
+	addTools([]*tool.Tool{
+		builtin.Bash(),
+		builtin.Lua(),
+		builtin.Compact(),
+	})
+	addTools(r.McpClients.Tools())
+	addTools(r.A2aClients.Tools())
+	addTools(opts.ExtraTools)
+	toolsByName[models.AgentToolName] = r.newAgentTool(toolsByName, r.Skills, opts.SubagentObserver)
+
+	instructions := slices.Clone(r.Instructions)
+	instructions = append(instructions, opts.ExtraInstructions...)
+
+	return r.buildCoreAgent(tool.SortedListFromMap(toolsByName), instructions)
+}
+
+func (r *Runtime) buildCoreAgent(tools []*tool.Tool, instructions []string) *core.Agent {
+	var maxMsgs, maxSteps int
+	if r.Settings != nil {
+		maxMsgs = r.Settings.MaxMessagesBeforeUserPrompt
+		maxSteps = r.Settings.MaxStepsAfterUserPrompt
+	}
+	var ctxStore core.ContextStore
+	if r.Store != nil {
+		ctxStore = r.Store
+	}
+	return &core.Agent{
+		Model:                       r.Model,
+		Store:                       ctxStore,
+		Tools:                       tools,
+		Instructions:                instructions,
+		MaxMessagesBeforeUserPrompt: maxMsgs,
+		MaxStepsAfterUserPrompt:     maxSteps,
+	}
+}
+
+func (r *Runtime) newAgentTool(
+	allowedTools map[string]*tool.Tool,
+	allowedSkills *skill.Skills,
+	observer builtin.TurnObserver,
+) *tool.Tool {
+	return builtin.Agent(func(ctx context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error) {
+		subTools := make(map[string]*tool.Tool, len(toolNames))
+		hasA2a := false
+		for _, name := range toolNames {
+			subTool, ok := allowedTools[name]
+			if !ok {
+				return "", nil, fmt.Errorf("tool %s not found", name)
+			}
+			subTools[name] = subTool
+			if strings.HasPrefix(name, a2a.ToolPrefix) {
+				hasA2a = true
+			}
+		}
+
+		subSkills, err := allowedSkills.Subset(skillPaths)
+		if err != nil {
+			return "", nil, err
+		}
+
+		// Re-scope the agent tool when delegated so nested subagents cannot
+		// escalate beyond their parent's allow-listed tools and skills.
+		if _, ok := subTools[models.AgentToolName]; ok {
+			subTools[models.AgentToolName] = r.newAgentTool(subTools, subSkills, observer)
+		}
+
+		instructions := subSkills.BuildInstructions()
+		if hasA2a {
+			if s := r.A2aClients.BuildInstructions(); s != "" {
+				instructions = append(instructions, s)
+			}
+		}
+
+		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
+		ctxID, stream := subAgent.Run(ctx, "", prompt)
+		return ctxID, stream, nil
+	}, observer)
+}
+
+func (r *Runtime) logf(format string, args ...any) {
+	if r.logFn != nil {
+		r.logFn(fmt.Sprintf(format, args...))
 	}
 }
 
@@ -142,38 +243,14 @@ func (r *Runtime) Close() {
 	_ = log.Close()
 }
 
-// BuildTools registers all built-in tools alongside configured MCP and A2A tools.
-// Duplicate tool names are skipped with a warning logged to p.
-func BuildTools(p *printer.Printer, mcpClients *mcp.Clients, a2aClients *a2a.Clients) map[string]*tool.Tool {
-	res := make(map[string]*tool.Tool)
-	addTools := func(tools []*tool.Tool) {
-		for _, t := range tools {
-			if _, exists := res[t.Name]; exists {
-				p.Log(fmt.Sprintf("warning: tool %s already exists, skipping\n", t.Name))
-				continue
-			}
-			res[t.Name] = t
-		}
-	}
-	addTools([]*tool.Tool{
-		builtin.Bash(),
-		builtin.Agent(),
-		builtin.Lua(),
-		builtin.Compact(),
-	})
-	addTools(mcpClients.Tools())
-	addTools(a2aClients.Tools())
-	return res
-}
-
 // BuildInstructions assembles the ordered system prompt sections from the user
 // instruction file, discovered AGENTS.md files, skills, and A2A agent cards.
-func BuildInstructions(p *printer.Printer, settings *setting.Settings, skills *skill.Skills, a2aClients *a2a.Clients) []string {
+func BuildInstructions(logFn func(string), settings *setting.Settings, skills *skill.Skills, a2aClients *a2a.Clients) []string {
 	var instructions []string
-	if content := loadInstructionFile(p, settings.InstructionPath); content != "" {
+	if content := loadInstructionFile(logFn, settings.InstructionPath); content != "" {
 		instructions = append(instructions, content)
 	}
-	if s := agentsmd.Load(p.Log, "."); s != "" {
+	if s := agentsmd.Load(logFn, "."); s != "" {
 		instructions = append(instructions, s)
 	}
 	instructions = append(instructions, skills.BuildInstructions()...)
@@ -183,7 +260,7 @@ func BuildInstructions(p *printer.Printer, settings *setting.Settings, skills *s
 	return instructions
 }
 
-func loadInstructionFile(p *printer.Printer, path string) string {
+func loadInstructionFile(logFn func(string), path string) string {
 	if path == "" {
 		return ""
 	}
@@ -198,7 +275,9 @@ func loadInstructionFile(p *printer.Printer, path string) string {
 	if content == "" {
 		return ""
 	}
-	p.Log(fmt.Sprintf("loaded %s\n", path))
+	if logFn != nil {
+		logFn(fmt.Sprintf("loaded %s\n", path))
+	}
 	return content
 }
 

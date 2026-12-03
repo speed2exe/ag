@@ -96,3 +96,52 @@ func TestLuaCaptureErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
+	nestedOut, _ := json.Marshal(models.AgentOutput{
+		TotalInputTokens:           100,
+		TotalInputTokensCached:     20,
+		TotalOutputTokens:          30,
+		TotalOutputTokensReasoning: 5,
+		LastResponseText:           "nested",
+	})
+
+	var observedEvents int
+	var observedCtxID string
+	agentTool := Agent(
+		func(_ context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error) {
+			ch := make(chan models.Event, 5)
+			ch <- &models.OutputText{Text: "first"}
+			ch <- &models.ToolCalls{Items: []*models.ToolCall{
+				{CallId: "1", Name: models.AgentToolName, Result: string(nestedOut)},
+			}}
+			ch <- &models.TokenUsage{InputTokens: 200, InputTokensCached: 50, OutputTokens: 40, OutputTokensReasoning: 10}
+			ch <- &models.OutputText{Text: "final "}
+			ch <- &models.OutputText{Text: "answer"}
+			close(ch)
+			return "ctx-123", ch, nil
+		},
+		func() (func(models.Event), func(string)) {
+			return func(models.Event) { observedEvents++ }, func(ctxID string) { observedCtxID = ctxID }
+		},
+	)
+
+	args, _ := json.Marshal(models.AgentInput{Prompts: "go"})
+	raw, err := agentTool.Call(t.Context(), args)
+	if err != nil {
+		t.Fatalf("agent call failed: %v", err)
+	}
+	var out models.AgentOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if out.LastResponseText != "final answer" {
+		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
+	}
+	if out.TotalInputTokens != 300 || out.TotalInputTokensCached != 70 || out.TotalOutputTokens != 70 || out.TotalOutputTokensReasoning != 15 {
+		t.Fatalf("unexpected token totals: %+v", out)
+	}
+	if observedEvents != 5 || observedCtxID != "ctx-123" {
+		t.Fatalf("observer saw events=%d ctxID=%q, want 5, ctx-123", observedEvents, observedCtxID)
+	}
+}

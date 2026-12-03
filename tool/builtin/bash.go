@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os/exec"
 
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
@@ -15,7 +14,7 @@ import (
 // Bash returns the built-in shell execution tool ("bash -c <command>").
 func Bash() *tool.Tool {
 	return tool.NewJSONTool(
-		consts.BashToolName,
+		models.BashToolName,
 		`Runs a bash command (bash -c <cmd>).`,
 		func(ctx context.Context, input *models.BashInput) (*models.BashOutput, error) {
 			cmd := exec.CommandContext(ctx, "bash", "-c", input.Command)

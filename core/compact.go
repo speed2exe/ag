@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/models"
 )
 
@@ -20,7 +19,7 @@ type compactRequest struct {
 	instructions string
 }
 
-// RequestCompact schedules conversation compaction for the active GenerateStream
+// RequestCompact schedules conversation compaction for the active Agent.Run
 // loop bound to ctx. It returns false if ctx is not associated with an active loop.
 func RequestCompact(ctx context.Context, instructions string) bool {
 	req, ok := ctx.Value(compactRequestKey{}).(*compactRequest)
@@ -58,20 +57,20 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(
 	ctx context.Context,
 	messages, recorded []models.Message,
 ) ([]models.Message, []models.Message, bool) {
-	maxMsgs := r.st.Settings.MaxMessagesBeforeUserPrompt
+	maxMsgs := r.agent.MaxMessagesBeforeUserPrompt
 	if maxMsgs <= 0 || len(messages) <= maxMsgs {
 		return messages, recorded, true
 	}
 
 	summary, err := r.summarizeMessagesWithPrompt(ctx, messages,
-		consts.SummarizerBeforeLastUserPrompt,
+		promptBeforeLastUserPrompt,
 		"Summarizing messages before last user prompt to reduce context length...",
 		"Finished summarizing messages.")
 	if err != nil {
 		if ctx.Err() != nil {
 			return messages, recorded, false
 		}
-		warnAndPrint(r.st.Printer, "failed to summarize messages: %v", err)
+		r.warnf("failed to summarize messages: %v", err)
 		// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 		// aligned to a user turn so providers do not reject a leading tool/model turn.
 		// Recorded history and model messages mutate separately, so clone each.
@@ -101,7 +100,7 @@ func (r *turnRunner) maybeCompactMessages(
 	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
 		next, err = r.compactMessages(ctx, messages, compactInstructions)
-	} else if maxSteps := r.st.Settings.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
+	} else if maxSteps := r.agent.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
 		action = "summarize"
 		next, err = r.summarizeMessagesAfterUserPrompt(ctx, messages)
 	} else {
@@ -112,7 +111,7 @@ func (r *turnRunner) maybeCompactMessages(
 		if ctx.Err() != nil {
 			return messages, false, false
 		}
-		warnAndPrint(r.st.Printer, "failed to %s messages: %v", action, err)
+		r.warnf("failed to %s messages: %v", action, err)
 		return messages, false, true
 	}
 
@@ -129,7 +128,7 @@ func (r *turnRunner) summarizeMessagesAfterUserPrompt(
 		return nil, errors.New("no user prompt found in messages")
 	}
 	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
-		consts.SummarizerAfterLastUserPrompt,
+		promptAfterLastUserPrompt,
 		"Summarizing messages after last user prompt to reduce context length...",
 		"Finished summarizing messages.")
 	if err != nil {
@@ -143,7 +142,7 @@ func (r *turnRunner) compactMessages(
 	allMessages []models.Message,
 	compactInstructions string,
 ) ([]models.Message, error) {
-	prompt := consts.SummarizerCompact
+	prompt := promptCompact
 	if compactInstructions != "" {
 		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 	}
@@ -212,7 +211,7 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		sb     strings.Builder
 		sumErr error
 	)
-	for e := range r.model.GenerateStream(sumCtx, r.instructions, r.tools, request) {
+	for e := range r.agent.Model.GenerateStream(sumCtx, r.agent.Instructions, r.agent.Tools, request) {
 		if sumErr != nil {
 			continue
 		}

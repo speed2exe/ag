@@ -23,6 +23,7 @@ import (
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/setting"
+	"github.com/speed2exe/ag/tool"
 	"google.golang.org/grpc"
 )
 
@@ -97,12 +98,15 @@ func New(rt *app.Runtime) (*Server, error) {
 		APIKeyHeader: s.A2aServerApiKeyHeader,
 	}
 
-	_, tools := executorTools(rt)
-	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, tools, httpBaseURL, grpcTarget, authCfg)
+	agent := rt.NewAgent(app.AgentOptions{
+		ExtraTools:        []*tool.Tool{RequestInputTool()},
+		ExtraInstructions: []string{a2aSystemInstruction},
+	})
+	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-	executor := NewAgentExecutor(rt, contextMap, publicCard.DefaultOutputModes)
+	executor := NewAgentExecutor(agent, contextMap, publicCard.DefaultOutputModes)
 
 	reqHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
