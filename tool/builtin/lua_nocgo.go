@@ -4,14 +4,18 @@ package builtin
 
 import (
 	"bytes"
+	"context"
 	"fmt"
-	"math"
 
 	"github.com/mmcdole/lunar"
 	"github.com/speed2exe/ag/models"
 )
 
-func executeLua(input *models.LuaInput) (*models.LuaOutput, error) {
+func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	var stdoutBuf, stderrBuf bytes.Buffer
 	s, err := lua.New(lua.Options{
 		Libraries: lua.FullLibraries(),
@@ -23,8 +27,16 @@ func executeLua(input *models.LuaInput) (*models.LuaOutput, error) {
 	}
 	defer s.Close()
 
+	if err := s.SetContext(ctx); err != nil {
+		return nil, fmt.Errorf("failed to attach context to Lua state: %w", err)
+	}
+	defer func() { _ = s.RemoveContext() }()
+
 	results, err := s.DoString(input.Name, input.Script)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to execute Lua script: %w", err)
 	}
 
@@ -47,13 +59,12 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 	tableValue := table.Value()
 	for _, ancestor := range ancestors {
 		if same, applicable := tableValue.SameObject(ancestor); applicable && same {
-			return nil, fmt.Errorf("Lua return values cannot contain cyclic tables")
+			return nil, errLuaCyclicTable
 		}
 	}
 	ancestors = append(ancestors, tableValue)
 
-	object := make(map[string]any)
-	array := make(map[int]any)
+	tb := newLuaTableBuilder()
 	previous := lua.Nil()
 	for {
 		key, value, ok, err := table.Next(previous)
@@ -70,29 +81,28 @@ func luaTableToJSON(table *lua.Table, ancestors []lua.Value, depth int) (any, er
 			if err != nil {
 				return nil, err
 			}
-			object[name] = converted
+			tb.addString(name, converted)
 		case lua.NumberKind:
 			number, _ := key.AsNumber()
-			idx, ok := luaTableIndex(number)
-			if !ok {
-				return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
+			if _, ok := luaTableIndex(number); !ok {
+				return nil, errLuaInvalidKey
 			}
 			converted, err := luaValueToJSON(value, ancestors, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			array[idx] = converted
+			_ = tb.addNumber(number, converted)
 		default:
-			return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
+			return nil, errLuaInvalidKey
 		}
 		previous = key
 	}
-	return finalizeLuaTable(object, array)
+	return tb.finalize()
 }
 
 func luaValueToJSON(value lua.Value, ancestors []lua.Value, depth int) (any, error) {
 	if depth > luaMaxTableDepth {
-		return nil, fmt.Errorf("Lua return values exceed maximum nesting depth")
+		return nil, errLuaMaxDepth
 	}
 	switch value.Kind() {
 	case lua.NilKind:
@@ -102,10 +112,7 @@ func luaValueToJSON(value lua.Value, ancestors []lua.Value, depth int) (any, err
 		return result, nil
 	case lua.NumberKind:
 		result, _ := value.AsNumber()
-		if math.IsNaN(result) || math.IsInf(result, 0) {
-			return nil, fmt.Errorf("Lua return values cannot contain non-finite numbers")
-		}
-		return result, nil
+		return validateLuaNumber(result)
 	case lua.StringKind:
 		result, _ := value.AsString()
 		return result, nil

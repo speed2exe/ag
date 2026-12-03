@@ -35,6 +35,9 @@ type Skill struct {
 // BuildInstructions returns system prompt fragments for preloaded and on-demand skills.
 // Entries are sorted by FilePath to keep prompt order deterministic for prompt cache hits.
 func (s *Skills) BuildInstructions() []string {
+	if s == nil {
+		return nil
+	}
 	var instructions []string
 	if len(s.PreloadSkillByFilePath) > 0 {
 		paths := slices.Collect(maps.Keys(s.PreloadSkillByFilePath))

@@ -43,18 +43,19 @@ func (c *Client) GenerateStream(
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
-	stream := c.client.Responses.NewStreaming(ctx, responses.ResponseNewParams{
-		Model:        openai.ResponsesModel(c.model),
-		Instructions: param.NewOpt(provider.JoinInstructions(instructions)),
+	params := responses.ResponseNewParams{
+		Model: openai.ResponsesModel(c.model),
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: toResponsesInput(messages),
 		},
 		Tools: toResponsesTools(tools),
-	})
+	}
+	if joined := provider.JoinInstructions(instructions); joined != "" {
+		params.Instructions = param.NewOpt(joined)
+	}
 
-	events := make(chan models.Event, provider.StreamBufferSize)
-	go func() {
-		defer close(events)
+	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
+		stream := c.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 
 		for stream.Next() {
@@ -72,28 +73,45 @@ func (c *Client) GenerateStream(
 			case "response.function_call_arguments.delta":
 				out = &models.OutputFnArgs{Args: ev.Delta.OfString}
 			case "response.completed":
-				usage := ev.Response.Usage
-				out = &models.TokenUsage{
-					InputTokens:           int(usage.InputTokens),
-					InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
-					OutputTokens:          int(usage.OutputTokens),
-					OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
+				out = tokenUsageFromResponse(ev.Response.Usage)
+			case "response.incomplete":
+				if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
+					return nil
 				}
+				reason := ev.Response.IncompleteDetails.Reason
+				if reason == "" {
+					reason = "unknown reason"
+				}
+				out = &models.OutputErr{Err: fmt.Sprintf("response incomplete: %s", reason)}
+			case "response.failed":
+				msg := ev.Response.Error.Message
+				if msg == "" {
+					msg = string(ev.Response.Error.Code)
+				}
+				out = &models.OutputErr{Err: fmt.Sprintf("response failed: %s", msg)}
 			case "error":
 				e := ev.AsError()
 				out = &models.OutputErr{Err: fmt.Sprintf("response error: %s", e.Message)}
 			}
-			if out != nil && !provider.Emit(ctx, events, out) {
-				return
+			if out != nil && !emit(out) {
+				return nil
 			}
 		}
 
 		if err := stream.Err(); err != nil {
-			provider.Emit(ctx, events, &models.OutputErr{Err: fmt.Sprintf("stream error: %v", err)})
+			return fmt.Errorf("stream error: %w", err)
 		}
-	}()
+		return nil
+	})
+}
 
-	return events
+func tokenUsageFromResponse(usage responses.ResponseUsage) *models.TokenUsage {
+	return &models.TokenUsage{
+		InputTokens:           int(usage.InputTokens),
+		InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
+		OutputTokens:          int(usage.OutputTokens),
+		OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
+	}
 }
 
 func easyMsgString(role responses.EasyInputMessageRole, text string) responses.ResponseInputItemUnionParam {
@@ -121,11 +139,8 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 		case *models.SystemReminder:
 			input = append(input, easyMsgString(responses.EasyInputMessageRoleDeveloper, m.Text))
 		case *models.AgentReasoning:
-			input = append(input, responses.ResponseInputItemUnionParam{
-				OfReasoning: &responses.ResponseReasoningItemParam{
-					Summary: []responses.ResponseReasoningItemSummaryParam{{Text: m.Reasoning}},
-				},
-			})
+			// Omitted: replaying ResponseReasoningItemParam requires server-issued
+			// item IDs and encrypted content that are not persisted.
 		case *models.AgentResponse:
 			input = append(input, easyMsgString(responses.EasyInputMessageRoleAssistant, m.Text))
 		case *models.OutputErr:

@@ -1,15 +1,14 @@
 package a2aserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	stdjson "encoding/json" // required for a2a-go v1 custom JSON marshalers
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -94,7 +93,7 @@ func NewFileTaskStore(dir string, cfg *FileTaskStoreConfig) (*FileTaskStore, err
 }
 
 func (s *FileTaskStore) taskFilePath(id a2a.TaskID) string {
-	return filepath.Join(s.dir, encodeKey(string(id))+".json")
+	return jsonFilePath(s.dir, string(id))
 }
 
 func (s *FileTaskStore) resolveUser(ctx context.Context) (string, error) {
@@ -104,6 +103,9 @@ func (s *FileTaskStore) resolveUser(ctx context.Context) (string, error) {
 			return "", nil
 		}
 		return "", fmt.Errorf("taskstore auth failed: %w", err)
+	}
+	if s.requireAuth && userName == "" {
+		return "", a2a.ErrUnauthenticated
 	}
 	return userName, nil
 }
@@ -183,19 +185,16 @@ func (s *FileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 
 // Get implements taskstore.Store.
 func (s *FileTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
-	s.mu.RLock()
-	stored, ok := s.tasks[taskID]
-	s.mu.RUnlock()
-
-	if !ok {
-		return nil, a2a.ErrTaskNotFound
-	}
-
 	userName, err := s.resolveUser(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if stored.User != userName {
+
+	s.mu.RLock()
+	stored, ok := s.tasks[taskID]
+	s.mu.RUnlock()
+
+	if !ok || stored.User != userName {
 		return nil, a2a.ErrTaskNotFound
 	}
 
@@ -219,9 +218,6 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 	if err != nil {
 		return nil, err
 	}
-	if s.requireAuth && userName == "" {
-		return nil, a2a.ErrUnauthenticated
-	}
 
 	pageSize := req.PageSize
 	if pageSize == 0 {
@@ -233,10 +229,7 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 	filtered := s.filterTasks(userName, req)
 	totalSize := len(filtered)
 	slices.SortFunc(filtered, func(a, b *persistedTask) int {
-		if cmp := b.LastUpdated.Compare(a.LastUpdated); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(string(b.Task.ID), string(a.Task.ID))
+		return compareTaskDesc(a.LastUpdated, a.Task.ID, b.LastUpdated, b.Task.ID)
 	})
 
 	page, nextPageToken, err := paginateTasks(filtered, req.PageToken, pageSize)
@@ -293,14 +286,13 @@ func paginateTasks(sorted []*persistedTask, pageToken string, pageSize int) ([]*
 		if err != nil {
 			return nil, "", err
 		}
-		startIdx := sort.Search(len(sorted), func(i int) bool {
-			rec := sorted[i]
-			if cmp := rec.LastUpdated.Compare(cursorTime); cmp != 0 {
-				return cmp < 0
-			}
-			return strings.Compare(string(rec.Task.ID), string(cursorID)) < 0
+		idx, found := slices.BinarySearchFunc(sorted, struct{}{}, func(rec *persistedTask, _ struct{}) int {
+			return compareTaskDesc(rec.LastUpdated, rec.Task.ID, cursorTime, cursorID)
 		})
-		page = sorted[startIdx:]
+		if found {
+			idx++
+		}
+		page = sorted[idx:]
 	}
 
 	var nextPageToken string
@@ -355,4 +347,8 @@ func decodePageToken(token string) (time.Time, a2a.TaskID, error) {
 		return time.Time{}, "", a2a.ErrParseError
 	}
 	return ts, a2a.TaskID(idPart), nil
+}
+
+func compareTaskDesc(aTime time.Time, aID a2a.TaskID, bTime time.Time, bID a2a.TaskID) int {
+	return cmp.Or(bTime.Compare(aTime), cmp.Compare(bID, aID))
 }

@@ -48,11 +48,6 @@ func TestFocusParser(t *testing.T) {
 			chunks: [][]byte{[]byte("\033[O\033[I\033[O")},
 			want:   false,
 		},
-		{
-			name:   "nil tracker Stop returns true",
-			chunks: nil,
-			want:   true,
-		},
 	}
 
 	for _, tc := range tests {

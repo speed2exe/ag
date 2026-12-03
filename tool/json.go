@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"fmt"
@@ -30,8 +31,10 @@ func NewJSONTool[Input, Output any](
 		InputSchema: schema,
 		Call: func(ctx context.Context, args []byte) ([]byte, error) {
 			var input Input
-			if err := json.Unmarshal(args, &input); err != nil {
-				return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
+			if len(bytes.TrimSpace(args)) > 0 {
+				if err := json.Unmarshal(args, &input); err != nil {
+					return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
+				}
 			}
 			output, err := call(ctx, &input)
 			if err != nil {

@@ -31,6 +31,7 @@ type Runtime struct {
 	Model        llm.Model
 	Skills       *skill.Skills
 	A2aClients   *a2a.Clients
+	McpClients   *mcp.Clients
 	ToolsByName  map[string]*tool.Tool
 	Tools        []*tool.Tool
 	CtxStore     *store.CtxStore
@@ -46,15 +47,17 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		}
 	}
 
-	go RemoveOldContexts(settings.ContextDir, settings.ContextTtl)
-
 	model, err := llm.New(settings)
 	if err != nil {
+		_ = log.Close()
 		return nil, ctx, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
+
+	go RemoveOldContexts(settings.ContextDir, settings.ContextTtl)
 	skills := skill.New(settings, p.Log)
 	a2aClients := a2a.New(ctx, p.Log, settings.A2aUrls)
-	toolsByName := BuildTools(ctx, p, settings, a2aClients)
+	mcpClients := mcp.New(ctx, p.Log, settings.McpConfPaths)
+	toolsByName := BuildTools(p, mcpClients, a2aClients)
 	ctxStore := store.NewCtxStore(settings.ContextDir)
 
 	rt := &Runtime{
@@ -62,6 +65,7 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		Model:        model,
 		Skills:       skills,
 		A2aClients:   a2aClients,
+		McpClients:   mcpClients,
 		ToolsByName:  toolsByName,
 		Tools:        tool.SortedListFromMap(toolsByName),
 		CtxStore:     ctxStore,
@@ -96,12 +100,15 @@ func (r *Runtime) Close() {
 	if r.A2aClients != nil {
 		r.A2aClients.Close()
 	}
+	if r.McpClients != nil {
+		r.McpClients.Close()
+	}
 	_ = log.Close()
 }
 
 // BuildTools registers all built-in tools alongside configured MCP and A2A tools.
 // Duplicate tool names are skipped with a warning logged to p.
-func BuildTools(ctx context.Context, p *printer.Printer, s *setting.Settings, a2aClients *a2a.Clients) map[string]*tool.Tool {
+func BuildTools(p *printer.Printer, mcpClients *mcp.Clients, a2aClients *a2a.Clients) map[string]*tool.Tool {
 	res := map[string]*tool.Tool{
 		consts.BashToolName:    builtin.Bash(),
 		consts.AgentToolName:   builtin.Agent(),
@@ -117,7 +124,7 @@ func BuildTools(ctx context.Context, p *printer.Printer, s *setting.Settings, a2
 			res[t.Name] = t
 		}
 	}
-	addTools(mcp.LoadTools(ctx, p.Log, s.McpConfPaths))
+	addTools(mcpClients.Tools())
 	addTools(a2aClients.Tools())
 	return res
 }
@@ -152,6 +159,9 @@ func loadInstructionFile(p *printer.Printer, path string) string {
 // RemoveOldContexts deletes context directories in contextDir whose modification
 // time is older than contextTtl.
 func RemoveOldContexts(contextDir string, contextTtl time.Duration) {
+	if contextTtl <= 0 {
+		return
+	}
 	deadline := time.Now().Add(-contextTtl)
 	files, err := os.ReadDir(contextDir)
 	if err != nil {

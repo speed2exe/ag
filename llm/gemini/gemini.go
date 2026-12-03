@@ -4,6 +4,7 @@ package gemini
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -17,13 +18,47 @@ import (
 	"google.golang.org/genai/interactions/models/operations"
 )
 
+const maxCachedThoughts = 4096
+
+// thoughtCache stores a bounded FIFO cache of thought steps keyed by tool call ID
+// so long-running processes (e.g. a2aserver) do not leak unbounded memory.
+type thoughtCache struct {
+	mu      sync.Mutex
+	entries map[string][]interactions.Step
+	order   []string
+}
+
+func (c *thoughtCache) put(callID string, steps []interactions.Step) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string][]interactions.Step)
+	}
+	if _, exists := c.entries[callID]; !exists {
+		if len(c.order) >= maxCachedThoughts {
+			evict := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, evict)
+		}
+		c.order = append(c.order, callID)
+	}
+	c.entries[callID] = steps
+}
+
+func (c *thoughtCache) get(callID string) ([]interactions.Step, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	steps, ok := c.entries[callID]
+	return steps, ok
+}
+
 // Client implements llm.Model backed by the Gemini Interactions streaming API.
 // It caches thought signatures per function-call ID so subsequent turns can
 // replay the thought steps required by the Interactions API.
 type Client struct {
 	client   *genai.Client
 	model    string
-	thoughts sync.Map // callID (string) -> []interactions.Step
+	thoughts thoughtCache
 }
 
 // New creates a new Gemini Client from s.
@@ -45,96 +80,108 @@ func (c *Client) GenerateStream(
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
-	steps := c.toSteps(messages)
-	geminiTools := toTools(tools)
+	req := operations.CreateInteractionRequest{
+		Body: operations.NewCreateInteractionRequestBody(interactions.CreateModelInteraction{
+			Model:             interactions.Model(c.model),
+			SystemInstruction: util.OptPtr(provider.JoinInstructions(instructions)),
+			Input:             new(interactions.NewInteractionsInput(c.toSteps(messages))),
+			Tools:             toTools(tools),
+			Stream:            new(true),
+			GenerationConfig: &interactions.GenerationConfig{
+				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
+			},
+		}),
+	}
 
-	events := make(chan models.Event, provider.StreamBufferSize)
-	go func() {
-		defer close(events)
-
-		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
-			Body: operations.NewCreateInteractionRequestBody(interactions.CreateModelInteraction{
-				Model:             interactions.Model(c.model),
-				SystemInstruction: util.OptPtr(provider.JoinInstructions(instructions)),
-				Input:             new(interactions.NewInteractionsInput(steps)),
-				Tools:             geminiTools,
-				Stream:            new(true),
-				GenerationConfig: &interactions.GenerationConfig{
-					ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
-				},
-			}),
-		})
+	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
+		res, err := c.client.Interactions.Create(ctx, req)
 		if err != nil {
-			provider.Emit(ctx, events, &models.OutputErr{Err: fmt.Sprintf("interaction error: %v", err)})
-			return
+			return fmt.Errorf("interaction error: %w", err)
 		}
 		stream := res.InteractionSSEStreamEvent
 		if stream == nil {
-			return
+			return errors.New("interaction error: empty response stream")
 		}
 		defer stream.Close()
 
 		var pendingThoughts []interactions.Step
 		for stream.Next() {
 			ev := stream.Value()
-			delta := ev.GetDataStepDelta()
-			if fc := ev.GetDataStepStart().GetStepFunctionCall(); fc != nil {
+			switch ev.Data.Type {
+			case interactions.InteractionSSEEventTypeStepStart:
+				fc := ev.GetDataStepStart().GetStepFunctionCall()
+				if fc == nil {
+					continue
+				}
 				if len(pendingThoughts) > 0 {
-					c.thoughts.Store(fc.ID, pendingThoughts)
+					c.thoughts.put(fc.ID, pendingThoughts)
 					pendingThoughts = nil
 				}
-				if !provider.Emit(ctx, events, &models.OutputFnCall{CallId: fc.ID, Name: fc.Name}) {
-					return
+				if !emit(&models.OutputFnCall{CallId: fc.ID, Name: fc.Name}) {
+					return nil
 				}
 				if len(fc.Arguments) > 0 {
 					if bs, err := json.Marshal(fc.Arguments); err == nil {
-						if !provider.Emit(ctx, events, &models.OutputFnArgs{Args: string(bs)}) {
-							return
+						if !emit(&models.OutputFnArgs{Args: string(bs)}) {
+							return nil
 						}
 					}
 				}
-			}
-			if td := delta.GetDeltaText(); td != nil {
-				if !provider.Emit(ctx, events, &models.OutputText{Text: td.Text}) {
-					return
+			case interactions.InteractionSSEEventTypeStepDelta:
+				delta := ev.GetDataStepDelta()
+				if delta == nil {
+					continue
 				}
-			}
-			if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil {
-				if !provider.Emit(ctx, events, &models.OutputReasoning{Reasoning: thought.Text}) {
-					return
+				switch delta.Delta.Type {
+				case interactions.StepDeltaDataTypeText:
+					if td := delta.GetDeltaText(); td != nil && !emit(&models.OutputText{Text: td.Text}) {
+						return nil
+					}
+				case interactions.StepDeltaDataTypeThoughtSummary:
+					if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil {
+						if !emit(&models.OutputReasoning{Reasoning: thought.Text}) {
+							return nil
+						}
+					}
+				case interactions.StepDeltaDataTypeThoughtSignature:
+					if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
+						pendingThoughts = append(pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
+					}
+				case interactions.StepDeltaDataTypeArgumentsDelta:
+					if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
+						if !emit(&models.OutputFnArgs{Args: args}) {
+							return nil
+						}
+					}
 				}
-			}
-			if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
-				pendingThoughts = append(pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
-			}
-			if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
-				if !provider.Emit(ctx, events, &models.OutputFnArgs{Args: args}) {
-					return
+			case interactions.InteractionSSEEventTypeInteractionCompleted:
+				if u := ev.GetDataInteractionCompleted().GetInteraction().Usage; u != nil {
+					if !emit(&models.TokenUsage{
+						InputTokens:           deref(u.TotalInputTokens),
+						InputTokensCached:     deref(u.TotalCachedTokens),
+						OutputTokens:          deref(u.TotalOutputTokens),
+						OutputTokensReasoning: deref(u.TotalThoughtTokens),
+					}) {
+						return nil
+					}
 				}
-			}
-			if u := ev.GetDataInteractionCompleted().GetInteraction().Usage; u != nil {
-				if !provider.Emit(ctx, events, &models.TokenUsage{
-					InputTokens:           deref(u.TotalInputTokens),
-					InputTokensCached:     deref(u.TotalCachedTokens),
-					OutputTokens:          deref(u.TotalOutputTokens),
-					OutputTokensReasoning: deref(u.TotalThoughtTokens),
-				}) {
-					return
+			case interactions.InteractionSSEEventTypeError:
+				errObj := ev.GetDataError().GetError()
+				msg := deref(errObj.GetMessage())
+				if msg == "" {
+					msg = deref(errObj.GetCode())
 				}
-			}
-			if errEv := ev.GetDataError(); errEv != nil {
-				if !provider.Emit(ctx, events, &models.OutputErr{Err: "interaction error: " + deref(errEv.GetError().GetMessage())}) {
-					return
+				if !emit(&models.OutputErr{Err: "interaction error: " + msg}) {
+					return nil
 				}
 			}
 		}
 
 		if err := stream.Err(); err != nil {
-			provider.Emit(ctx, events, &models.OutputErr{Err: fmt.Sprintf("stream error: %v", err)})
+			return fmt.Errorf("stream error: %w", err)
 		}
-	}()
-
-	return events
+		return nil
+	})
 }
 
 func textContent(text string) []interactions.Content {
@@ -171,15 +218,13 @@ func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) 
 				continue
 			}
 			for _, tc := range m.Items {
-				if t, ok := c.thoughts.Load(tc.CallId); ok {
-					steps = append(steps, t.([]interactions.Step)...)
+				if t, ok := c.thoughts.get(tc.CallId); ok {
+					steps = append(steps, t...)
 				}
-				args := map[string]any{}
-				_ = json.Unmarshal([]byte(tc.Args), &args)
 				steps = append(steps, interactions.NewStep(interactions.FunctionCallStep{
 					ID:        tc.CallId,
 					Name:      tc.Name,
-					Arguments: args,
+					Arguments: provider.ParseToolArgsMap(tc.Args),
 				}))
 			}
 			for _, tc := range m.Items {

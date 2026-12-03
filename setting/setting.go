@@ -8,11 +8,11 @@
 package setting
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"golang.org/x/term"
@@ -146,12 +146,13 @@ func InitA2AServer() (*Settings, error) {
 }
 
 func initWithMode(mode Mode) (*Settings, error) {
-	if slices.ContainsFunc(os.Args[1:], func(arg string) bool { return arg == "-h" || arg == "--help" }) {
+	s, err := parseConfig(mode, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
+	if errors.Is(err, errHelp) {
 		p := defaultSettings()
 		printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(mode), mode)
 		os.Exit(0)
 	}
-	return parseConfig(mode, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
+	return s, err
 }
 
 // parseConfig resolves Settings from explicit inputs so configuration parsing
@@ -168,6 +169,9 @@ func parseConfig(
 
 	cliArgs, err := parseCliArgs(argv, defs)
 	if err != nil {
+		if errors.Is(err, errHelp) {
+			return nil, errHelp
+		}
 		return nil, fmt.Errorf("error initializing settings: error parsing command-line arguments: %w", err)
 	}
 

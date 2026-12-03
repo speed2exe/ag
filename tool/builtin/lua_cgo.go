@@ -5,6 +5,7 @@ package builtin
 /*
 #cgo pkg-config: lua
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -15,6 +16,38 @@ package builtin
 #include <lualib.h>
 
 extern int ag_go_capture_lua_result(lua_State *state, uintptr_t handle, int result_count);
+
+typedef struct {
+	atomic_int canceled;
+} ag_cancel_flag;
+
+static ag_cancel_flag *ag_cancel_flag_new(void) {
+	ag_cancel_flag *flag = malloc(sizeof(ag_cancel_flag));
+	if (flag != NULL) {
+		atomic_init(&flag->canceled, 0);
+	}
+	return flag;
+}
+
+static void ag_cancel_flag_set(ag_cancel_flag *flag) {
+	if (flag != NULL) {
+		atomic_store_explicit(&flag->canceled, 1, memory_order_release);
+	}
+}
+
+static void ag_cancel_flag_free(ag_cancel_flag *flag) {
+	free(flag);
+}
+
+static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
+	(void)ar;
+	lua_getfield(state, LUA_REGISTRYINDEX, "ag_cancel_flag");
+	ag_cancel_flag *flag = (ag_cancel_flag *)lua_touserdata(state, -1);
+	lua_pop(state, 1);
+	if (flag != NULL && atomic_load_explicit(&flag->canceled, memory_order_acquire) != 0) {
+		luaL_error(state, "Lua execution cancelled");
+	}
+}
 
 static lua_Number ag_lua_tonumber(lua_State *state, int index) {
 	return lua_tonumber(state, index);
@@ -68,13 +101,16 @@ static int ag_set_io_stream(lua_State *state, const char *name, FILE *file) {
 
 static int ag_redirect_print(lua_State *state) {
 	return luaL_dostring(state,
-		"function print(...) "
-		"  local values = table.pack(...) "
-		"  for i = 1, values.n do "
-		"    if i > 1 then io.write('\\t') end "
-		"    io.write(tostring(values[i])) "
+		"do "
+		"  local stdout, select = io.stdout, select "
+		"  function print(...) "
+		"    local n = select('#', ...) "
+		"    for i = 1, n do "
+		"      if i > 1 then stdout:write('\\t') end "
+		"      stdout:write(tostring(select(i, ...))) "
+		"    end "
+		"    stdout:write('\\n') "
 		"  end "
-		"  io.write('\\n') "
 		"end"
 	);
 }
@@ -84,6 +120,7 @@ static int ag_lua_execute(
 	const char *script,
 	size_t script_size,
 	uintptr_t result_handle,
+	ag_cancel_flag *cancel_flag,
 	char **stdout_data,
 	size_t *stdout_size,
 	char **stderr_data,
@@ -126,6 +163,12 @@ static int ag_lua_execute(
 		goto cleanup;
 	}
 
+	if (cancel_flag != NULL) {
+		lua_pushlightuserdata(state, cancel_flag);
+		lua_setfield(state, LUA_REGISTRYINDEX, "ag_cancel_flag");
+		lua_sethook(state, ag_cancel_hook, LUA_MASKCOUNT, 10000);
+	}
+
 	status = luaL_loadbufferx(state, script, script_size, name, NULL);
 	if (status == LUA_OK) {
 		status = lua_pcall(state, 0, LUA_MULTRET, 0);
@@ -142,10 +185,6 @@ static int ag_lua_execute(
 	*stdout_data = ag_read_file(stdout_file, stdout_size);
 	*stderr_data = ag_read_file(stderr_file, stderr_size);
 	if (*stdout_data == NULL || *stderr_data == NULL) {
-		free(*stdout_data);
-		free(*stderr_data);
-		*stdout_data = NULL;
-		*stderr_data = NULL;
 		*error_message = strdup("failed to read Lua output buffers");
 		goto cleanup;
 	}
@@ -176,15 +215,42 @@ cleanup:
 import "C"
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"math"
 	"runtime/cgo"
 	"unsafe"
 
 	"github.com/speed2exe/ag/models"
 )
 
-func executeLua(input *models.LuaInput) (*models.LuaOutput, error) {
+func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	cancelFlag := C.ag_cancel_flag_new()
+	if cancelFlag == nil {
+		return nil, errors.New("failed to allocate Lua cancellation flag")
+	}
+	var (
+		cancelDone chan struct{}
+		stopCancel func() bool
+	)
+	if ctx.Done() != nil {
+		cancelDone = make(chan struct{})
+		stopCancel = context.AfterFunc(ctx, func() {
+			C.ag_cancel_flag_set(cancelFlag)
+			close(cancelDone)
+		})
+	}
+	defer func() {
+		if stopCancel != nil && !stopCancel() {
+			<-cancelDone
+		}
+		C.ag_cancel_flag_free(cancelFlag)
+	}()
+
 	var result any
 	handle := cgo.NewHandle(&result)
 	defer handle.Delete()
@@ -199,11 +265,15 @@ func executeLua(input *models.LuaInput) (*models.LuaOutput, error) {
 	if C.ag_lua_execute(name,
 		(*C.char)(script), C.size_t(len(input.Script)),
 		C.uintptr_t(handle),
+		cancelFlag,
 		&stdout, &stdoutSize,
 		&stderr, &stderrSize,
 		&message,
 	) != 0 {
 		defer C.free(unsafe.Pointer(message))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		messageText := "unknown Lua error"
 		if message != nil {
 			messageText = C.GoString(message)
@@ -244,6 +314,9 @@ func captureLuaResult(state *C.lua_State, handle uintptr, resultCount int) C.int
 }
 
 func pushLuaError(state *C.lua_State, message string) {
+	if C.lua_checkstack(state, 1) == 0 {
+		return
+	}
 	text := C.CBytes([]byte(message))
 	defer C.free(text)
 	C.lua_pushlstring(state, (*C.char)(text), C.size_t(len(message)))
@@ -256,7 +329,7 @@ func readLuaJSONValue(
 	depth int,
 ) (any, error) {
 	if depth > luaMaxTableDepth {
-		return nil, fmt.Errorf("Lua return values exceed maximum nesting depth")
+		return nil, errLuaMaxDepth
 	}
 	switch C.lua_type(state, index) {
 	case C.LUA_TNIL:
@@ -264,11 +337,7 @@ func readLuaJSONValue(
 	case C.LUA_TBOOLEAN:
 		return C.lua_toboolean(state, index) != 0, nil
 	case C.LUA_TNUMBER:
-		number := float64(C.ag_lua_tonumber(state, index))
-		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return nil, fmt.Errorf("Lua return values cannot contain non-finite numbers")
-		}
-		return number, nil
+		return validateLuaNumber(float64(C.ag_lua_tonumber(state, index)))
 	case C.LUA_TSTRING:
 		var length C.size_t
 		text := C.lua_tolstring(state, index, &length)
@@ -277,13 +346,15 @@ func readLuaJSONValue(
 		absoluteIndex := C.lua_absindex(state, index)
 		pointer := C.lua_topointer(state, absoluteIndex)
 		if seen[pointer] {
-			return nil, fmt.Errorf("Lua return values cannot contain cyclic tables")
+			return nil, errLuaCyclicTable
 		}
 		seen[pointer] = true
 		defer delete(seen, pointer)
 
-		object := make(map[string]any)
-		array := make(map[int]any)
+		if C.lua_checkstack(state, 3) == 0 {
+			return nil, errors.New("Lua stack overflow")
+		}
+		tb := newLuaTableBuilder()
 		C.lua_pushnil(state)
 		for C.lua_next(state, absoluteIndex) != 0 {
 			switch C.lua_type(state, -2) {
@@ -295,26 +366,26 @@ func readLuaJSONValue(
 					C.ag_lua_pop(state, 2)
 					return nil, err
 				}
-				object[C.GoStringN(key, C.int(length))] = value
+				tb.addString(C.GoStringN(key, C.int(length)), value)
 			case C.LUA_TNUMBER:
-				idx, ok := luaTableIndex(float64(C.ag_lua_tonumber(state, -2)))
-				if !ok {
+				keyNum := float64(C.ag_lua_tonumber(state, -2))
+				if _, ok := luaTableIndex(keyNum); !ok {
 					C.ag_lua_pop(state, 2)
-					return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
+					return nil, errLuaInvalidKey
 				}
 				value, err := readLuaJSONValue(state, -1, seen, depth+1)
 				if err != nil {
 					C.ag_lua_pop(state, 2)
 					return nil, err
 				}
-				array[idx] = value
+				_ = tb.addNumber(keyNum, value)
 			default:
 				C.ag_lua_pop(state, 2)
-				return nil, fmt.Errorf("Lua return value table keys must be strings or positive integer indices")
+				return nil, errLuaInvalidKey
 			}
 			C.ag_lua_pop(state, 1)
 		}
-		return finalizeLuaTable(object, array)
+		return tb.finalize()
 	default:
 		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
 	}

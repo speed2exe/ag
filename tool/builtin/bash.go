@@ -19,6 +19,7 @@ func Bash() *tool.Tool {
 		`Runs a bash command (bash -c <cmd>).`,
 		func(ctx context.Context, input *models.BashInput) (*models.BashOutput, error) {
 			cmd := exec.CommandContext(ctx, "bash", "-c", input.Command)
+			configureCmdProcessGroup(cmd)
 
 			var stdoutBuf, stderrBuf bytes.Buffer
 			cmd.Stdout = &stdoutBuf
@@ -26,6 +27,9 @@ func Bash() *tool.Tool {
 
 			exitCode := 0
 			if err := cmd.Run(); err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 					exitCode = exitErr.ExitCode()
 				} else {

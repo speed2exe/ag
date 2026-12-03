@@ -199,8 +199,17 @@ func summarizeMessagesWithPrompt(
 	// Pass the active instructions and tools alongside the cloned history so
 	// provider prompt caches remain warm instead of re-prefilling from scratch.
 	request := append(slices.Clone(messages), &models.UserPrompt{Text: summaryPrompt})
-	var sb strings.Builder
-	for e := range model.GenerateStream(ctx, instructions, tools, request) {
+	sumCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		sb     strings.Builder
+		sumErr error
+	)
+	for e := range model.GenerateStream(sumCtx, instructions, tools, request) {
+		if sumErr != nil {
+			continue
+		}
 		switch ev := e.(type) {
 		case *models.OutputText:
 			listener <- ev
@@ -208,8 +217,12 @@ func summarizeMessagesWithPrompt(
 		case *models.TokenUsage, *models.OutputReasoning:
 			listener <- ev
 		case *models.OutputErr:
-			return nil, fmt.Errorf("error from summarization: %s", ev.Err)
+			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
+			cancel()
 		}
+	}
+	if sumErr != nil {
+		return nil, sumErr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

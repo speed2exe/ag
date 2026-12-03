@@ -68,11 +68,7 @@ func mediaTypeMatches(pattern, candidate string) bool {
 func emitJSONArtifact(execCtx *a2asrv.ExecutorContext, text string, yield func(a2a.Event, error) bool) bool {
 	var payload any
 	trimmed := strings.TrimSpace(text)
-	if trimmed != "" && stdjson.Valid([]byte(trimmed)) {
-		if err := stdjson.Unmarshal([]byte(trimmed), &payload); err != nil {
-			payload = map[string]any{"text": text}
-		}
-	} else {
+	if trimmed == "" || stdjson.Unmarshal([]byte(trimmed), &payload) != nil {
 		payload = map[string]any{"text": text}
 	}
 	part := &a2a.Part{
@@ -129,7 +125,7 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 		case a2a.Data:
 			bs, err := stdjson.MarshalIndent(content.Value, "", "  ")
 			if err != nil {
-				return "", fmt.Errorf("parts[%d]: failed to encode data part: %w", i, a2a.ErrInvalidParams)
+				return "", fmt.Errorf("parts[%d]: failed to encode data part (%w): %w", i, err, a2a.ErrInvalidParams)
 			}
 			chunks = append(chunks, formatAnnotatedBlock("Data", p.Filename, p.MediaType, string(bs)))
 		case a2a.URL:
@@ -162,9 +158,15 @@ func formatRawPart(filename, mediaType string, raw []byte) string {
 	if isTextualMediaType(mediaType) && len(raw) <= maxInlineRawBytes && utf8.Valid(raw) {
 		return formatAnnotatedBlock("File", filename, mediaType, string(raw))
 	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	if len(encoded) > maxRawPreviewBase64 {
-		encoded = encoded[:maxRawPreviewBase64] + "...(truncated)"
+	const maxPreviewRawBytes = (maxRawPreviewBase64 / 4) * 3
+	preview := raw
+	truncated := len(raw) > maxPreviewRawBytes
+	if truncated {
+		preview = raw[:maxPreviewRawBytes]
+	}
+	encoded := base64.StdEncoding.EncodeToString(preview)
+	if truncated {
+		encoded += "...(truncated)"
 	}
 	summary := fmt.Sprintf("binary payload (%d bytes, base64): %s", len(raw), encoded)
 	return formatAnnotatedBlock("Binary", filename, mediaType, summary)

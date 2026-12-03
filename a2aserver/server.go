@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,7 +78,7 @@ func New(rt *app.Runtime) (*Server, error) {
 		}
 	}
 
-	httpBaseURL := s.A2aServerPublicURL
+	httpBaseURL := strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/")
 	if httpBaseURL == "" {
 		httpBaseURL = defaultHTTPURL(httpLn.Addr().String())
 	}
@@ -145,9 +146,7 @@ func New(rt *app.Runtime) (*Server, error) {
 }
 
 func initStores(dataDir string) (*FileTaskStore, *FilePushConfigStore, *ContextMapStore, error) {
-	taskStore, err := NewFileTaskStore(filepath.Join(dataDir, "tasks"), &FileTaskStoreConfig{
-		Authenticator: a2asrv.NewTaskStoreAuthenticator(),
-	})
+	taskStore, err := NewFileTaskStore(filepath.Join(dataDir, "tasks"), nil)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
 	}
@@ -347,26 +346,35 @@ func (s *Server) shutdown() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 
+		var wg sync.WaitGroup
 		if s.httpServer != nil {
-			if err := s.httpServer.Shutdown(shutdownCtx); err != nil {
-				_ = s.httpServer.Close()
-			}
-		} else if s.httpListener != nil {
+			wg.Go(func() {
+				if err := s.httpServer.Shutdown(shutdownCtx); err != nil {
+					_ = s.httpServer.Close()
+				}
+			})
+		}
+		if s.grpcServer != nil {
+			wg.Go(func() {
+				done := make(chan struct{})
+				go func() {
+					s.grpcServer.GracefulStop()
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-shutdownCtx.Done():
+					s.grpcServer.Stop()
+				}
+			})
+		}
+		wg.Wait()
+
+		// Ensure listeners are closed even if Close() was called before Serve().
+		if s.httpListener != nil {
 			_ = s.httpListener.Close()
 		}
-
-		if s.grpcServer != nil {
-			done := make(chan struct{})
-			go func() {
-				s.grpcServer.GracefulStop()
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-shutdownCtx.Done():
-				s.grpcServer.Stop()
-			}
-		} else if s.grpcListener != nil {
+		if s.grpcListener != nil {
 			_ = s.grpcListener.Close()
 		}
 	})

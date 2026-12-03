@@ -295,7 +295,7 @@ func (ep *EventPrinter) finishPrevOutput() {
 		if rendered, err := RenderText(termWidth-leftOffset, text); err != nil {
 			log.Errorf("failed to render markdown: %v", err)
 		} else {
-			ep.printer.Print(clearLines(countTextLines(text, termWidth, leftOffset)))
+			ep.printer.Print(clearLines(countTextLines(text, termWidth, leftOffset, badgeWidth+leftOffset)))
 			ep.printBadge(printer.BgWhite, rendered)
 		}
 		ep.printer.Print("\n")
@@ -342,13 +342,14 @@ func (ep *EventPrinter) finishFnArgs() {
 
 func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, header ...string) {
 	termWidth := GetTerminalWidth()
-	rendered, err := RenderCodeBlock(lang, termWidth, code)
+	leftOffset := ep.printer.GetIndent() * indentSpaces
+	rendered, err := RenderCodeBlock(lang, termWidth-leftOffset, code)
 	if err != nil {
 		log.Errorf("failed to render %s code block: %v", lang, err)
 		ep.printer.Print(printer.Reset, "\n")
 		return
 	}
-	lines := countWrappedLines(termWidth, badgeWidth+len(toolName)+runewidth.StringWidth(rawArgs))
+	lines := countTextLines(rawArgs, termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName))
 	parts := make([]string, 0, len(header)+3)
 	parts = append(parts, clearLines(lines))
 	parts = append(parts, header...)
@@ -360,27 +361,22 @@ func clearLines(count int) string {
 	return strings.Repeat(printer.ClearLine+printer.Up1Line, count) + printer.ClearLine + "\r"
 }
 
-func countTextLines(text string, termWidth, leftOffset int) int {
+func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 	lines := 0
-	col := badgeWidth + leftOffset
+	col := initialCol
 	for _, r := range text {
 		if r == '\n' {
 			lines++
 			col = leftOffset
 			continue
 		}
-		col += runewidth.RuneWidth(r)
-		if termWidth > 0 && col >= termWidth {
+		w := runewidth.RuneWidth(r)
+		if termWidth > 0 && col+w > termWidth {
 			lines++
-			col = 0
+			col = w
+		} else {
+			col += w
 		}
 	}
 	return lines
-}
-
-func countWrappedLines(termWidth, charCount int) int {
-	if termWidth <= 0 || charCount <= 0 {
-		return 0
-	}
-	return (charCount - 1) / termWidth
 }

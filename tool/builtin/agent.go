@@ -48,11 +48,17 @@ func Agent() *tool.Tool {
 			}
 
 			subSkills := &skill.Skills{
-				SkillByFilePath:        make(map[string]*skill.Skill, len(input.SkillPaths)),
-				PreloadSkillByFilePath: st.Skills.PreloadSkillByFilePath,
+				SkillByFilePath: make(map[string]*skill.Skill, len(input.SkillPaths)),
+			}
+			if st.Skills != nil {
+				subSkills.PreloadSkillByFilePath = st.Skills.PreloadSkillByFilePath
 			}
 			for _, path := range input.SkillPaths {
-				s, ok := st.Skills.SkillByFilePath[path]
+				var s *skill.Skill
+				var ok bool
+				if st.Skills != nil {
+					s, ok = st.Skills.SkillByFilePath[path]
+				}
 				if !ok {
 					return nil, fmt.Errorf("skill %s not found", path)
 				}

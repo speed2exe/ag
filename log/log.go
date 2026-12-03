@@ -5,6 +5,7 @@ package log
 
 import (
 	"fmt"
+	"io"
 	stdlog "log"
 	"os"
 	"sync"
@@ -13,7 +14,7 @@ import (
 
 var (
 	enabled atomic.Bool
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	logFile *os.File
 )
 
@@ -24,17 +25,12 @@ func Init(filepath string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if logFile != nil {
-		_ = logFile.Close()
-		logFile = nil
-	}
+	closeLocked()
 	if filepath == "" {
-		enabled.Store(false)
 		return nil
 	}
 	f, err := os.Create(filepath)
 	if err != nil {
-		enabled.Store(false)
 		return fmt.Errorf("failed to open log file: %w", err)
 	}
 	logFile = f
@@ -47,8 +43,12 @@ func Init(filepath string) error {
 func Close() error {
 	mu.Lock()
 	defer mu.Unlock()
+	return closeLocked()
+}
 
+func closeLocked() error {
 	enabled.Store(false)
+	stdlog.SetOutput(io.Discard)
 	if logFile == nil {
 		return nil
 	}
@@ -57,23 +57,23 @@ func Close() error {
 	return err
 }
 
-// Infof logs a formatted message at INFO level. It is a no-op when logging is disabled.
-func Infof(format string, v ...any) {
-	if enabled.Load() {
-		stdlog.Printf("[INFO] "+format, v...)
+func logf(prefix, format string, v ...any) {
+	if !enabled.Load() {
+		return
 	}
+	mu.RLock()
+	defer mu.RUnlock()
+	if logFile == nil {
+		return
+	}
+	stdlog.Printf(prefix+format, v...)
 }
+
+// Infof logs a formatted message at INFO level. It is a no-op when logging is disabled.
+func Infof(format string, v ...any) { logf("[INFO] ", format, v...) }
 
 // Warnf logs a formatted message at WARN level. It is a no-op when logging is disabled.
-func Warnf(format string, v ...any) {
-	if enabled.Load() {
-		stdlog.Printf("[WARN] "+format, v...)
-	}
-}
+func Warnf(format string, v ...any) { logf("[WARN] ", format, v...) }
 
 // Errorf logs a formatted message at ERROR level. It is a no-op when logging is disabled.
-func Errorf(format string, v ...any) {
-	if enabled.Load() {
-		stdlog.Printf("[ERROR] "+format, v...)
-	}
-}
+func Errorf(format string, v ...any) { logf("[ERROR] ", format, v...) }

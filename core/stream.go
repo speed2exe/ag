@@ -95,12 +95,11 @@ type contextRecorder struct {
 	store *store.CtxStore
 }
 
+func (c *contextRecorder) reset(messages []models.Message) {
+	c.outputAccumulator = outputAccumulator{messages: slices.Clone(messages)}
+}
+
 func (c *contextRecorder) record(event models.Event) {
-	if e, ok := event.(*models.Compacted); ok {
-		// Discard any output accumulated from summarization before replacing messages.
-		c.outputAccumulator = outputAccumulator{messages: slices.Clone(e.Messages)}
-		return
-	}
 	c.collect(event)
 	switch e := event.(type) {
 	case *models.OutputErr, *models.ToolCalls:

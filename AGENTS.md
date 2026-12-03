@@ -9,7 +9,7 @@ tools (`bash`, `agent`, `lua`, `compact`), MCP servers, A2A agents, Agent Skills
 
 Requires **Go 1.27+** (see `go.mod`). Default builds use cgo for GNU `readline`
 and C `lua` (resolved via `pkg-config`). Pure-Go fallbacks exist for
-`CGO_ENABLED=0` (`bufio.Scanner` for readline and `github.com/mmcdole/lunar` for
+`CGO_ENABLED=0` (`bufio.Reader` for readline and `github.com/mmcdole/lunar` for
 Lua).
 
 ### Nix
@@ -68,7 +68,7 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
   - `llm/gemini/` — Gemini Interactions API
 - `render/` — Streaming ANSI terminal renderer (`event_printer.go`,
   `EventPrinter`) and Markdown/HTML/JSON/code formatting (`markdown.go`).
-- `models/` — Sealed `Event`/`Output` (`events.go`), `Message` (`messages.go`),
+- `models/` — Sealed `Event` (`events.go`), `Message` (`messages.go`),
   and built-in tool input/output structs (`tools.go`).
 - `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
   (`json.go`), and implementations:
@@ -87,10 +87,10 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
 - `agentsmd/` — Walks from working directory up to `.git` root collecting
   `AGENTS.md` files outermost-first.
 - `printer/` — Thread-safe buffered ANSI terminal writer with indentation support.
-- `readline/` — GNU readline (`cgo`) with `bufio.Scanner` (`!cgo`) fallback.
+- `readline/` — GNU readline (`cgo`) with `bufio.Reader` (`!cgo`) fallback.
 - `consts/` — Built-in tool name constants (`const.go`) and `//go:embed`
   summarization/compaction prompts (`prompts.go`, `prompts/*.md`).
-- `util/` — Zero-dependency helpers (`OptPtr`, `FeedChan`, `StreamActions`).
+- `util/` — Zero-dependency helpers (`OptPtr`, `StreamActions`).
 - `log/` — Optional file logger enabled via `--logging-enabled` (`Close()` on shutdown).
 
 ## Architecture & Conventions
@@ -111,7 +111,7 @@ CGO_ENABLED=0 go build ./... && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go t
 - **Adding `models.Message` or `models.Event` types**:
   - New `models.Message` types must be handled in `store/ctx_store.go`
     (`Save`/`Load`) and all three providers (`llm/anthropic`, `llm/openai`,
-    `llm/gemini`) — all of them panic on unknown message types.
+    `llm/gemini`) — providers panic and `Save` returns an error on unknown message types.
   - New `models.Event` types should be checked against `core/stream.go`
     (`contextRecorder`, `outputAccumulator`, `toolCallExtractor`) and
     `render/event_printer.go` (`EventPrinter`).

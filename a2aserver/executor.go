@@ -137,7 +137,10 @@ func (e *AgentExecutor) executeTurn(
 		return
 	}
 
-	unlock := e.contextMap.LockContext(execCtx.ContextID)
+	unlock, err := e.contextMap.LockContext(runCtx, execCtx.ContextID)
+	if err != nil {
+		return
+	}
 	defer unlock()
 	if run.canceled.Load() || runCtx.Err() != nil {
 		return
@@ -171,7 +174,7 @@ func (e *AgentExecutor) executeTurn(
 	}
 
 	lastErr, stopped := e.consumeEventStream(eventStream, execCtx, run, cancel, sink, yield)
-	if stopped || run.canceled.Load() || ctx.Err() != nil {
+	if stopped || run.canceled.Load() || runCtx.Err() != nil {
 		return
 	}
 
@@ -210,10 +213,10 @@ func (e *AgentExecutor) consumeEventStream(
 ) (lastErr string, stopped bool) {
 	drainRemaining := func() {
 		cancel()
-		go func() {
-			for range eventStream {
-			}
-		}()
+		// Drain synchronously so core.GenerateStream finishes persisting and
+		// exits before the per-context lock is released.
+		for range eventStream {
+		}
 	}
 
 	var inSummary bool
@@ -225,6 +228,8 @@ func (e *AgentExecutor) consumeEventStream(
 		switch ev := rawEv.(type) {
 		case *models.Log:
 			inSummary = !strings.HasPrefix(ev.Text, "Finished")
+		case *models.Compacted:
+			inSummary = false
 		case *models.OutputText:
 			if inSummary || ev.Text == "" {
 				continue
@@ -234,6 +239,7 @@ func (e *AgentExecutor) consumeEventStream(
 				return "", true
 			}
 		case *models.ToolCalls:
+			inSummary = false
 			// Emit a lightweight working heartbeat (nil message avoids polluting
 			// task.History) to keep long tool loops alive under inactivity timeouts.
 			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
@@ -261,8 +267,8 @@ type artifactSink struct {
 }
 
 func (a *artifactSink) writeText(chunk string) bool {
-	a.fullText.WriteString(chunk)
 	if !a.streamText {
+		a.fullText.WriteString(chunk)
 		return true
 	}
 	if a.pendingChunk != "" {
@@ -351,12 +357,7 @@ func (e *AgentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContex
 
 // Cleanup implements a2asrv.AgentExecutionCleaner.
 func (e *AgentExecutor) Cleanup(_ context.Context, execCtx *a2asrv.ExecutorContext, _ a2a.SendMessageResult, _ error) {
-	e.mu.Lock()
-	if run, ok := e.active[execCtx.TaskID]; ok {
-		run.cancel()
-		delete(e.active, execCtx.TaskID)
-	}
-	e.mu.Unlock()
+	e.cancelRun(execCtx.TaskID)
 }
 
 func (e *AgentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) {

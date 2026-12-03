@@ -3,11 +3,13 @@
 package render
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
@@ -24,39 +26,59 @@ const maxRenderDepth = 4
 // wrapped to termWidth columns, with surrounding whitespace trimmed while
 // keeping ANSI escape codes intact.
 func RenderCodeBlock(lang string, termWidth int, code string) (string, error) {
-	rendered, err := RenderText(termWidth, fmt.Sprintf("```%s\n%s\n```", lang, code))
+	rendered, err := renderTextDepth(max(0, termWidth), fencedCodeBlock(lang, code), 0, true)
 	if err != nil {
 		return "", fmt.Errorf("failed to render code block: %w", err)
 	}
-	return trimANSISpace(rendered, true, true), nil
+	return rendered, nil
 }
 
 // RenderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
 // wrapped to termWidth columns. Text already starting with an ANSI escape
 // sequence is returned as-is.
 func RenderText(termWidth int, s string) (string, error) {
-	return renderTextDepth(max(0, termWidth), s, 0)
+	return renderTextDepth(max(0, termWidth), s, 0, false)
 }
 
-func renderTextDepth(termWidth int, s string, depth int) (string, error) {
+func fencedCodeBlock(lang, body string) string {
+	maxRun, run := 0, 0
+	for i := range len(body) {
+		if body[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", max(3, maxRun+1))
+	return fence + lang + "\n" + body + "\n" + fence
+}
+
+func renderTextDepth(termWidth int, s string, depth int, trimLeft bool) (string, error) {
 	s = strings.TrimSpace(s)
 	if len(s) == 0 {
 		return "", nil
 	}
 	if depth < maxRenderDepth {
 		switch s[0] {
-		case '-': // YAML block
-			return renderTextDepth(termWidth, fmt.Sprintf("```yaml\n%s\n```", s), depth+1)
+		case '-':
+			if strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n") {
+				return renderTextDepth(termWidth, fencedCodeBlock("yaml", s), depth+1, trimLeft)
+			}
 		case '"':
 			var un string
 			if err := json.Unmarshal([]byte(s), &un); err == nil {
-				return renderTextDepth(termWidth, un, depth+1)
+				return renderTextDepth(termWidth, un, depth+1, trimLeft)
 			}
 		case '{':
-			return renderTextDepth(termWidth, fmt.Sprintf("```json\n%s\n```", s), depth+1)
+			if jsontext.Value(s).IsValid() {
+				return renderTextDepth(termWidth, fencedCodeBlock("json", s), depth+1, trimLeft)
+			}
 		case '<': // likely HTML
 			if md, err := htmltomarkdown.ConvertString(s); err == nil && md != s {
-				return renderTextDepth(termWidth, md, depth+1)
+				return renderTextDepth(termWidth, md, depth+1, trimLeft)
 			}
 		case '\033':
 			return s, nil // already contains ANSI escape codes
@@ -72,12 +94,23 @@ func renderTextDepth(termWidth int, s string, depth int) (string, error) {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}
 
-	// Trim trailing spaces from each line to avoid extra terminal padding.
+	// Trim trailing spaces from each line and drop empty boundary lines in one pass.
 	lines := strings.Split(rendered, "\n")
 	for i, line := range lines {
 		lines[i] = trimANSISpace(line, false, true)
 	}
-	return trimANSISpace(strings.Join(lines, "\n"), false, true), nil
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if trimLeft {
+		for len(lines) > 0 && lines[0] == "" {
+			lines = lines[1:]
+		}
+		if len(lines) > 0 {
+			lines[0] = trimANSISpace(lines[0], true, false)
+		}
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
 // GetTerminalWidth returns the detected terminal width in columns, checking
@@ -148,7 +181,7 @@ func trimANSISpace(s string, left, right bool) string {
 	return b.String()
 }
 
-func newGlamourRenderer(termWidth int) (*glamour.TermRenderer, error) {
+var glamourStyle = sync.OnceValue(func() ansi.StyleConfig {
 	style := styles.DraculaStyleConfig
 
 	for _, s := range []*ansi.StyleBlock{
@@ -206,9 +239,12 @@ func newGlamourRenderer(termWidth int) (*glamour.TermRenderer, error) {
 		s.BlockPrefix = ""
 		s.BlockSuffix = ""
 	}
+	return style
+})
 
+func newGlamourRenderer(termWidth int) (*glamour.TermRenderer, error) {
 	return glamour.NewTermRenderer(
-		glamour.WithStyles(style),
+		glamour.WithStyles(glamourStyle()),
 		glamour.WithWordWrap(termWidth),
 	)
 }

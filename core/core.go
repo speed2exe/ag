@@ -5,6 +5,8 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"time"
@@ -16,8 +18,13 @@ import (
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/state"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/util"
 )
+
+func newContextID() string {
+	var suffix [4]byte
+	_, _ = rand.Read(suffix[:])
+	return time.Now().Format(time.RFC3339Nano) + "-" + hex.EncodeToString(suffix[:])
+}
 
 // GenerateStream runs a full agentic user turn against model with tools and
 // instructions, optionally continuing from prior conversation ctxId.
@@ -42,28 +49,32 @@ func GenerateStream(
 		var err error
 		if messages, err = st.CtxStore.Load(ctxId); err != nil {
 			st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to get context for id %s: %v\n", ctxId, err), printer.Reset)
+			ctxId = ""
 		}
 		messages = dropLeadingNonUserMessages(messages)
 	}
-	newCtxId := time.Now().Format(time.RFC3339Nano)
+	newCtxId := newContextID()
 
 	events := make(chan models.Event, 1)
 	go func() {
 		defer close(events)
 
 		recorder := &contextRecorder{store: st.CtxStore}
-		if len(messages) > st.Settings.MaxMessagesBeforeUserPrompt {
+		if maxMsgs := st.Settings.MaxMessagesBeforeUserPrompt; maxMsgs > 0 && len(messages) > maxMsgs {
 			summary, err := summarizeMessagesWithPrompt(ctx, model, tools, instructions, messages,
 				consts.SummarizerBeforeLastUserPrompt,
 				"Summarizing messages before last user prompt to reduce context length...",
 				"Finished summarizing messages.",
 				events)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				st.Printer.Print(printer.ColorRed, fmt.Sprintf("failed to summarize messages: %v\n", err), printer.Reset)
 				// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 				// aligned to a user turn so providers do not reject a leading tool/model turn.
 				// The recorder and model mutate their own slices, so clone them separately.
-				trimmed := trimMessagesToUserTurn(messages, st.Settings.MaxMessagesBeforeUserPrompt)
+				trimmed := trimMessagesToUserTurn(messages, maxMsgs)
 				recorder.messages = slices.Clone(trimmed)
 				messages = slices.Clone(trimmed)
 			} else {
@@ -79,10 +90,8 @@ func GenerateStream(
 		recorder.messages = append(recorder.messages, userPrompt)
 		messages = append(messages, userPrompt)
 
-		// Emit Spin before forwarding the inner turn loop to avoid racing with events.
 		events <- &models.Spin{}
-		innerEvents := util.FeedChan(runToolLoop(ctx, model, tools, instructions, messages), events)
-		util.StreamActions(innerEvents, recorder.record)
+		runToolLoop(ctx, model, tools, instructions, messages, events, recorder)
 		if err := recorder.saveToStore(newCtxId); err != nil {
 			log.Errorf("failed to save context for id %s: %v", newCtxId, err)
 		} else {
@@ -101,7 +110,9 @@ func runToolLoop(
 	tools []*tool.Tool,
 	instructions []string,
 	messages []models.Message,
-) <-chan models.Event {
+	events chan<- models.Event,
+	recorder *contextRecorder,
+) {
 	st := state.GetState(ctx)
 	compactReq := &compactRequest{}
 	ctx = context.WithValue(ctx, compactRequestKey{}, compactReq)
@@ -111,52 +122,52 @@ func runToolLoop(
 		toolsByName[t.Name] = t
 	}
 
-	events := make(chan models.Event, 1)
-	go func() {
-		defer close(events)
-		maxSteps := st.Settings.MaxStepsAfterUserPrompt
-		step := 0
-		for {
+	maxSteps := st.Settings.MaxStepsAfterUserPrompt
+	step := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		var compacted, ok bool
+		if messages, compacted, ok = maybeCompactMessages(ctx, st, model, tools, instructions, compactReq, messages, step, events); !ok {
+			return
+		}
+		if compacted {
+			recorder.reset(messages)
+			step = 0
+		}
+
+		step++
+		callMessages := appendStepReminder(messages, step, maxSteps)
+		extractor := &toolCallExtractor{toolCalls: &models.ToolCalls{}}
+		output := &outputAccumulator{}
+		for ev := range model.GenerateStream(ctx, instructions, tools, callMessages) {
+			events <- ev
+			extractor.extract(ev)
+			output.collect(ev)
+			recorder.record(ev)
+		}
+
+		output.finalize()
+		messages = append(messages, output.messages...)
+
+		extractor.finalize()
+		if len(extractor.toolCalls.Items) == 0 {
+			return
+		}
+
+		for _, toolCall := range extractor.toolCalls.Items {
 			if ctx.Err() != nil {
 				return
 			}
-
-			var compacted, ok bool
-			if messages, compacted, ok = maybeCompactMessages(ctx, st, model, tools, instructions, compactReq, messages, step, events); !ok {
-				return
-			}
-			if compacted {
-				step = 0
-			}
-
-			step++
-			callMessages := appendStepReminder(messages, step, maxSteps)
-			curEvents := util.FeedChan(model.GenerateStream(ctx, instructions, tools, callMessages), events)
-			extractor := &toolCallExtractor{toolCalls: &models.ToolCalls{}}
-			output := &outputAccumulator{}
-			util.StreamActions(curEvents, extractor.extract, output.collect)
-
-			output.finalize()
-			messages = append(messages, output.messages...)
-
-			extractor.finalize()
-			if len(extractor.toolCalls.Items) == 0 {
-				return
-			}
-
-			for _, toolCall := range extractor.toolCalls.Items {
-				if ctx.Err() != nil {
-					return
-				}
-				toolCall.Result = executeToolCall(ctx, toolsByName, toolCall)
-			}
-
-			events <- extractor.toolCalls
-			messages = append(messages, extractor.toolCalls)
+			toolCall.Result = executeToolCall(ctx, toolsByName, toolCall)
 		}
-	}()
 
-	return events
+		events <- extractor.toolCalls
+		recorder.record(extractor.toolCalls)
+		messages = append(messages, extractor.toolCalls)
+	}
 }
 
 // appendStepReminder returns a copy of messages with an ephemeral

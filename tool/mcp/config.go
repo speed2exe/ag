@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -37,9 +38,35 @@ type config struct {
 	MCPServers map[string]*serverConfig `json:"mcpServers"`
 }
 
-// LoadTools parses MCP JSON config files in configPaths, connects to each
-// configured server concurrently, and returns the discovered tools.
-func LoadTools(ctx context.Context, log func(string), configPaths []string) []*tool.Tool {
+// Clients manages connected MCP client sessions and their discovered tools.
+type Clients struct {
+	sessions []*mcp.ClientSession
+	tools    []*tool.Tool
+}
+
+// Tools returns all tools discovered across connected MCP servers.
+func (c *Clients) Tools() []*tool.Tool {
+	if c == nil {
+		return nil
+	}
+	return c.tools
+}
+
+// Close closes all active MCP client sessions (including stdio child processes).
+func (c *Clients) Close() {
+	if c == nil {
+		return
+	}
+	for _, s := range c.sessions {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
+}
+
+// New parses MCP JSON config files in configPaths, connects to each configured
+// server concurrently, and returns a Clients handle owning all open sessions.
+func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	if log == nil {
 		log = func(string) {}
 	}
@@ -47,30 +74,34 @@ func LoadTools(ctx context.Context, log func(string), configPaths []string) []*t
 
 	var (
 		mu       sync.Mutex
+		sessions []*mcp.ClientSession
 		allTools []*tool.Tool
 		wg       sync.WaitGroup
 	)
 	for serverName, cfg := range servers {
 		wg.Go(func() {
-			tools, err := toolsFromServer(ctx, log, cfg)
+			session, tools, err := connectServer(ctx, log, cfg)
 			if err != nil {
 				log(fmt.Sprintf("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err))
 				return
 			}
 			mu.Lock()
+			if session != nil {
+				sessions = append(sessions, session)
+			}
 			allTools = append(allTools, tools...)
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
-	return allTools
+	return &Clients{sessions: sessions, tools: allTools}
 }
 
-func toolsFromServer(ctx context.Context, log func(string), cfg *serverConfig) ([]*tool.Tool, error) {
+func connectServer(ctx context.Context, log func(string), cfg *serverConfig) (*mcp.ClientSession, []*tool.Tool, error) {
 	var transport mcp.Transport
 	switch {
 	case cfg.URL != "" && cfg.Command != "":
-		return nil, errors.New(`only one of "url" or "command" may be set`)
+		return nil, nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
 		httpClient := httpClientWithHeaders(cfg.Headers)
 		if strings.EqualFold(cfg.Type, "sse") {
@@ -83,22 +114,20 @@ func toolsFromServer(ctx context.Context, log func(string), cfg *serverConfig) (
 		cmd.Env = buildEnv(cfg.Env)
 		transport = &mcp.CommandTransport{Command: cmd}
 	default:
-		return nil, errors.New(`one of "url" or "command" must be set`)
+		return nil, nil, errors.New(`one of "url" or "command" must be set`)
 	}
 
 	session, err := mcp.NewClient(&mcp.Implementation{}, nil).Connect(ctx, transport, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect: %w", err)
+		return nil, nil, fmt.Errorf("failed to connect: %w", err)
 	}
 
-	result, err := session.ListTools(ctx, nil)
-	if err != nil {
-		_ = session.Close()
-		return nil, fmt.Errorf("failed to list tools: %w", err)
-	}
-
-	tools := make([]*tool.Tool, 0, len(result.Tools))
-	for _, mt := range result.Tools {
+	var tools []*tool.Tool
+	for mt, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			_ = session.Close()
+			return nil, nil, fmt.Errorf("failed to list tools: %w", err)
+		}
 		t, err := convertGoSDKTool(session, cfg, mt)
 		if err != nil {
 			log(fmt.Sprintf("warning: MCP config server %q: failed to convert tool %q: %v; skipping\n", cfg.name, mt.Name, err))
@@ -107,8 +136,12 @@ func toolsFromServer(ctx context.Context, log func(string), cfg *serverConfig) (
 		tools = append(tools, t)
 	}
 
+	if len(tools) == 0 {
+		_ = session.Close()
+		session = nil
+	}
 	log(fmt.Sprintf("loaded MCP server from file: %s %q (%d tools)\n", cfg.path, cfg.name, len(tools)))
-	return tools, nil
+	return session, tools, nil
 }
 
 func httpClientWithHeaders(headers map[string]string) *http.Client {
@@ -139,7 +172,7 @@ func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Too
 		InputSchema: schema,
 		Call: func(ctx context.Context, args []byte) ([]byte, error) {
 			var arguments map[string]any
-			if len(args) > 0 {
+			if len(bytes.TrimSpace(args)) > 0 {
 				if err := json.Unmarshal(args, &arguments); err != nil {
 					return nil, fmt.Errorf("failed to unmarshal tool arguments: %w", err)
 				}
@@ -151,7 +184,7 @@ func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Too
 			if err != nil {
 				return nil, fmt.Errorf("MCP tool call failed: %w", err)
 			}
-			text := extractGoSDKText(result.Content)
+			text := formatCallToolResult(result)
 			if result.IsError {
 				return nil, fmt.Errorf("MCP tool returned error: %s", text)
 			}
@@ -160,14 +193,26 @@ func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Too
 	}, nil
 }
 
-func extractGoSDKText(contents []mcp.Content) string {
-	var sb strings.Builder
-	for _, c := range contents {
+func formatCallToolResult(result *mcp.CallToolResult) string {
+	var parts []string
+	for _, c := range result.Content {
 		if tc, ok := c.(*mcp.TextContent); ok {
-			sb.WriteString(tc.Text)
+			parts = append(parts, tc.Text)
+			continue
+		}
+		if bs, err := json.Marshal(c); err == nil {
+			parts = append(parts, string(bs))
 		}
 	}
-	return sb.String()
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	if result.StructuredContent != nil {
+		if bs, err := json.Marshal(result.StructuredContent); err == nil {
+			return string(bs)
+		}
+	}
+	return ""
 }
 
 func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfig {

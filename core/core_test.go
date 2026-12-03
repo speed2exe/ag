@@ -184,7 +184,7 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 	}
 
 	st := &state.State{
-		Printer:  printer.New(context.Background(), io.Discard),
+		Printer:  printer.New(t.Context(), io.Discard),
 		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 5},
 	}
 

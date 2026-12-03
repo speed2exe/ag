@@ -1,5 +1,5 @@
 // Package util provides small, zero-dependency generic helpers for pointers
-// and channel pipelines.
+// and channel streams.
 package util
 
 // OptPtr returns a pointer to v if v is non-zero, otherwise nil.
@@ -19,23 +19,4 @@ func StreamActions[T any](eventStream <-chan T, actions ...func(T)) {
 			action(event)
 		}
 	}
-}
-
-// FeedChan tees every item from src into both dest and the returned channel.
-// It returns a channel that closes once src is exhausted (or if dest is closed).
-func FeedChan[T any](src <-chan T, dest chan<- T) <-chan T {
-	ret := make(chan T, cap(src))
-	go func() {
-		defer close(ret)
-		defer func() {
-			if recover() != nil {
-				// dest was closed; stop forwarding
-			}
-		}()
-		for v := range src {
-			dest <- v
-			ret <- v
-		}
-	}()
-	return ret
 }

@@ -107,8 +107,21 @@ func (ft *focusTracker) watch() {
 		{Fd: int32(ft.wakeR.Fd()), Events: unix.POLLIN},
 	}
 
+	readAndFeed := func() bool {
+		nr, err := unix.Read(ft.fd, buf)
+		if err != nil {
+			return errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN)
+		}
+		if nr <= 0 {
+			return false
+		}
+		parser.feed(buf[:nr])
+		ft.focused.Store(parser.focused)
+		return true
+	}
+
 	drain := func() {
-		stdinOnly := []unix.PollFd{{Fd: int32(ft.fd), Events: unix.POLLIN}}
+		stdinOnly := pollFds[:1]
 		for range 16 {
 			n, err := unix.Poll(stdinOnly, 0)
 			if err != nil {
@@ -120,18 +133,9 @@ func (ft *focusTracker) watch() {
 			if n <= 0 || stdinOnly[0].Revents&unix.POLLIN == 0 {
 				return
 			}
-			nr, err := unix.Read(ft.fd, buf)
-			if err != nil {
-				if errors.Is(err, unix.EINTR) {
-					continue
-				}
+			if !readAndFeed() {
 				return
 			}
-			if nr <= 0 {
-				return
-			}
-			parser.feed(buf[:nr])
-			ft.focused.Store(parser.focused)
 		}
 	}
 
@@ -143,18 +147,8 @@ func (ft *focusTracker) watch() {
 			}
 			return
 		}
-		if pollFds[0].Revents&unix.POLLIN != 0 {
-			nr, err := unix.Read(ft.fd, buf)
-			if err != nil {
-				if !errors.Is(err, unix.EINTR) && !errors.Is(err, unix.EAGAIN) {
-					return
-				}
-			} else if nr == 0 {
-				return
-			} else {
-				parser.feed(buf[:nr])
-				ft.focused.Store(parser.focused)
-			}
+		if pollFds[0].Revents&unix.POLLIN != 0 && !readAndFeed() {
+			return
 		}
 		if pollFds[1].Revents != 0 {
 			drain()

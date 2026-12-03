@@ -1,16 +1,21 @@
 package setting
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 )
 
+var errHelp = errors.New("help requested")
+
 func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
-	longByShort := make(map[string]string)
-	knownLong := map[string]bool{"help": true}
+	longByShort := map[string]string{"h": "help"}
+	defByLong := map[string]flagDef{
+		"help": {name: "help", short: "h", isBool: true},
+	}
 	for _, def := range defs {
-		knownLong[def.name] = true
+		defByLong[def.name] = def
 		if def.short != "" {
 			if _, exists := longByShort[def.short]; exists {
 				panic(fmt.Sprintf("duplicate short option: -%s", def.short))
@@ -29,20 +34,38 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
 			return nil, fmt.Errorf("invalid option format: %s (use -x or --xyz)", first)
 		}
 
-		key, isLong := strings.CutPrefix(first[1:], "-")
+		rawKey, isLong := strings.CutPrefix(first[1:], "-")
+		key, inlineVal, hasInline := strings.Cut(rawKey, "=")
+		var def flagDef
 		if !isLong {
 			longName, ok := longByShort[key]
 			if !ok {
 				return nil, fmt.Errorf("unknown short option: -%s", key)
 			}
 			key = longName
-		} else if !knownLong[key] {
-			return nil, fmt.Errorf("unknown option: --%s", key)
+			def = defByLong[key]
+		} else {
+			var ok bool
+			def, ok = defByLong[key]
+			if !ok {
+				return nil, fmt.Errorf("unknown option: --%s", key)
+			}
+		}
+
+		if key == "help" {
+			return nil, errHelp
 		}
 
 		var val *string
 		i++
-		if i < len(argv) && (len(argv[i]) == 0 || argv[i][0] != '-') {
+		if hasInline {
+			val = &inlineVal
+		} else if !def.isBool {
+			if i < len(argv) {
+				val = &argv[i]
+				i++
+			}
+		} else if i < len(argv) && (len(argv[i]) == 0 || argv[i][0] != '-') {
 			val = &argv[i]
 			i++
 		}

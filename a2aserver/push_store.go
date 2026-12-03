@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -42,12 +41,18 @@ func NewFilePushConfigStore(dir string) (*FilePushConfigStore, error) {
 		if err := stdjson.Unmarshal(data, &taskConfigs); err != nil {
 			return fmt.Errorf("failed to unmarshal push config file %s: %w", name, err)
 		}
-		for _, cfg := range taskConfigs {
+		var taskID a2a.TaskID
+		for id, cfg := range taskConfigs {
 			if cfg == nil || cfg.TaskID == "" {
+				delete(taskConfigs, id)
 				continue
 			}
-			s.configs[cfg.TaskID] = taskConfigs
-			break
+			if taskID == "" {
+				taskID = cfg.TaskID
+			}
+		}
+		if taskID != "" && len(taskConfigs) > 0 {
+			s.configs[taskID] = taskConfigs
 		}
 		return nil
 	}); err != nil {
@@ -57,7 +62,7 @@ func NewFilePushConfigStore(dir string) (*FilePushConfigStore, error) {
 }
 
 func (s *FilePushConfigStore) filePath(taskID a2a.TaskID) string {
-	return filepath.Join(s.dir, encodeKey(string(taskID))+".json")
+	return jsonFilePath(s.dir, string(taskID))
 }
 
 // Save implements push.ConfigStore.
@@ -145,11 +150,7 @@ func (s *FilePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, confi
 	delete(next, configID)
 
 	if len(next) == 0 {
-		if err := os.Remove(s.filePath(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		delete(s.configs, taskID)
-		return nil
+		return s.deleteAllLocked(taskID)
 	}
 	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
 		return err
@@ -162,7 +163,10 @@ func (s *FilePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, confi
 func (s *FilePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.deleteAllLocked(taskID)
+}
 
+func (s *FilePushConfigStore) deleteAllLocked(taskID a2a.TaskID) error {
 	if err := os.Remove(s.filePath(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

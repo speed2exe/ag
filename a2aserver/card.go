@@ -125,7 +125,7 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 	var ifaces []*a2a.AgentInterface
 	// A2A v1.0 interfaces first (preferred).
 	ifaces = append(ifaces,
-		a2a.NewAgentInterface(httpBaseURL+"/jsonrpc", a2a.TransportProtocolJSONRPC),
+		a2a.NewAgentInterface(httpBaseURL+PathJSONRPC, a2a.TransportProtocolJSONRPC),
 		a2a.NewAgentInterface(httpBaseURL, a2a.TransportProtocolHTTPJSON),
 	)
 	if grpcTarget != "" {
@@ -136,7 +136,7 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 	if compatV0 {
 		ifaces = append(ifaces,
 			&a2a.AgentInterface{
-				URL:             httpBaseURL + "/v0/jsonrpc",
+				URL:             httpBaseURL + PathV0JSONRPC,
 				ProtocolBinding: a2a.TransportProtocolJSONRPC,
 				ProtocolVersion: a2av0.Version,
 			},
@@ -249,7 +249,7 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		return cmp.Compare(a.FilePath, b.FilePath)
 	})
 
-	usedIDs := make(map[string]int, len(list))
+	usedIDs := make(map[string]struct{}, len(list))
 	out := make([]a2a.AgentSkill, 0, len(list))
 	for _, sk := range list {
 		fm, _ := sk.Frontmatter.(map[string]any)
@@ -262,14 +262,18 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 			desc = fmt.Sprintf("Execute the %s skill", name)
 		}
 
-		id := slugify(name)
-		if id == "" {
-			id = "skill"
+		baseID := slugify(name)
+		if baseID == "" {
+			baseID = "skill"
 		}
-		usedIDs[id]++
-		if usedIDs[id] > 1 {
-			id = fmt.Sprintf("%s-%d", id, usedIDs[id])
+		id := baseID
+		for suffix := 2; ; suffix++ {
+			if _, exists := usedIDs[id]; !exists {
+				break
+			}
+			id = fmt.Sprintf("%s-%d", baseID, suffix)
 		}
+		usedIDs[id] = struct{}{}
 
 		tags := stringSliceFromMap(fm, "tags")
 		if cat := stringFromMap(fm, "category"); cat != "" && !slices.Contains(tags, cat) {

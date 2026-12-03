@@ -42,28 +42,45 @@ func NewCtxStore(dir string) *CtxStore {
 }
 
 // Save writes messages into <dir>/<contextId> as zero-padded JSON files.
-func (s *CtxStore) Save(contextId string, messages []models.Message) error {
+// Messages are written into a staging directory first and renamed into place so
+// a mid-write failure never leaves a partially written context on disk.
+func (s *CtxStore) Save(contextId string, messages []models.Message) (retErr error) {
 	dirPath, err := s.contextDir(contextId)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dirPath, 0o755); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return fmt.Errorf("failed to create root directory: %w", err)
 	}
+	tmpDir, err := os.MkdirTemp(s.dir, ".tmp-ctx-*")
+	if err != nil {
+		return fmt.Errorf("failed to create staging directory: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 
 	width := len(strconv.Itoa(len(messages)))
 	for i, msg := range messages {
-		suffix := messageSuffix(msg)
+		suffix, err := messageSuffix(msg)
+		if err != nil {
+			return err
+		}
 		data, err := json.Marshal(msg)
 		if err != nil {
 			return fmt.Errorf("failed to encode json: %w", err)
 		}
 		fileName := fmt.Sprintf("%0*d-%s.json", width, i, suffix)
-		if err := os.WriteFile(filepath.Join(dirPath, fileName), data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(tmpDir, fileName), data, 0o644); err != nil {
 			return fmt.Errorf("failed to write file: %w", err)
 		}
 	}
 
+	if err := os.Rename(tmpDir, dirPath); err != nil {
+		return fmt.Errorf("failed to commit context directory: %w", err)
+	}
 	return nil
 }
 
@@ -139,26 +156,26 @@ func (s *CtxStore) contextDir(contextId string) (string, error) {
 	return filepath.Join(s.dir, contextId), nil
 }
 
-func messageSuffix(msg models.Message) string {
+func messageSuffix(msg models.Message) (string, error) {
 	switch msg.(type) {
 	case *models.Summary:
-		return suffixSummary
+		return suffixSummary, nil
 	case *models.ContextId:
-		return suffixContext
+		return suffixContext, nil
 	case *models.UserPrompt:
-		return suffixUser
+		return suffixUser, nil
 	case *models.AgentReasoning:
-		return suffixAgentReasoning
+		return suffixAgentReasoning, nil
 	case *models.AgentResponse:
-		return suffixAgentResponse
+		return suffixAgentResponse, nil
 	case *models.ToolCalls:
-		return suffixTools
+		return suffixTools, nil
 	case *models.OutputErr:
-		return suffixError
+		return suffixError, nil
 	case *models.SystemReminder:
-		return suffixSystemReminder
+		return suffixSystemReminder, nil
 	default:
-		panic(fmt.Sprintf("unsupported message type: %T", msg))
+		return "", fmt.Errorf("unsupported message type: %T", msg)
 	}
 }
 

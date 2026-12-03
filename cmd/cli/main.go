@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 
 	"github.com/speed2exe/ag/app"
@@ -68,8 +69,13 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 			}
 		}
 		defer func() {
-			ctxIdBySessionKey[settings.SessionKey] = ctxId
-			saveJSONFile(settings.SessionPath, "session key", ctxIdBySessionKey)
+			if ctxId == "" {
+				return
+			}
+			latest := map[string]string{}
+			loadJSONFile(settings.SessionPath, "session key", &latest)
+			latest[settings.SessionKey] = ctxId
+			saveJSONFile(settings.SessionPath, "session key", latest)
 		}()
 	}
 
@@ -81,7 +87,7 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 		}
 	}
 	defer func() {
-		if len(historyPrompts) > settings.HistoryMaxCount {
+		if settings.HistoryMaxCount >= 0 && len(historyPrompts) > settings.HistoryMaxCount {
 			historyPrompts = historyPrompts[len(historyPrompts)-settings.HistoryMaxCount:]
 		}
 		saveJSONFile(settings.HistoryFilePath, "history", historyPrompts)
@@ -122,6 +128,10 @@ func saveJSONFile(path, label string, src any) {
 	data, err := json.Marshal(src)
 	if err != nil {
 		log.Errorf("failed to marshal %s file %s: %v", label, path, err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		log.Errorf("failed to create directory for %s file %s: %v", label, path, err)
 		return
 	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
