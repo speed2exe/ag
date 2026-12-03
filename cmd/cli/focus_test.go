@@ -62,6 +62,9 @@ func TestFocusParser(t *testing.T) {
 		})
 	}
 
+}
+
+func TestNilFocusTrackerStop(t *testing.T) {
 	var nilTracker *focusTracker
 	if !nilTracker.Stop() {
 		t.Fatal("(*focusTracker)(nil).Stop() = false, want true")

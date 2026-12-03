@@ -3,6 +3,7 @@ package render
 import (
 	"encoding/json/v2"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -121,10 +122,18 @@ func (ep *EventPrinter) stopSpinner() {
 }
 
 func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
-	args := make([]string, 0, 4+len(trailing))
-	args = append(args, bgColor, " ", printer.Reset, " ")
-	args = append(args, trailing...)
-	ep.printer.Print(args...)
+	ep.printer.Print(slices.Concat([]string{bgColor, " ", printer.Reset, " "}, trailing)...)
+}
+
+func (ep *EventPrinter) addTokens(in, cached, out, reasoning int) {
+	ep.TotalInputTokens += in
+	ep.TotalInputTokensCached += cached
+	ep.TotalOutputTokens += out
+	ep.TotalOutputTokensReasoning += reasoning
+}
+
+func (ep *EventPrinter) renderWidth() (termWidth, leftOffset int) {
+	return GetTerminalWidth(), ep.printer.GetIndent() * indentSpaces
 }
 
 // Print renders a single streaming event to the underlying printer.
@@ -182,11 +191,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 }
 
 func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
-	ep.TotalInputTokens += usage.InputTokens
-	ep.TotalInputTokensCached += usage.InputTokensCached
-	ep.TotalOutputTokens += usage.OutputTokens
-	ep.TotalOutputTokensReasoning += usage.OutputTokensReasoning
-
+	ep.addTokens(usage.InputTokens, usage.InputTokensCached, usage.OutputTokens, usage.OutputTokensReasoning)
 	ep.printBadge(printer.BgYellow, printer.ColorYellow,
 		fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)\n",
 			usage.InputTokens, usage.InputTokensCached, usage.OutputTokens, usage.OutputTokensReasoning,
@@ -217,61 +222,47 @@ func (ep *EventPrinter) printToolResult(resultStr string) {
 	ep.printer.Print(printer.ColorGreen, "< ", printer.Reset, strings.TrimRightFunc(resultStr, unicode.IsSpace), "\n")
 }
 
+func formatCommandOutput(exitCode int, stderr, stdout string, result any) string {
+	var sb strings.Builder
+	if exitCode != 0 {
+		fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, exitCode, printer.Reset)
+	}
+	if stderr != "" {
+		fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, stderr, printer.Reset)
+	}
+	sb.WriteString(stdout)
+	if result != nil {
+		if stdout != "" {
+			sb.WriteByte('\n')
+		}
+		if encoded, err := json.Marshal(result); err != nil {
+			log.Errorf("failed to marshal Lua result: %v", err)
+		} else {
+			sb.Write(encoded)
+		}
+	}
+	return sb.String()
+}
+
 func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 	switch toolCall.Name {
 	case consts.LuaToolName:
-		luaOutput, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output")
-		if !ok {
-			ep.printToolResult(toolCall.Result)
+		if out, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); ok {
+			ep.printToolResult(formatCommandOutput(0, out.Stderr, out.Stdout, out.Result))
 			return
 		}
-		var sb strings.Builder
-		if luaOutput.Stderr != "" {
-			fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, luaOutput.Stderr, printer.Reset)
-		}
-		sb.WriteString(luaOutput.Stdout)
-		if luaOutput.Result != nil {
-			if luaOutput.Stdout != "" {
-				sb.WriteByte('\n')
-			}
-			if result, err := json.Marshal(luaOutput.Result); err != nil {
-				log.Errorf("failed to marshal Lua result: %v", err)
-			} else {
-				sb.Write(result)
-			}
-		}
-		ep.printToolResult(sb.String())
-
 	case consts.BashToolName:
-		bashOutput, ok := unmarshalJSON[models.BashOutput](toolCall.Result, "bash_command output")
-		if !ok {
-			ep.printToolResult(toolCall.Result)
+		if out, ok := unmarshalJSON[models.BashOutput](toolCall.Result, "bash_command output"); ok {
+			ep.printToolResult(formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil))
 			return
 		}
-		var sb strings.Builder
-		if bashOutput.ExitCode != 0 {
-			fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, bashOutput.ExitCode, printer.Reset)
-		}
-		if bashOutput.Stderr != "" {
-			fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, bashOutput.Stderr, printer.Reset)
-		}
-		sb.WriteString(bashOutput.Stdout)
-		ep.printToolResult(sb.String())
-
 	case consts.AgentToolName:
-		agentOutput, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output")
-		if !ok {
-			ep.printToolResult(toolCall.Result)
+		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
+			ep.addTokens(out.TotalInputTokens, out.TotalInputTokensCached, out.TotalOutputTokens, out.TotalOutputTokensReasoning)
 			return
 		}
-		ep.TotalInputTokens += agentOutput.TotalInputTokens
-		ep.TotalInputTokensCached += agentOutput.TotalInputTokensCached
-		ep.TotalOutputTokens += agentOutput.TotalOutputTokens
-		ep.TotalOutputTokensReasoning += agentOutput.TotalOutputTokensReasoning
-
-	default:
-		ep.printToolResult(toolCall.Result)
 	}
+	ep.printToolResult(toolCall.Result)
 }
 
 func (ep *EventPrinter) finishOutput(prev, next outputKind) {
@@ -285,8 +276,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 	case outputText:
 		text := ep.textBuf.String()
 		ep.textBuf.Reset()
-		termWidth := GetTerminalWidth()
-		leftOffset := ep.printer.GetIndent() * indentSpaces
+		termWidth, leftOffset := ep.renderWidth()
 		if rendered, err := RenderText(termWidth-leftOffset, text); err != nil {
 			log.Errorf("failed to render markdown: %v", err)
 		} else {
@@ -309,45 +299,34 @@ func (ep *EventPrinter) finishFnArgs() {
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
 
+	var rendered bool
 	switch toolName {
 	case consts.BashToolName:
-		input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input")
-		if !ok {
-			ep.printer.Print(printer.Reset, "\n")
-			return
+		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok {
+			rendered = ep.renderCodeArgs("bash", consts.BashToolName, rawArgs, input.Command,
+				printer.ColorBlue, "$ ", printer.Reset)
 		}
-		ep.renderCodeArgs("bash", consts.BashToolName, rawArgs, input.Command,
-			printer.ColorBlue, "$ ", printer.Reset)
-
 	case consts.LuaToolName:
-		input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input")
-		if !ok {
-			ep.printer.Print(printer.Reset, "\n")
-			return
+		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok {
+			rendered = ep.renderCodeArgs("lua", consts.LuaToolName, rawArgs, input.Script,
+				printer.ColorPurple, "$ ", input.Name, printer.Reset, "\n")
 		}
-		ep.renderCodeArgs("lua", consts.LuaToolName, rawArgs, input.Script,
-			printer.ColorPurple, "$ ", input.Name, printer.Reset, "\n")
-
-	default:
+	}
+	if !rendered {
 		ep.printer.Print(printer.Reset, "\n")
 	}
 }
 
-func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, header ...string) {
-	termWidth := GetTerminalWidth()
-	leftOffset := ep.printer.GetIndent() * indentSpaces
+func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, header ...string) bool {
+	termWidth, leftOffset := ep.renderWidth()
 	rendered, err := RenderCodeBlock(lang, termWidth-leftOffset, code)
 	if err != nil {
 		log.Errorf("failed to render %s code block: %v", lang, err)
-		ep.printer.Print(printer.Reset, "\n")
-		return
+		return false
 	}
 	lines := countTextLines(rawArgs, termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName))
-	parts := make([]string, 0, len(header)+3)
-	parts = append(parts, clearLines(lines))
-	parts = append(parts, header...)
-	parts = append(parts, rendered, "\n")
-	ep.printer.Print(parts...)
+	ep.printer.Print(slices.Concat([]string{clearLines(lines)}, header, []string{rendered, "\n"})...)
+	return true
 }
 
 func clearLines(count int) string {

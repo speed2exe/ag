@@ -7,13 +7,19 @@ import (
 	"strings"
 )
 
-var errHelp = errors.New("help requested")
-
-func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
-	longByShort := map[string]string{"h": "help"}
-	defByLong := map[string]flagDef{
-		"help": {name: "help", short: "h", isBool: true},
+var (
+	errHelp     = errors.New("help requested")
+	helpFlagDef = flagDef{
+		name:   "help",
+		short:  "h",
+		desc:   "Show this help message.",
+		isBool: true,
 	}
+)
+
+func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
+	longByShort := map[string]string{helpFlagDef.short: helpFlagDef.name}
+	defByLong := map[string]flagDef{helpFlagDef.name: helpFlagDef}
 	for _, def := range defs {
 		if _, exists := defByLong[def.name]; exists {
 			panic(fmt.Sprintf("duplicate option: --%s", def.name))
@@ -27,7 +33,7 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
 		}
 	}
 
-	args := map[string][]*string{}
+	args := map[string][]cliVal{}
 	for i := 0; i < len(argv); {
 		first := argv[i]
 		if !strings.HasPrefix(first, "-") {
@@ -55,16 +61,16 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]*string, error) {
 			}
 		}
 
-		if key == "help" {
+		if key == helpFlagDef.name {
 			return nil, errHelp
 		}
 
-		var val *string
+		var val cliVal
 		i++
 		if hasInline {
-			val = &inlineVal
+			val = cliVal{raw: inlineVal, hasVal: true}
 		} else if i < len(argv) && (!def.isBool || !strings.HasPrefix(argv[i], "-")) {
-			val = &argv[i]
+			val = cliVal{raw: argv[i], hasVal: true}
 			i++
 		}
 		args[key] = append(args[key], val)
@@ -80,12 +86,7 @@ func printHelp(out io.Writer, progName string, defs []flagDef, mode Mode) {
 	default:
 		fmt.Fprintln(out, "Input:\n  Read the user message from stdin.\n\nOptions:")
 	}
-	all := append([]flagDef{{
-		name:   "help",
-		short:  "h",
-		desc:   "Show this help message.",
-		isBool: true,
-	}}, defs...)
+	all := append([]flagDef{helpFlagDef}, defs...)
 	for _, f := range all {
 		label := "--" + f.name
 		if f.short != "" {

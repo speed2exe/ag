@@ -79,9 +79,7 @@ func fencedCodeBlock(lang, body string) string {
 	for i := range len(body) {
 		if body[i] == '`' {
 			run++
-			if run > maxRun {
-				maxRun = run
-			}
+			maxRun = max(maxRun, run)
 		} else {
 			run = 0
 		}
@@ -91,7 +89,10 @@ func fencedCodeBlock(lang, body string) string {
 }
 
 func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	renderer, err := newGlamourRenderer(termWidth)
+	renderer, err := glamour.NewTermRenderer(
+		glamour.WithStyles(glamourStyle()),
+		glamour.WithWordWrap(termWidth),
+	)
 	if err != nil {
 		return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 	}
@@ -148,11 +149,13 @@ func trimANSISpace(s string, left, right bool) string {
 			size = 1
 			seq = rest[:1]
 		}
-		isANSI := len(seq) > 0 && (seq[0] == '\x1b' || seq[0] >= 0x80 && seq[0] <= 0x9f) && xansi.Strip(seq) == ""
+		isANSI := (seq[0] == '\x1b' || seq[0] >= 0x80 && seq[0] <= 0x9f) && xansi.Strip(seq) == ""
 		if isANSI {
 			if firstStart == -1 {
-				leadingANSI.WriteString(seq)
-			} else {
+				if left {
+					leadingANSI.WriteString(seq)
+				}
+			} else if right {
 				trailingANSI.WriteString(seq)
 			}
 		} else if strings.TrimSpace(seq) != "" {
@@ -160,7 +163,9 @@ func trimANSISpace(s string, left, right bool) string {
 				firstStart = offset
 			}
 			lastEnd = offset + size
-			trailingANSI.Reset()
+			if right {
+				trailingANSI.Reset()
+			}
 		}
 		state = nextState
 		offset += size
@@ -192,6 +197,13 @@ func trimANSISpace(s string, left, right bool) string {
 	return b.String()
 }
 
+func clearStylePrimitive(s *ansi.StylePrimitive) {
+	s.Prefix = ""
+	s.Suffix = ""
+	s.BlockPrefix = ""
+	s.BlockSuffix = ""
+}
+
 var glamourStyle = sync.OnceValue(func() ansi.StyleConfig {
 	style := styles.DraculaStyleConfig
 
@@ -216,20 +228,11 @@ var glamourStyle = sync.OnceValue(func() ansi.StyleConfig {
 		s.Margin = new(uint)
 		s.Indent = new(uint)
 		s.IndentToken = new(string)
+		clearStylePrimitive(&s.StylePrimitive)
 	}
 
 	for _, s := range []*ansi.StylePrimitive{
-		&style.Document.StylePrimitive,
-		&style.BlockQuote.StylePrimitive,
-		&style.Paragraph.StylePrimitive,
 		&style.List.StylePrimitive,
-		&style.Heading.StylePrimitive,
-		&style.H1.StylePrimitive,
-		&style.H2.StylePrimitive,
-		&style.H3.StylePrimitive,
-		&style.H4.StylePrimitive,
-		&style.H5.StylePrimitive,
-		&style.H6.StylePrimitive,
 		&style.Text,
 		&style.Strikethrough,
 		&style.Emph,
@@ -239,23 +242,8 @@ var glamourStyle = sync.OnceValue(func() ansi.StyleConfig {
 		&style.LinkText,
 		&style.Image,
 		&style.ImageText,
-		&style.Code.StylePrimitive,
-		&style.CodeBlock.StylePrimitive,
-		&style.Table.StylePrimitive,
-		&style.HTMLBlock.StylePrimitive,
-		&style.HTMLSpan.StylePrimitive,
 	} {
-		s.Prefix = ""
-		s.Suffix = ""
-		s.BlockPrefix = ""
-		s.BlockSuffix = ""
+		clearStylePrimitive(s)
 	}
 	return style
 })
-
-func newGlamourRenderer(termWidth int) (*glamour.TermRenderer, error) {
-	return glamour.NewTermRenderer(
-		glamour.WithStyles(glamourStyle()),
-		glamour.WithWordWrap(termWidth),
-	)
-}

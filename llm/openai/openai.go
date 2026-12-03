@@ -8,7 +8,6 @@ import (
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
-	"github.com/openai/openai-go/packages/param"
 	"github.com/openai/openai-go/responses"
 	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
@@ -52,7 +51,7 @@ func (c *Client) GenerateStream(
 		Tools: toResponsesTools(tools),
 	}
 	if joined := provider.JoinInstructions(instructions); joined != "" {
-		params.Instructions = param.NewOpt(joined)
+		params.Instructions = openai.String(joined)
 	}
 
 	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
@@ -134,16 +133,14 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 func toResponsesTools(tools []*tool.Tool) []responses.ToolUnionParam {
 	result := make([]responses.ToolUnionParam, 0, len(tools))
 	for _, t := range tools {
-		fn := responses.ToolUnionParam{
-			OfFunction: &responses.FunctionToolParam{
-				Name:       t.Name,
-				Parameters: provider.ParseToolSchemaMap(t),
-			},
+		fn := &responses.FunctionToolParam{
+			Name:       t.Name,
+			Parameters: provider.UnmarshalToolSchema[map[string]any](t),
 		}
 		if t.Description != nil {
-			fn.OfFunction.Description = param.NewOpt(*t.Description)
+			fn.Description = openai.String(*t.Description)
 		}
-		result = append(result, fn)
+		result = append(result, responses.ToolUnionParam{OfFunction: fn})
 	}
 	return result
 }

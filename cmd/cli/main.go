@@ -14,6 +14,7 @@ import (
 
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/core"
+	"github.com/speed2exe/ag/internal/fileutil"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/readline"
@@ -59,13 +60,12 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 
 	// Restore session-key -> context-ID mapping when enabled.
 	if settings.SessionKey != "" {
-		ctxIdBySessionKey := map[string]string{}
-		if loadJSONFile(settings.SessionPath, "session key", &ctxIdBySessionKey) {
-			if sessCtxId, exists := ctxIdBySessionKey[settings.SessionKey]; exists {
-				ctxId = sessCtxId
-			} else {
-				log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
-			}
+		if sessions, err := loadSessions(settings.SessionPath); err != nil {
+			log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
+		} else if sessCtxId, exists := sessions[settings.SessionKey]; exists {
+			ctxId = sessCtxId
+		} else if len(sessions) > 0 {
+			log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
 		}
 	}
 
@@ -80,11 +80,8 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 
 	for {
 		p.Flush() // flush before blocking for user input to ensure all output is visible
-		userPrompt, err := getUserPrompt()
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				p.Print(printer.ColorRed, err.Error(), "\n", printer.Reset)
-			}
+		userPrompt, ok := getUserPrompt()
+		if !ok {
 			return
 		}
 		readline.AddHistory(userPrompt)
@@ -94,69 +91,42 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 
 		ctxId = processPrompt(ctx, p, eventPrinter, rt, ctxId, userPrompt, settings.BellOnDone)
 		if settings.SessionKey != "" && ctxId != "" {
-			latest := map[string]string{}
-			loadJSONFile(settings.SessionPath, "session key", &latest)
-			latest[settings.SessionKey] = ctxId
-			saveJSONFile(settings.SessionPath, "session key", latest)
+			if err := saveSession(settings.SessionPath, settings.SessionKey, ctxId); err != nil {
+				log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
+			}
 		}
 	}
 }
 
-func loadJSONFile(path, label string, dst any) bool {
+func loadSessions(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Warnf("failed to read %s file %s: %v", label, path, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}, nil
 		}
-		return false
+		return nil, err
 	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		log.Errorf("failed to unmarshal %s file %s: %v", label, path, err)
-		return false
+	sessions := map[string]string{}
+	if err := json.Unmarshal(data, &sessions); err != nil {
+		return nil, err
 	}
-	return true
+	return sessions, nil
 }
 
-func saveJSONFile(path, label string, src any) {
-	if err := writeJSONFileAtomic(path, src); err != nil {
-		log.Errorf("failed to save %s file %s: %v", label, path, err)
+func saveSession(path, key, ctxId string) error {
+	sessions, err := loadSessions(path)
+	if err != nil {
+		return fmt.Errorf("load existing sessions: %w", err)
 	}
-}
-
-func writeJSONFileAtomic(path string, src any) (retErr error) {
-	data, err := json.Marshal(src)
+	sessions[key] = ctxId
+	data, err := json.Marshal(sessions)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if retErr != nil {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
+	return fileutil.WriteAtomic(path, data)
 }
 
 func processPrompt(
@@ -191,16 +161,19 @@ func processPrompt(
 	return nextCtxId
 }
 
-func getUserPrompt() (string, error) {
+func getUserPrompt() (string, bool) {
 	var sb strings.Builder
 	for {
 		line, err := readline.ReadLine("> ")
 		if err != nil {
-			return "", fmt.Errorf("readline error: %w", err)
+			if !errors.Is(err, io.EOF) {
+				log.Errorf("readline error: %v", err)
+			}
+			return "", false
 		}
 		if line == "" {
 			if sb.Len() > 0 {
-				return sb.String(), nil
+				return sb.String(), true
 			}
 			continue
 		}
@@ -210,6 +183,6 @@ func getUserPrompt() (string, error) {
 			continue
 		}
 		sb.WriteString(line)
-		return sb.String(), nil
+		return sb.String(), true
 	}
 }

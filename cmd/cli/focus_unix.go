@@ -96,8 +96,16 @@ func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, err
 	return ft, nil
 }
 
-func (ft *focusTracker) watch() {
+func pollRetry(fds []unix.PollFd, timeout int) (int, error) {
+	for {
+		n, err := unix.Poll(fds, timeout)
+		if !errors.Is(err, unix.EINTR) {
+			return n, err
+		}
+	}
+}
 
+func (ft *focusTracker) watch() {
 	parser := newFocusParser()
 	buf := make([]byte, 64)
 	pollFds := []unix.PollFd{
@@ -121,14 +129,8 @@ func (ft *focusTracker) watch() {
 	drain := func() {
 		stdinOnly := pollFds[:1]
 		for range 16 {
-			n, err := unix.Poll(stdinOnly, 0)
-			if err != nil {
-				if errors.Is(err, unix.EINTR) {
-					continue
-				}
-				return
-			}
-			if n <= 0 || stdinOnly[0].Revents&unix.POLLIN == 0 {
+			n, err := pollRetry(stdinOnly, 0)
+			if err != nil || n <= 0 || stdinOnly[0].Revents&unix.POLLIN == 0 {
 				return
 			}
 			if !readAndFeed() {
@@ -138,11 +140,7 @@ func (ft *focusTracker) watch() {
 	}
 
 	for {
-		_, err := unix.Poll(pollFds, -1)
-		if err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
+		if _, err := pollRetry(pollFds, -1); err != nil {
 			return
 		}
 		if pollFds[0].Revents&unix.POLLIN != 0 && !readAndFeed() {

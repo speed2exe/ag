@@ -2,6 +2,7 @@ package a2aserver
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"iter"
@@ -40,30 +41,31 @@ type AgentExecutor struct {
 	contextMap   *ContextMapStore
 
 	mu     sync.Mutex
-	active map[a2a.TaskID]*activeRun
-}
-
-type activeRun struct {
-	cancel context.CancelFunc
+	active map[a2a.TaskID]*context.CancelFunc
 }
 
 var _ a2asrv.AgentExecutor = (*AgentExecutor)(nil)
 
-// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
-func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
+func executorTools(rt *app.Runtime) (map[string]*tool.Tool, []*tool.Tool) {
 	toolsByName := make(map[string]*tool.Tool, len(rt.ToolsByName)+1)
 	maps.Copy(toolsByName, rt.ToolsByName)
 	if _, exists := toolsByName[consts.A2ARequestInputToolName]; !exists {
 		toolsByName[consts.A2ARequestInputToolName] = RequestInputTool()
 	}
+	return toolsByName, tool.SortedListFromMap(toolsByName)
+}
+
+// NewAgentExecutor constructs an AgentExecutor backed by rt and contextMap.
+func NewAgentExecutor(rt *app.Runtime, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
+	toolsByName, tools := executorTools(rt)
 	return &AgentExecutor{
 		runtime:      rt,
 		toolsByName:  toolsByName,
-		tools:        tool.SortedListFromMap(toolsByName),
+		tools:        tools,
 		instructions: append(slices.Clone(rt.Instructions), a2aSystemInstruction),
 		outputModes:  parseOutputModes(outputModes),
 		contextMap:   contextMap,
-		active:       make(map[a2a.TaskID]*activeRun),
+		active:       make(map[a2a.TaskID]*context.CancelFunc),
 	}
 }
 
@@ -102,7 +104,7 @@ func (e *AgentExecutor) executeTurn(
 	yield func(a2a.Event, error) bool,
 ) {
 	runCtx, cancel := context.WithCancel(ctx)
-	run := &activeRun{cancel: cancel}
+	run := new(cancel)
 	e.registerRun(execCtx.TaskID, run)
 	defer func() {
 		cancel()
@@ -160,7 +162,7 @@ func (e *AgentExecutor) executeTurn(
 		yield:           yield,
 	}
 
-	lastErr, stopped := consumeEventStream(runCtx, cancel, eventStream, execCtx, sink, yield)
+	lastErr, stopped := consumeEventStream(runCtx, cancel, eventStream, sink)
 	if stopped || runCtx.Err() != nil {
 		return
 	}
@@ -194,22 +196,22 @@ func consumeEventStream(
 	runCtx context.Context,
 	cancel context.CancelFunc,
 	eventStream <-chan models.Event,
-	execCtx *a2asrv.ExecutorContext,
 	sink *artifactSink,
-	yield func(a2a.Event, error) bool,
 ) (lastErr string, stopped bool) {
-	drainRemaining := func() {
+	defer func() {
+		if !stopped {
+			return
+		}
 		cancel()
 		// Drain synchronously so core.GenerateStream finishes persisting and
 		// exits before the per-context lock is released.
 		for range eventStream {
 		}
-	}
+	}()
 
 	var inSummary bool
 	for rawEv := range eventStream {
 		if runCtx.Err() != nil {
-			drainRemaining()
 			return "", true
 		}
 		switch ev := rawEv.(type) {
@@ -225,15 +227,13 @@ func consumeEventStream(
 				continue
 			}
 			if !sink.writeText(ev.Text) {
-				drainRemaining()
 				return "", true
 			}
 		case *models.ToolCalls:
 			inSummary = false
 			// Emit a lightweight working heartbeat (nil message avoids polluting
 			// task.History) to keep long tool loops alive under inactivity timeouts.
-			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
-				drainRemaining()
+			if !sink.yield(a2a.NewStatusUpdateEvent(sink.execCtx, a2a.TaskStateWorking, nil), nil) {
 				return "", true
 			}
 		case *models.OutputErr:
@@ -282,7 +282,7 @@ func (a *artifactSink) flushFinal() bool {
 	if a.fullText.Len() == 0 {
 		return true
 	}
-	return emitJSONArtifact(a.execCtx, a.fullText.String(), a.yield)
+	return a.emitJSON()
 }
 
 func (a *artifactSink) emitTextChunk(chunk string, last bool) bool {
@@ -290,6 +290,23 @@ func (a *artifactSink) emitTextChunk(chunk string, last bool) bool {
 		Content:   a2a.Text(chunk),
 		MediaType: a.outputMediaType,
 	}
+	return a.emitArtifactPart(part, last)
+}
+
+func (a *artifactSink) emitJSON() bool {
+	text := a.fullText.String()
+	var payload any
+	if trimmed := strings.TrimSpace(text); trimmed == "" || json.Unmarshal([]byte(trimmed), &payload) != nil {
+		payload = map[string]any{"text": text}
+	}
+	part := &a2a.Part{
+		Content:   a2a.Data{Value: payload},
+		MediaType: jsonOutputMimeType,
+	}
+	return a.emitArtifactPart(part, true)
+}
+
+func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
 	var ev *a2a.TaskArtifactUpdateEvent
 	if a.artifactID == "" {
 		ev = a2a.NewArtifactEvent(a.execCtx, part)
@@ -345,16 +362,16 @@ func (e *AgentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContex
 	}
 }
 
-func (e *AgentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) {
+func (e *AgentExecutor) registerRun(taskID a2a.TaskID, run *context.CancelFunc) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.active[taskID] = run
 }
 
-func (e *AgentExecutor) unregisterRun(taskID a2a.TaskID, run *activeRun) {
+func (e *AgentExecutor) unregisterRun(taskID a2a.TaskID, run *context.CancelFunc) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if cur, ok := e.active[taskID]; ok && cur == run {
+	if e.active[taskID] == run {
 		delete(e.active, taskID)
 	}
 }
@@ -364,6 +381,6 @@ func (e *AgentExecutor) cancelRun(taskID a2a.TaskID) {
 	run := e.active[taskID]
 	e.mu.Unlock()
 	if run != nil {
-		run.cancel()
+		(*run)()
 	}
 }

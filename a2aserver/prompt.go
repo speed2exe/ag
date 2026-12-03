@@ -66,22 +66,6 @@ func mediaTypeMatches(pattern, candidate string) bool {
 	return false
 }
 
-func emitJSONArtifact(execCtx *a2asrv.ExecutorContext, text string, yield func(a2a.Event, error) bool) bool {
-	var payload any
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || json.Unmarshal([]byte(trimmed), &payload) != nil {
-		payload = map[string]any{"text": text}
-	}
-	part := &a2a.Part{
-		Content:   a2a.Data{Value: payload},
-		MediaType: jsonOutputMimeType,
-	}
-	ev := a2a.NewArtifactEvent(execCtx, part)
-	ev.Artifact.Name = defaultArtifactName
-	ev.LastChunk = true
-	return yield(ev, nil)
-}
-
 func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
 	var sections []string
 
@@ -97,21 +81,23 @@ func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
 		sections = append(sections, msgText)
 	}
 
-	if len(execCtx.Message.Metadata) > 0 {
-		if bs, err := json.Marshal(execCtx.Message.Metadata); err == nil {
-			sections = append(sections, "[Message Metadata]\n"+string(bs))
-		}
-	}
-	if len(execCtx.Metadata) > 0 {
-		if bs, err := json.Marshal(execCtx.Metadata); err == nil {
-			sections = append(sections, "[Request Metadata]\n"+string(bs))
-		}
-	}
+	sections = appendMetadataSection(sections, "Message Metadata", execCtx.Message.Metadata)
+	sections = appendMetadataSection(sections, "Request Metadata", execCtx.Metadata)
 
 	if len(sections) == 0 {
 		return "", fmt.Errorf("message contains no usable content: %w", a2a.ErrInvalidParams)
 	}
 	return strings.Join(sections, "\n\n"), nil
+}
+
+func appendMetadataSection(sections []string, title string, metadata map[string]any) []string {
+	if len(metadata) == 0 {
+		return sections
+	}
+	if bs, err := json.Marshal(metadata); err == nil {
+		return append(sections, "["+title+"]\n"+string(bs))
+	}
+	return sections
 }
 
 func formatMessageParts(parts a2a.ContentParts) (string, error) {

@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+type cliVal struct {
+	raw    string
+	hasVal bool
+}
+
 type flagDef struct {
 	name       string
 	short      string
@@ -25,29 +30,46 @@ func (f flagDef) withShort(short string) flagDef {
 	return f
 }
 
+func (f flagDef) asRequired() flagDef {
+	f.required = true
+	return f
+}
+
 func (f flagDef) envName() string {
 	return "AG_" + strings.ToUpper(strings.ReplaceAll(f.name, "-", "_"))
 }
 
-func (f flagDef) applyCLI(values []*string) error {
+func (f flagDef) applyCLI(values []cliVal) error {
 	if f.isSlice {
-		parts := make([]string, len(values))
-		for i, v := range values {
-			if v == nil {
+		for _, v := range values {
+			if !v.hasVal {
 				return errMissingFlagValue
 			}
-			parts[i] = *v
 		}
-		return f.parse(strings.Join(parts, ","))
+		if !f.additive {
+			// Replace mode: build combined slice once so multiple CLI flags accumulate
+			// while still replacing any default/env slice.
+			parts := make([]string, len(values))
+			for i, v := range values {
+				parts[i] = v.raw
+			}
+			return f.parse(strings.Join(parts, ","))
+		}
+		for _, v := range values {
+			if err := f.parse(v.raw); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	val := values[len(values)-1]
-	if val == nil {
+	if !val.hasVal {
 		if f.isBool {
 			return f.parse("true")
 		}
 		return errMissingFlagValue
 	}
-	return f.parse(*val)
+	return f.parse(val.raw)
 }
 
 func (s *Settings) flagDefsForMode(mode Mode) []flagDef {
@@ -85,17 +107,16 @@ func (s *Settings) commonFlagDefs() []flagDef {
 			"Maximum number of messages to keep before the last user prompt, older messages will be summarized and replaced with a summary message"),
 		intFlag(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt",
 			"Maximum number of agent loop steps after the last user prompt before forcing a progress checkpoint summary (<= 0 disables automatic checkpointing)"),
-		valueFlag("llm-provider",
-			"LLM provider to use, e.g. 'anthropic', 'openai', or 'gemini'", "", true,
-			func(v string) error {
-				switch LlmProvider(v) {
+		parsedFlag(&s.LlmProvider, "llm-provider",
+			"LLM provider to use, e.g. 'anthropic', 'openai', or 'gemini'", "",
+			func(v string) (LlmProvider, error) {
+				switch p := LlmProvider(v); p {
 				case LlmProviderAnthropic, LlmProviderOpenAI, LlmProviderGemini:
-					s.LlmProvider = LlmProvider(v)
-					return nil
+					return p, nil
 				default:
-					return fmt.Errorf("unsupported llm provider: %s", v)
+					return "", fmt.Errorf("unsupported llm provider: %s", v)
 				}
-			}),
+			}).asRequired(),
 		strFlag(&s.AnthropicBaseUrl, "anthropic-base-url", "Anthropic API base URL"),
 		strFlag(&s.AnthropicModel, "anthropic-model", "Anthropic model name, e.g. glm-5"),
 		strFlag(&s.OpenAIBaseURL, "openai-base-url", "OpenAI-compatible API base URL"),
@@ -177,32 +198,28 @@ func (s *Settings) a2aServerFlagDefs() []flagDef {
 
 var errMissingFlagValue = errors.New("expected value for flag but got none")
 
-func valueFlag(name, desc, defDisplay string, required bool, parse func(string) error) flagDef {
+func parsedFlag[T any](dst *T, name, desc, defDisplay string, parse func(string) (T, error)) flagDef {
 	return flagDef{
 		name:       name,
 		desc:       desc,
 		defDisplay: defDisplay,
-		required:   required,
-		parse:      parse,
+		parse: func(v string) error {
+			parsed, err := parse(v)
+			if err != nil {
+				return err
+			}
+			*dst = parsed
+			return nil
+		},
 	}
 }
 
 func strFlag(dst *string, name, desc string) flagDef {
-	return valueFlag(name, desc, *dst, false, func(v string) error {
-		*dst = v
-		return nil
-	})
+	return parsedFlag(dst, name, desc, *dst, func(v string) (string, error) { return v, nil })
 }
 
 func intFlag(dst *int, name, desc string) flagDef {
-	return valueFlag(name, desc, strconv.Itoa(*dst), false, func(v string) error {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return err
-		}
-		*dst = n
-		return nil
-	})
+	return parsedFlag(dst, name, desc, strconv.Itoa(*dst), strconv.Atoi)
 }
 
 func durationFlag(dst *time.Duration, name, desc string) flagDef {
@@ -210,31 +227,13 @@ func durationFlag(dst *time.Duration, name, desc string) flagDef {
 	if *dst != 0 {
 		def = dst.String()
 	}
-	return valueFlag(name, desc, def, false, func(v string) error {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			return err
-		}
-		*dst = d
-		return nil
-	})
+	return parsedFlag(dst, name, desc, def, time.ParseDuration)
 }
 
 func boolFlag(dst *bool, name, desc string) flagDef {
-	return flagDef{
-		name:       name,
-		desc:       desc,
-		defDisplay: strconv.FormatBool(*dst),
-		isBool:     true,
-		parse: func(v string) error {
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return err
-			}
-			*dst = b
-			return nil
-		},
-	}
+	f := parsedFlag(dst, name, desc, strconv.FormatBool(*dst), strconv.ParseBool)
+	f.isBool = true
+	return f
 }
 
 // sliceFlag parses comma-separated values from env and CLI flags. When replace

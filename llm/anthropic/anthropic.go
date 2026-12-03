@@ -7,7 +7,6 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
@@ -165,14 +164,7 @@ func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			for _, tc := range items {
 				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
-				resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
-					OfToolResult: &anthropic.ToolResultBlockParam{
-						ToolUseID: tc.CallId,
-						Content: []anthropic.ToolResultBlockParamContentUnion{
-							{OfText: &anthropic.TextBlockParam{Text: tc.Result}},
-						},
-					},
-				})
+				resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
 			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
@@ -184,21 +176,14 @@ func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 func toAnthropicTools(tools []*tool.Tool) []anthropic.ToolUnionParam {
 	toolParams := make([]anthropic.ToolUnionParam, len(tools))
 	for i, t := range tools {
-		var inputSchema anthropic.ToolInputSchemaParam
-		if err := inputSchema.UnmarshalJSON(t.InputSchema); err != nil {
-			panic(fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err))
+		tp := &anthropic.ToolParam{
+			InputSchema: provider.UnmarshalToolSchema[anthropic.ToolInputSchemaParam](t),
+			Name:        t.Name,
 		}
-		var desc param.Opt[string]
 		if t.Description != nil {
-			desc = param.NewOpt(*t.Description)
+			tp.Description = anthropic.String(*t.Description)
 		}
-		toolParams[i] = anthropic.ToolUnionParam{
-			OfTool: &anthropic.ToolParam{
-				InputSchema: inputSchema,
-				Name:        t.Name,
-				Description: desc,
-			},
-		}
+		toolParams[i] = anthropic.ToolUnionParam{OfTool: tp}
 	}
 	return toolParams
 }

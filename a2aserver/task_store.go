@@ -47,6 +47,11 @@ type persistedTask struct {
 	LastUpdated time.Time             `json:"lastUpdated"`
 }
 
+type pageCursor struct {
+	updated time.Time
+	id      a2a.TaskID
+}
+
 // FileTaskStoreConfig configures FileTaskStore.
 type FileTaskStoreConfig struct {
 	RequireAuth   bool                    // reject unauthenticated requests if true
@@ -110,58 +115,66 @@ func (s *FileTaskStore) resolveUser(ctx context.Context) (string, error) {
 	return userName, nil
 }
 
-// Create implements taskstore.Store.
-func (s *FileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+func (s *FileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string, *a2a.Task, error) {
 	if task == nil || task.ID == "" {
-		return taskstore.TaskVersionMissing, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
+		return "", nil, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
 	}
 	userName, err := s.resolveUser(ctx)
 	if err != nil {
-		return taskstore.TaskVersionMissing, err
+		return "", nil, err
 	}
 	taskCopy, err := deepCopyA2A(task)
 	if err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("task copy failed: %w", err)
+		return "", nil, fmt.Errorf("task copy failed: %w", err)
+	}
+	return userName, taskCopy, nil
+}
+
+func (s *FileTaskStore) persistTaskLocked(taskCopy *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
+	rec := &persistedTask{
+		Task:        taskCopy,
+		Version:     version,
+		User:        user,
+		LastUpdated: s.timeProvider(),
+	}
+	if err := writeStdJSONAtomic(s.taskFilePath(taskCopy.ID), rec); err != nil {
+		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", taskCopy.ID, err)
+	}
+	s.tasks[taskCopy.ID] = rec
+	return rec.Version, nil
+}
+
+// Create implements taskstore.Store.
+func (s *FileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+	userName, taskCopy, err := s.prepareTask(ctx, task)
+	if err != nil {
+		return taskstore.TaskVersionMissing, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, exists := s.tasks[task.ID]; exists {
+	if _, exists := s.tasks[taskCopy.ID]; exists {
 		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
 	}
-
-	rec := &persistedTask{
-		Task:        taskCopy,
-		Version:     taskstore.TaskVersion(1),
-		User:        userName,
-		LastUpdated: s.timeProvider(),
-	}
-	if err := writeStdJSONAtomic(s.taskFilePath(task.ID), rec); err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", task.ID, err)
-	}
-	s.tasks[task.ID] = rec
-	return rec.Version, nil
+	return s.persistTaskLocked(taskCopy, taskstore.TaskVersion(1), userName)
 }
 
 // Update implements taskstore.Store.
 func (s *FileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
-	if req == nil || req.Task == nil || req.Task.ID == "" {
-		return taskstore.TaskVersionMissing, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
+	var task *a2a.Task
+	if req != nil {
+		task = req.Task
 	}
-	userName, err := s.resolveUser(ctx)
+	userName, taskCopy, err := s.prepareTask(ctx, task)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
-	}
-	taskCopy, err := deepCopyA2A(req.Task)
-	if err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("task copy failed: %w", err)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	stored := s.tasks[req.Task.ID]
+	stored := s.tasks[taskCopy.ID]
 	if stored == nil || stored.User != userName {
 		// Mask ownership mismatch as ErrTaskNotFound per A2A spec §3.3.2.
 		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
@@ -169,18 +182,7 @@ func (s *FileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 	if req.PrevVersion != taskstore.TaskVersionMissing && stored.Version != req.PrevVersion {
 		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 	}
-
-	rec := &persistedTask{
-		Task:        taskCopy,
-		Version:     stored.Version + 1,
-		User:        stored.User,
-		LastUpdated: s.timeProvider(),
-	}
-	if err := writeStdJSONAtomic(s.taskFilePath(req.Task.ID), rec); err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", req.Task.ID, err)
-	}
-	s.tasks[req.Task.ID] = rec
-	return rec.Version, nil
+	return s.persistTaskLocked(taskCopy, stored.Version+1, stored.User)
 }
 
 // Get implements taskstore.Store.
@@ -219,18 +221,13 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 		return nil, err
 	}
 
-	pageSize := req.PageSize
-	if pageSize == 0 {
-		pageSize = defaultListPageSize
-	} else if pageSize < 1 || pageSize > maxListPageSize {
+	pageSize := cmp.Or(req.PageSize, defaultListPageSize)
+	if pageSize < 1 || pageSize > maxListPageSize {
 		return nil, fmt.Errorf("page size must be between 1 and %d inclusive, got %d: %w", maxListPageSize, pageSize, a2a.ErrInvalidRequest)
 	}
-	var (
-		cursorTime time.Time
-		cursorID   a2a.TaskID
-	)
+	var cursor *pageCursor
 	if req.PageToken != "" {
-		cursorTime, cursorID, err = decodePageToken(req.PageToken)
+		cursor, err = decodePageToken(req.PageToken)
 		if err != nil {
 			return nil, err
 		}
@@ -242,7 +239,7 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 		return compareTaskDesc(a.LastUpdated, a.Task.ID, b.LastUpdated, b.Task.ID)
 	})
 
-	page, nextPageToken := paginateTasks(filtered, req.PageToken != "", cursorTime, cursorID, pageSize)
+	page, nextPageToken := paginateTasks(filtered, cursor, pageSize)
 
 	result, err := projectTaskPage(page, req)
 	if err != nil {
@@ -286,11 +283,11 @@ func (s *FileTaskStore) filterTasks(userName string, req *a2a.ListTasksRequest) 
 	return filtered
 }
 
-func paginateTasks(sorted []*persistedTask, hasCursor bool, cursorTime time.Time, cursorID a2a.TaskID, pageSize int) ([]*persistedTask, string) {
+func paginateTasks(sorted []*persistedTask, cursor *pageCursor, pageSize int) ([]*persistedTask, string) {
 	page := sorted
-	if hasCursor {
-		idx, found := slices.BinarySearchFunc(sorted, struct{}{}, func(rec *persistedTask, _ struct{}) int {
-			return compareTaskDesc(rec.LastUpdated, rec.Task.ID, cursorTime, cursorID)
+	if cursor != nil {
+		idx, found := slices.BinarySearchFunc(sorted, *cursor, func(rec *persistedTask, c pageCursor) int {
+			return compareTaskDesc(rec.LastUpdated, rec.Task.ID, c.updated, c.id)
 		})
 		if found {
 			idx++
@@ -336,20 +333,20 @@ func encodePageToken(updated time.Time, taskID a2a.TaskID) string {
 	return base64.URLEncoding.EncodeToString(raw)
 }
 
-func decodePageToken(token string) (time.Time, a2a.TaskID, error) {
+func decodePageToken(token string) (*pageCursor, error) {
 	decoded, err := base64.URLEncoding.DecodeString(token)
 	if err != nil {
-		return time.Time{}, "", a2a.ErrParseError
+		return nil, a2a.ErrParseError
 	}
 	timePart, idPart, ok := strings.Cut(string(decoded), "_")
 	if !ok || idPart == "" {
-		return time.Time{}, "", a2a.ErrParseError
+		return nil, a2a.ErrParseError
 	}
 	ts, err := time.Parse(time.RFC3339Nano, timePart)
 	if err != nil {
-		return time.Time{}, "", a2a.ErrParseError
+		return nil, a2a.ErrParseError
 	}
-	return ts, a2a.TaskID(idPart), nil
+	return &pageCursor{updated: ts, id: a2a.TaskID(idPart)}, nil
 }
 
 func compareTaskDesc(aTime time.Time, aID a2a.TaskID, bTime time.Time, bID a2a.TaskID) int {

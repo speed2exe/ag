@@ -5,6 +5,7 @@ package skill
 import (
 	"cmp"
 	"encoding/json/v2"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -32,6 +33,37 @@ type Skill struct {
 	FilePath    string `json:"file_path"`   // discovered path to the SKILL.md file
 }
 
+// Sorted returns on-demand skills ordered deterministically by FilePath.
+func (s *Skills) Sorted() []*Skill {
+	if s == nil || len(s.SkillByFilePath) == 0 {
+		return nil
+	}
+	return slices.SortedFunc(maps.Values(s.SkillByFilePath), func(a, b *Skill) int {
+		return cmp.Compare(a.FilePath, b.FilePath)
+	})
+}
+
+// Subset returns a new Skills containing only the requested on-demand skill
+// paths while preserving any preloaded skills from s.
+func (s *Skills) Subset(paths []string) (*Skills, error) {
+	sub := &Skills{
+		SkillByFilePath: make(map[string]*Skill, len(paths)),
+	}
+	var parent map[string]*Skill
+	if s != nil {
+		sub.PreloadSkillByFilePath = s.PreloadSkillByFilePath
+		parent = s.SkillByFilePath
+	}
+	for _, path := range paths {
+		sk, ok := parent[path]
+		if !ok {
+			return nil, fmt.Errorf("skill %s not found", path)
+		}
+		sub.SkillByFilePath[path] = sk
+	}
+	return sub, nil
+}
+
 // BuildInstructions returns system prompt fragments for preloaded and on-demand skills.
 // Entries are sorted by FilePath to keep prompt order deterministic for prompt cache hits.
 func (s *Skills) BuildInstructions() []string {
@@ -42,10 +74,7 @@ func (s *Skills) BuildInstructions() []string {
 	for _, path := range slices.Sorted(maps.Keys(s.PreloadSkillByFilePath)) {
 		instructions = append(instructions, s.PreloadSkillByFilePath[path])
 	}
-	if len(s.SkillByFilePath) > 0 {
-		list := slices.SortedFunc(maps.Values(s.SkillByFilePath), func(a, b *Skill) int {
-			return cmp.Compare(a.FilePath, b.FilePath)
-		})
+	if list := s.Sorted(); len(list) > 0 {
 		if bs, err := json.Marshal(list, json.Deterministic(true)); err == nil {
 			instructions = append(instructions,
 				"You have access to the following skills. To activate a skill, read the respective SKILL.md.\n"+string(bs))

@@ -1,97 +1,104 @@
 package core
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/speed2exe/ag/models"
 )
 
-// toolCallExtractor collects streaming OutputFnCall and OutputFnArgs events
-// from a single model turn into a models.ToolCalls batch.
-type toolCallExtractor struct {
+// stepCollector coalesces streaming events from a single model step into:
+//   - AgentResponse and AgentReasoning messages (for both model context and recorded history),
+//   - interleaved OutputErr events (for recorded history),
+//   - a batched models.ToolCalls value, and
+//   - the latest reported input token count.
+type stepCollector struct {
+	reasoning       strings.Builder
+	text            strings.Builder
+	model           []models.Message
+	recorded        []models.Message
 	currentCallId   string
 	currentToolName string
 	currentArgs     strings.Builder
-
-	toolCalls models.ToolCalls
+	toolCalls       models.ToolCalls
+	inputTokens     int
 }
 
-func (t *toolCallExtractor) extract(event models.Event) {
+func (c *stepCollector) collect(event models.Event) {
 	switch e := event.(type) {
 	case *models.OutputFnCall:
-		t.finalize()
-		t.currentCallId = e.CallId
-		t.currentToolName = e.Name
+		c.flushOutput()
+		c.flushToolCall()
+		c.currentCallId = e.CallId
+		c.currentToolName = e.Name
 	case *models.OutputFnArgs:
-		t.currentArgs.WriteString(e.Args)
+		c.flushOutput()
+		c.currentArgs.WriteString(e.Args)
+	case *models.OutputReasoning:
+		c.flushToolCall()
+		c.flushText()
+		c.reasoning.WriteString(e.Reasoning)
+	case *models.OutputText:
+		c.flushToolCall()
+		c.flushReasoning()
+		c.text.WriteString(e.Text)
+	case *models.OutputErr:
+		c.finalize()
+		c.recorded = append(c.recorded, e)
+	case *models.TokenUsage:
+		c.finalize()
+		if e.InputTokens > 0 {
+			c.inputTokens = e.InputTokens
+		}
 	default:
-		t.finalize()
+		c.finalize()
 	}
 }
 
-func (t *toolCallExtractor) finalize() {
-	if t.currentCallId != "" && t.currentToolName != "" {
-		args := t.currentArgs.String()
-		if args == "" {
-			// Some models (e.g. GLM) emit an empty arguments string for
-			// tools that take no parameters, instead of "{}" like others do.
-			// Default to an empty JSON object so downstream JSON decoding
-			// does not fail and the call is not silently dropped.
-			args = "{}"
-		}
-		t.toolCalls.Items = append(t.toolCalls.Items, &models.ToolCall{
-			CallId: t.currentCallId,
-			Name:   t.currentToolName,
+func (c *stepCollector) finalize() {
+	c.flushOutput()
+	c.flushToolCall()
+}
+
+func (c *stepCollector) flushOutput() {
+	c.flushText()
+	c.flushReasoning()
+}
+
+func (c *stepCollector) flushText() {
+	if c.text.Len() == 0 {
+		return
+	}
+	c.recordMessage(&models.AgentResponse{Text: c.text.String()})
+	c.text.Reset()
+}
+
+func (c *stepCollector) flushReasoning() {
+	if c.reasoning.Len() == 0 {
+		return
+	}
+	c.recordMessage(&models.AgentReasoning{Reasoning: c.reasoning.String()})
+	c.reasoning.Reset()
+}
+
+func (c *stepCollector) recordMessage(msg models.Message) {
+	c.model = append(c.model, msg)
+	c.recorded = append(c.recorded, msg)
+}
+
+func (c *stepCollector) flushToolCall() {
+	if c.currentCallId != "" && c.currentToolName != "" {
+		// Some models (e.g. GLM) emit an empty arguments string for tools that
+		// take no parameters instead of "{}". Default to an empty JSON object so
+		// downstream JSON decoding does not fail and the call is not dropped.
+		args := cmp.Or(c.currentArgs.String(), "{}")
+		c.toolCalls.Items = append(c.toolCalls.Items, &models.ToolCall{
+			CallId: c.currentCallId,
+			Name:   c.currentToolName,
 			Args:   args,
 		})
 	}
-	t.currentCallId = ""
-	t.currentToolName = ""
-	t.currentArgs.Reset()
-}
-
-// outputAccumulator coalesces consecutive OutputText and OutputReasoning chunks
-// into AgentResponse and AgentReasoning messages once per step, tracking both
-// the messages passed back to the model and the full recorded history (which
-// also preserves interleaved OutputErr events).
-type outputAccumulator struct {
-	reasoning strings.Builder
-	text      strings.Builder
-	model     []models.Message
-	recorded  []models.Message
-}
-
-func (o *outputAccumulator) collect(event models.Event) {
-	switch e := event.(type) {
-	case *models.OutputReasoning:
-		if o.text.Len() > 0 {
-			o.finalize()
-		}
-		o.reasoning.WriteString(e.Reasoning)
-	case *models.OutputText:
-		if o.reasoning.Len() > 0 {
-			o.finalize()
-		}
-		o.text.WriteString(e.Text)
-	case *models.OutputErr:
-		o.finalize()
-		o.recorded = append(o.recorded, e)
-	default:
-		o.finalize()
-	}
-}
-
-func (o *outputAccumulator) finalize() {
-	if o.text.Len() > 0 {
-		msg := &models.AgentResponse{Text: o.text.String()}
-		o.model = append(o.model, msg)
-		o.recorded = append(o.recorded, msg)
-		o.text.Reset()
-	}
-	if o.reasoning.Len() > 0 {
-		msg := &models.AgentReasoning{Reasoning: o.reasoning.String()}
-		o.model = append(o.model, msg)
-		o.recorded = append(o.recorded, msg)
-		o.reasoning.Reset()
-	}
+	c.currentCallId = ""
+	c.currentToolName = ""
+	c.currentArgs.Reset()
 }

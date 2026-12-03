@@ -125,19 +125,16 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 		return nil, errors.New("no A2A agents configured")
 	}
 
-	key := strings.TrimRight(strings.TrimSpace(target), "/")
+	trimmed := strings.TrimSpace(target)
+	key := strings.TrimRight(trimmed, "/")
 	for _, a := range c.agents {
-		if strings.TrimRight(a.URL, "/") == key {
+		if strings.TrimRight(a.URL, "/") == key ||
+			slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+				return iface != nil && strings.TrimRight(iface.URL, "/") == key
+			}) {
 			return a.client, nil
 		}
-		for _, iface := range a.Card.SupportedInterfaces {
-			if iface != nil && strings.TrimRight(iface.URL, "/") == key {
-				return a.client, nil
-			}
-		}
 	}
-
-	trimmed := strings.TrimSpace(target)
 	var matched *agent
 	for _, a := range c.agents {
 		if name := strings.TrimSpace(a.Card.Name); name != "" && name == trimmed {

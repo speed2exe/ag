@@ -181,7 +181,7 @@ func parseConfigWithDefs(
 		if errors.Is(err, errHelp) {
 			return nil, errHelp
 		}
-		return nil, fmt.Errorf("error initializing settings: error parsing command-line arguments: %w", err)
+		return nil, fmt.Errorf("error parsing command-line arguments: %w", err)
 	}
 
 	for _, f := range defs {
@@ -191,19 +191,19 @@ func parseConfigWithDefs(
 		if !hasCLI || f.additive {
 			if value, ok := lookupEnv(envName); ok {
 				if err := f.parse(value); err != nil {
-					return nil, fmt.Errorf("error initializing settings: error parsing environment variable %s: %w", envName, err)
+					return nil, fmt.Errorf("error parsing environment variable %s: %w", envName, err)
 				}
 				applied = true
 			}
 		}
 		if hasCLI {
 			if err := f.applyCLI(cliValues); err != nil {
-				return nil, fmt.Errorf("error initializing settings: error parsing command-line argument --%s: %w", f.name, err)
+				return nil, fmt.Errorf("error parsing command-line argument --%s: %w", f.name, err)
 			}
 			applied = true
 		}
 		if f.required && !applied {
-			return nil, fmt.Errorf("error initializing settings: missing required setting: --%s or environment variable %s", f.name, envName)
+			return nil, fmt.Errorf("missing required setting: --%s or environment variable %s", f.name, envName)
 		}
 	}
 
@@ -211,13 +211,13 @@ func parseConfigWithDefs(
 		if !stdinIsTerm && stdin != nil {
 			bs, err := io.ReadAll(stdin)
 			if err != nil {
-				return nil, fmt.Errorf("error initializing settings: error reading user input from stdin: %w", err)
+				return nil, fmt.Errorf("error reading user input from stdin: %w", err)
 			}
 			p.UserInput = string(bs)
 		}
 
 		if p.SessionKey != "" && p.ContextId != "" {
-			return nil, fmt.Errorf("error initializing settings: cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+			return nil, fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 		}
 	}
 

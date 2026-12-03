@@ -27,7 +27,7 @@ func Init(path string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	closeLocked()
+	_ = closeLocked()
 	if path == "" {
 		return nil
 	}
@@ -55,7 +55,6 @@ func Close() error {
 
 func closeLocked() error {
 	enabled.Store(false)
-	logger.SetOutput(io.Discard)
 	if logFile == nil {
 		return nil
 	}

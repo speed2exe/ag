@@ -110,71 +110,12 @@ func (c *Client) GenerateStream(
 
 		var pendingThoughts []interactions.Step
 		for stream.Next() {
-			ev := stream.Value()
-			switch ev.Data.Type {
-			case interactions.InteractionSSEEventTypeStepStart:
-				fc := ev.GetDataStepStart().GetStepFunctionCall()
-				if fc == nil {
-					continue
-				}
-				if len(pendingThoughts) > 0 {
-					c.thoughts.put(fc.ID, pendingThoughts)
-					pendingThoughts = nil
-				}
-				if !emit(&models.OutputFnCall{CallId: fc.ID, Name: fc.Name}) {
-					return nil
-				}
-				if len(fc.Arguments) > 0 {
-					bs, err := json.Marshal(fc.Arguments)
-					if err != nil {
-						return fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
-					}
-					if !emit(&models.OutputFnArgs{Args: string(bs)}) {
-						return nil
-					}
-				}
-			case interactions.InteractionSSEEventTypeStepDelta:
-				delta := ev.GetDataStepDelta()
-				if delta == nil {
-					continue
-				}
-				switch delta.Delta.Type {
-				case interactions.StepDeltaDataTypeText:
-					if td := delta.GetDeltaText(); td != nil && !emit(&models.OutputText{Text: td.Text}) {
-						return nil
-					}
-				case interactions.StepDeltaDataTypeThoughtSummary:
-					if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil {
-						if !emit(&models.OutputReasoning{Reasoning: thought.Text}) {
-							return nil
-						}
-					}
-				case interactions.StepDeltaDataTypeThoughtSignature:
-					if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
-						pendingThoughts = append(pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
-					}
-				case interactions.StepDeltaDataTypeArgumentsDelta:
-					if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
-						if !emit(&models.OutputFnArgs{Args: args}) {
-							return nil
-						}
-					}
-				}
-			case interactions.InteractionSSEEventTypeInteractionCompleted:
-				if u := ev.GetDataInteractionCompleted().GetInteraction().Usage; u != nil {
-					if !emit(&models.TokenUsage{
-						InputTokens:           deref(u.TotalInputTokens),
-						InputTokensCached:     deref(u.TotalCachedTokens),
-						OutputTokens:          deref(u.TotalOutputTokens),
-						OutputTokensReasoning: deref(u.TotalThoughtTokens),
-					}) {
-						return nil
-					}
-				}
-			case interactions.InteractionSSEEventTypeError:
-				errObj := ev.GetDataError().GetError()
-				msg := cmp.Or(deref(errObj.GetMessage()), deref(errObj.GetCode()), "unknown error")
-				return fmt.Errorf("interaction error: %s", msg)
+			ok, err := c.handleSSEEvent(stream.Value(), emit, &pendingThoughts)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
 			}
 		}
 
@@ -185,11 +126,85 @@ func (c *Client) GenerateStream(
 	})
 }
 
+func (c *Client) handleSSEEvent(
+	ev *interactions.InteractionSSEStreamEvent,
+	emit func(models.Event) bool,
+	pendingThoughts *[]interactions.Step,
+) (bool, error) {
+	var out models.Event
+	switch ev.Data.Type {
+	case interactions.InteractionSSEEventTypeStepStart:
+		fc := ev.GetDataStepStart().GetStepFunctionCall()
+		if fc == nil {
+			return true, nil
+		}
+		if len(*pendingThoughts) > 0 {
+			c.thoughts.put(fc.ID, *pendingThoughts)
+			*pendingThoughts = nil
+		}
+		if !emit(&models.OutputFnCall{CallId: fc.ID, Name: fc.Name}) {
+			return false, nil
+		}
+		if len(fc.Arguments) > 0 {
+			bs, err := json.Marshal(fc.Arguments)
+			if err != nil {
+				return false, fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
+			}
+			out = &models.OutputFnArgs{Args: string(bs)}
+		}
+	case interactions.InteractionSSEEventTypeStepDelta:
+		out = translateStepDelta(ev.GetDataStepDelta(), pendingThoughts)
+	case interactions.InteractionSSEEventTypeInteractionCompleted:
+		if u := ev.GetDataInteractionCompleted().GetInteraction().Usage; u != nil {
+			out = &models.TokenUsage{
+				InputTokens:           deref(u.TotalInputTokens),
+				InputTokensCached:     deref(u.TotalCachedTokens),
+				OutputTokens:          deref(u.TotalOutputTokens),
+				OutputTokensReasoning: deref(u.TotalThoughtTokens),
+			}
+		}
+	case interactions.InteractionSSEEventTypeError:
+		errObj := ev.GetDataError().GetError()
+		msg := cmp.Or(deref(errObj.GetMessage()), deref(errObj.GetCode()), "unknown error")
+		return false, fmt.Errorf("interaction error: %s", msg)
+	}
+	if out != nil && !emit(out) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func translateStepDelta(delta *interactions.StepDelta, pendingThoughts *[]interactions.Step) models.Event {
+	if delta == nil {
+		return nil
+	}
+	switch delta.Delta.Type {
+	case interactions.StepDeltaDataTypeText:
+		if td := delta.GetDeltaText(); td != nil {
+			return &models.OutputText{Text: td.Text}
+		}
+	case interactions.StepDeltaDataTypeThoughtSummary:
+		if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil {
+			return &models.OutputReasoning{Reasoning: thought.Text}
+		}
+	case interactions.StepDeltaDataTypeThoughtSignature:
+		if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
+			*pendingThoughts = append(*pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
+		}
+	case interactions.StepDeltaDataTypeArgumentsDelta:
+		if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
+			return &models.OutputFnArgs{Args: args}
+		}
+	}
+	return nil
+}
+
 func textContent(text string) []interactions.Content {
 	return []interactions.Content{interactions.NewContent(interactions.TextContent{Text: text})}
 }
 
-func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) {
+func (c *Client) toSteps(messages []models.Message) []interactions.Step {
+	steps := make([]interactions.Step, 0, len(messages))
 	provider.WalkMessages("Gemini", messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
@@ -221,12 +236,13 @@ func (c *Client) toSteps(messages []models.Message) (steps []interactions.Step) 
 	return steps
 }
 
-func toTools(tools []*tool.Tool) (res []interactions.Tool) {
+func toTools(tools []*tool.Tool) []interactions.Tool {
+	res := make([]interactions.Tool, 0, len(tools))
 	for _, t := range tools {
 		res = append(res, interactions.NewTool(interactions.Function{
 			Name:        new(t.Name),
 			Description: t.Description,
-			Parameters:  provider.ParseToolSchemaMap(t),
+			Parameters:  provider.UnmarshalToolSchema[map[string]any](t),
 		}))
 	}
 	return res

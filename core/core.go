@@ -6,13 +6,11 @@ package core
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
@@ -28,13 +26,29 @@ const toolCancelGrace = 2 * time.Second
 func newContextID() string {
 	var suffix [4]byte
 	_, _ = rand.Read(suffix[:])
-	return time.Now().Format(time.RFC3339Nano) + "-" + hex.EncodeToString(suffix[:])
+	return fmt.Sprintf("%s-%x", time.Now().Format(time.RFC3339Nano), suffix)
 }
 
 func warnAndPrint(p *printer.Printer, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	log.Warnf("%s", msg)
 	p.Print(printer.ColorRed, msg, "\n", printer.Reset)
+}
+
+func appendMessage(messages []models.Message, msg models.Message) []models.Message {
+	out := make([]models.Message, len(messages)+1)
+	copy(out, messages)
+	out[len(messages)] = msg
+	return out
+}
+
+type turnRunner struct {
+	st           *state.State
+	model        llm.Model
+	tools        []*tool.Tool
+	instructions []string
+	events       chan<- models.Event
+	compactReq   *compactRequest
 }
 
 // GenerateStream runs a full agentic user turn against model with tools and
@@ -82,28 +96,18 @@ func GenerateStream(
 			}
 		}()
 
-		if maxMsgs := st.Settings.MaxMessagesBeforeUserPrompt; maxMsgs > 0 && len(messages) > maxMsgs {
-			summary, err := summarizeMessagesWithPrompt(ctx, model, tools, instructions, messages,
-				consts.SummarizerBeforeLastUserPrompt,
-				"Summarizing messages before last user prompt to reduce context length...",
-				"Finished summarizing messages.",
-				events)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				warnAndPrint(st.Printer, "failed to summarize messages: %v", err)
-				// Only take the last MaxMessagesBeforeUserPrompt messages as context,
-				// aligned to a user turn so providers do not reject a leading tool/model turn.
-				// Recorded history and model messages mutate separately, so clone each.
-				trimmed := dropLeadingNonUserMessages(messages[len(messages)-maxMsgs:])
-				recorded = slices.Clone(trimmed)
-				messages = slices.Clone(trimmed)
-			} else {
-				recorded = []models.Message{summary}
-				// Keep the last message after the summary so a pending assistant question is not lost.
-				messages = []models.Message{summary, messages[len(messages)-1]}
-			}
+		runner := &turnRunner{
+			st:           st,
+			model:        model,
+			tools:        tools,
+			instructions: instructions,
+			events:       events,
+			compactReq:   &compactRequest{},
+		}
+
+		var ok bool
+		if messages, recorded, ok = runner.maybeSummarizeBeforeUserPrompt(ctx, messages, recorded); !ok {
+			return
 		}
 
 		// Add current user prompt.
@@ -111,7 +115,7 @@ func GenerateStream(
 		messages = append(messages, userPrompt)
 
 		events <- &models.Spin{}
-		runToolLoop(ctx, model, tools, instructions, messages, events, &recorded)
+		runner.runToolLoop(ctx, messages, &recorded)
 	}()
 
 	return newCtxId, events
@@ -119,25 +123,18 @@ func GenerateStream(
 
 // runToolLoop executes repeated LLM calls and tool invocations until the model
 // produces a turn with no tool calls or ctx is cancelled.
-func runToolLoop(
-	ctx context.Context,
-	model llm.Model,
-	tools []*tool.Tool,
-	instructions []string,
-	messages []models.Message,
-	events chan<- models.Event,
-	recorded *[]models.Message,
-) {
-	st := state.GetState(ctx)
-	compactReq := &compactRequest{}
-	ctx = context.WithValue(ctx, compactRequestKey{}, compactReq)
+func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message, recorded *[]models.Message) {
+	if r.compactReq == nil {
+		r.compactReq = &compactRequest{}
+	}
+	ctx = context.WithValue(ctx, compactRequestKey{}, r.compactReq)
 
-	toolsByName := make(map[string]*tool.Tool, len(tools))
-	for _, t := range tools {
+	toolsByName := make(map[string]*tool.Tool, len(r.tools))
+	for _, t := range r.tools {
 		toolsByName[t.Name] = t
 	}
 
-	maxSteps := st.Settings.MaxStepsAfterUserPrompt
+	maxSteps := r.st.Settings.MaxStepsAfterUserPrompt
 	step := 0
 	lastInputTokens := 0
 	for {
@@ -146,7 +143,7 @@ func runToolLoop(
 		}
 
 		var compacted, ok bool
-		if messages, compacted, ok = maybeCompactMessages(ctx, st, model, tools, instructions, compactReq, messages, step, events); !ok {
+		if messages, compacted, ok = r.maybeCompactMessages(ctx, messages, step); !ok {
 			return
 		}
 		if compacted {
@@ -157,27 +154,24 @@ func runToolLoop(
 
 		step++
 		callMessages := appendStepReminder(messages, step, maxSteps, lastInputTokens, time.Now())
-		var extractor toolCallExtractor
-		var output outputAccumulator
-		for ev := range model.GenerateStream(ctx, instructions, tools, callMessages) {
-			events <- ev
-			extractor.extract(ev)
-			output.collect(ev)
-			if u, ok := ev.(*models.TokenUsage); ok && u.InputTokens > 0 {
-				lastInputTokens = u.InputTokens
-			}
+		var collector stepCollector
+		for ev := range r.model.GenerateStream(ctx, r.instructions, r.tools, callMessages) {
+			r.events <- ev
+			collector.collect(ev)
 		}
+		collector.finalize()
 
-		output.finalize()
-		*recorded = append(*recorded, output.recorded...)
-		messages = append(messages, output.model...)
+		if collector.inputTokens > 0 {
+			lastInputTokens = collector.inputTokens
+		}
+		*recorded = append(*recorded, collector.recorded...)
+		messages = append(messages, collector.model...)
 
-		extractor.finalize()
-		if len(extractor.toolCalls.Items) == 0 {
+		if len(collector.toolCalls.Items) == 0 {
 			return
 		}
 
-		for _, toolCall := range extractor.toolCalls.Items {
+		for _, toolCall := range collector.toolCalls.Items {
 			if ctx.Err() != nil {
 				return
 			}
@@ -187,8 +181,8 @@ func runToolLoop(
 			return
 		}
 
-		toolCalls := &extractor.toolCalls
-		events <- toolCalls
+		toolCalls := &collector.toolCalls
+		r.events <- toolCalls
 		*recorded = append(*recorded, toolCalls)
 		messages = append(messages, toolCalls)
 	}
@@ -199,10 +193,9 @@ func runToolLoop(
 // approximate context size, step, and checkpoint budget without mutating the
 // cached prompt prefix or persisted conversation history.
 func appendStepReminder(messages []models.Message, step, maxSteps, contextTokens int, now time.Time) []models.Message {
-	out := make([]models.Message, len(messages)+1)
-	copy(out, messages)
-	out[len(messages)] = &models.SystemReminder{Text: formatStepReminder(step, maxSteps, contextTokens, now)}
-	return out
+	return appendMessage(messages, &models.SystemReminder{
+		Text: formatStepReminder(step, maxSteps, contextTokens, now),
+	})
 }
 
 // compactReminderThreshold is the remaining-step count at or below which the
@@ -273,11 +266,9 @@ func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc 
 	case <-ctx.Done():
 		// Give cooperative tools (e.g. bash, subagents) a short window to finish
 		// unwinding before detaching so shared resources like Printer stay consistent.
-		timer := time.NewTimer(toolCancelGrace)
-		defer timer.Stop()
 		select {
 		case <-done:
-		case <-timer.C:
+		case <-time.After(toolCancelGrace):
 		}
 		return fmt.Sprintf("failed to call tool %s: tool call cancelled: %v", tc.Name, ctx.Err())
 	case <-done:

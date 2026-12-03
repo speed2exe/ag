@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/speed2exe/ag/agentsmd"
-	"github.com/speed2exe/ag/consts"
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/printer"
@@ -43,28 +43,48 @@ type Runtime struct {
 // Init initializes logging, LLM client, skills, outbound A2A clients, tools,
 // context store, and instructions, returning a Runtime and a context carrying state.State.
 func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (*Runtime, context.Context, error) {
+	var (
+		ok bool
+		st *store.Store
+	)
+	defer func() {
+		if ok {
+			return
+		}
+		if st != nil {
+			_ = st.Close()
+		}
+		_ = log.Close()
+	}()
+
 	if settings.LoggingEnabled {
 		if err := log.Init(settings.LogFilePath); err != nil {
 			return nil, ctx, fmt.Errorf("failed to initialize log: %w", err)
 		}
 	}
 
-	st, err := store.Open(settings.DBPath)
+	var err error
+	st, err = store.Open(settings.DBPath)
 	if err != nil {
-		_ = log.Close()
 		return nil, ctx, fmt.Errorf("failed to initialize sqlite store: %w", err)
 	}
 
 	model, err := llm.New(settings)
 	if err != nil {
-		_ = st.Close()
-		_ = log.Close()
 		return nil, ctx, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
-	skills := skill.New(settings, p.Log)
-	a2aClients := a2a.New(ctx, p.Log, settings.A2aUrls)
-	mcpClients := mcp.New(ctx, p.Log, settings.McpConfPaths)
+	var (
+		skills     *skill.Skills
+		a2aClients *a2a.Clients
+		mcpClients *mcp.Clients
+		initWg     sync.WaitGroup
+	)
+	initWg.Go(func() { skills = skill.New(settings, p.Log) })
+	initWg.Go(func() { a2aClients = a2a.New(ctx, p.Log, settings.A2aUrls) })
+	initWg.Go(func() { mcpClients = mcp.New(ctx, p.Log, settings.McpConfPaths) })
+	initWg.Wait()
+
 	toolsByName := BuildTools(p, mcpClients, a2aClients)
 
 	rt := &Runtime{
@@ -82,8 +102,8 @@ func Init(ctx context.Context, p *printer.Printer, settings *setting.Settings) (
 		RemoveOldContexts(st, settings.ContextTtl)
 	})
 
-	ctx = state.WithState(ctx, rt.NewState(p))
-	return rt, ctx, nil
+	ok = true
+	return rt, state.WithState(ctx, rt.NewState(p)), nil
 }
 
 // NewState constructs a *state.State backed by this Runtime and the given Printer.
@@ -125,12 +145,7 @@ func (r *Runtime) Close() {
 // BuildTools registers all built-in tools alongside configured MCP and A2A tools.
 // Duplicate tool names are skipped with a warning logged to p.
 func BuildTools(p *printer.Printer, mcpClients *mcp.Clients, a2aClients *a2a.Clients) map[string]*tool.Tool {
-	res := map[string]*tool.Tool{
-		consts.BashToolName:    builtin.Bash(),
-		consts.AgentToolName:   builtin.Agent(),
-		consts.LuaToolName:     builtin.Lua(),
-		consts.CompactToolName: builtin.Compact(),
-	}
+	res := make(map[string]*tool.Tool)
 	addTools := func(tools []*tool.Tool) {
 		for _, t := range tools {
 			if _, exists := res[t.Name]; exists {
@@ -140,6 +155,12 @@ func BuildTools(p *printer.Printer, mcpClients *mcp.Clients, a2aClients *a2a.Cli
 			res[t.Name] = t
 		}
 	}
+	addTools([]*tool.Tool{
+		builtin.Bash(),
+		builtin.Agent(),
+		builtin.Lua(),
+		builtin.Compact(),
+	})
 	addTools(mcpClients.Tools())
 	addTools(a2aClients.Tools())
 	return res
@@ -168,7 +189,9 @@ func loadInstructionFile(p *printer.Printer, path string) string {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		log.Warnf("load instructions from %s error: %s", path, err.Error())
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("load instructions from %s error: %v", path, err)
+		}
 		return ""
 	}
 	content := strings.TrimSpace(string(data))

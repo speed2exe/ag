@@ -2,16 +2,14 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/speed2exe/ag/consts"
-	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/state"
-	"github.com/speed2exe/ag/tool"
 )
 
 type compactRequestKey struct{}
@@ -53,32 +51,59 @@ func (r *compactRequest) take() (bool, string) {
 	return true, instructions
 }
 
+// maybeSummarizeBeforeUserPrompt summarizes prior conversation history when it
+// exceeds MaxMessagesBeforeUserPrompt, falling back to a tail trim on non-cancel
+// errors. Returns ok=false only if ctx was cancelled.
+func (r *turnRunner) maybeSummarizeBeforeUserPrompt(
+	ctx context.Context,
+	messages, recorded []models.Message,
+) ([]models.Message, []models.Message, bool) {
+	maxMsgs := r.st.Settings.MaxMessagesBeforeUserPrompt
+	if maxMsgs <= 0 || len(messages) <= maxMsgs {
+		return messages, recorded, true
+	}
+
+	summary, err := r.summarizeMessagesWithPrompt(ctx, messages,
+		consts.SummarizerBeforeLastUserPrompt,
+		"Summarizing messages before last user prompt to reduce context length...",
+		"Finished summarizing messages.")
+	if err != nil {
+		if ctx.Err() != nil {
+			return messages, recorded, false
+		}
+		warnAndPrint(r.st.Printer, "failed to summarize messages: %v", err)
+		// Only take the last MaxMessagesBeforeUserPrompt messages as context,
+		// aligned to a user turn so providers do not reject a leading tool/model turn.
+		// Recorded history and model messages mutate separately, so clone each.
+		trimmed := dropLeadingNonUserMessages(messages[len(messages)-maxMsgs:])
+		return slices.Clone(trimmed), slices.Clone(trimmed), true
+	}
+
+	// Keep the last message after the summary for the model so a pending
+	// assistant question is not lost, while recorded history starts from summary.
+	return []models.Message{summary, messages[len(messages)-1]}, []models.Message{summary}, true
+}
+
 // maybeCompactMessages compacts or checkpoints messages when requested by the
 // compact tool or when completed loop steps reach MaxStepsAfterUserPrompt.
 // It returns compacted=true if messages were replaced, and ok=false only if
 // ctx was cancelled.
-func maybeCompactMessages(
+func (r *turnRunner) maybeCompactMessages(
 	ctx context.Context,
-	st *state.State,
-	model llm.Model,
-	tools []*tool.Tool,
-	instructions []string,
-	compactReq *compactRequest,
 	messages []models.Message,
 	completedSteps int,
-	events chan<- models.Event,
 ) ([]models.Message, bool, bool) {
 	var (
 		next   []models.Message
 		err    error
 		action string
 	)
-	if requested, compactInstructions := compactReq.take(); requested {
+	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
-		next, err = compactMessages(ctx, model, tools, instructions, messages, compactInstructions, events)
-	} else if maxSteps := st.Settings.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
+		next, err = r.compactMessages(ctx, messages, compactInstructions)
+	} else if maxSteps := r.st.Settings.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
 		action = "summarize"
-		next, err = summarizeMessagesAfterUserPrompt(ctx, model, tools, instructions, messages, events)
+		next, err = r.summarizeMessagesAfterUserPrompt(ctx, messages)
 	} else {
 		return messages, false, true
 	}
@@ -87,56 +112,45 @@ func maybeCompactMessages(
 		if ctx.Err() != nil {
 			return messages, false, false
 		}
-		warnAndPrint(st.Printer, "failed to %s messages: %v", action, err)
+		warnAndPrint(r.st.Printer, "failed to %s messages: %v", action, err)
 		return messages, false, true
 	}
 
-	events <- &models.Spin{}
+	r.events <- &models.Spin{}
 	return next, true, true
 }
 
-func summarizeMessagesAfterUserPrompt(
+func (r *turnRunner) summarizeMessagesAfterUserPrompt(
 	ctx context.Context,
-	model llm.Model,
-	tools []*tool.Tool,
-	instructions []string,
 	allMessages []models.Message,
-	listener chan<- models.Event,
 ) ([]models.Message, error) {
 	idx := lastUserPromptIndex(allMessages)
 	if idx == -1 {
-		return nil, fmt.Errorf("no user prompt found in messages")
+		return nil, errors.New("no user prompt found in messages")
 	}
-	summary, err := summarizeMessagesWithPrompt(ctx, model, tools, instructions, allMessages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
 		consts.SummarizerAfterLastUserPrompt,
 		"Summarizing messages after last user prompt to reduce context length...",
-		"Finished summarizing messages.",
-		listener)
+		"Finished summarizing messages.")
 	if err != nil {
 		return nil, err
 	}
-	// Build a fresh slice rather than appending onto a subslice of allMessages.
-	return append(slices.Clone(allMessages[:idx+1]), summary), nil
+	return appendMessage(allMessages[:idx+1], summary), nil
 }
 
-func compactMessages(
+func (r *turnRunner) compactMessages(
 	ctx context.Context,
-	model llm.Model,
-	tools []*tool.Tool,
-	systemInstructions []string,
 	allMessages []models.Message,
 	compactInstructions string,
-	listener chan<- models.Event,
 ) ([]models.Message, error) {
 	prompt := consts.SummarizerCompact
 	if compactInstructions != "" {
 		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 	}
-	summary, err := summarizeMessagesWithPrompt(ctx, model, tools, systemInstructions, allMessages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
 		prompt,
 		"Compacting conversation messages...",
-		"Finished compacting messages.",
-		listener)
+		"Finished compacting messages.")
 	if err != nil {
 		return nil, err
 	}
@@ -169,17 +183,13 @@ func lastUserPromptIndex(messages []models.Message) int {
 	return -1
 }
 
-func summarizeMessagesWithPrompt(
+func (r *turnRunner) summarizeMessagesWithPrompt(
 	ctx context.Context,
-	model llm.Model,
-	tools []*tool.Tool,
-	instructions []string,
 	messages []models.Message,
 	summaryPrompt, startLog, endLog string,
-	listener chan<- models.Event,
 ) (summary *models.Summary, retErr error) {
-	listener <- &models.Log{Text: startLog, Kind: models.LogSummaryStart}
-	listener <- &models.Spin{}
+	r.events <- &models.Log{Text: startLog, Kind: models.LogSummaryStart}
+	r.events <- &models.Spin{}
 	defer func() {
 		endText := endLog
 		if retErr != nil {
@@ -189,12 +199,12 @@ func summarizeMessagesWithPrompt(
 				endText = "Failed summarizing messages."
 			}
 		}
-		listener <- &models.Log{Text: endText, Kind: models.LogSummaryEnd}
+		r.events <- &models.Log{Text: endText, Kind: models.LogSummaryEnd}
 	}()
 
 	// Pass the active instructions and tools alongside the cloned history so
 	// provider prompt caches remain warm instead of re-prefilling from scratch.
-	request := append(slices.Clone(messages), &models.UserPrompt{Text: summaryPrompt})
+	request := appendMessage(messages, &models.UserPrompt{Text: summaryPrompt})
 	sumCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -202,16 +212,16 @@ func summarizeMessagesWithPrompt(
 		sb     strings.Builder
 		sumErr error
 	)
-	for e := range model.GenerateStream(sumCtx, instructions, tools, request) {
+	for e := range r.model.GenerateStream(sumCtx, r.instructions, r.tools, request) {
 		if sumErr != nil {
 			continue
 		}
 		switch ev := e.(type) {
 		case *models.OutputText:
-			listener <- ev
+			r.events <- ev
 			sb.WriteString(ev.Text)
 		case *models.TokenUsage, *models.OutputReasoning:
-			listener <- ev
+			r.events <- ev
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
 			cancel()
@@ -224,7 +234,7 @@ func summarizeMessagesWithPrompt(
 		return nil, err
 	}
 	if strings.TrimSpace(sb.String()) == "" {
-		return nil, fmt.Errorf("summarization produced empty output")
+		return nil, errors.New("summarization produced empty output")
 	}
 	return &models.Summary{Text: sb.String()}, nil
 }

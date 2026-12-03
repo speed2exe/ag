@@ -131,30 +131,32 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 	return ifaces
 }
 
-func normalizeWildcardHost(host string) string {
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		return "127.0.0.1"
+func normalizeListenAddr(listenAddr string) (string, bool) {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", false
 	}
-	return host
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), true
 }
 
 func defaultHTTPURL(listenAddr string) string {
-	host, port, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		if strings.HasPrefix(listenAddr, "http://") || strings.HasPrefix(listenAddr, "https://") {
-			return strings.TrimRight(listenAddr, "/")
-		}
-		return "http://127.0.0.1:8080"
+	if addr, ok := normalizeListenAddr(listenAddr); ok {
+		return "http://" + addr
 	}
-	return fmt.Sprintf("http://%s", net.JoinHostPort(normalizeWildcardHost(host), port))
+	if strings.HasPrefix(listenAddr, "http://") || strings.HasPrefix(listenAddr, "https://") {
+		return strings.TrimRight(listenAddr, "/")
+	}
+	return "http://127.0.0.1:8080"
 }
 
 func defaultGRPCURL(listenAddr string) string {
-	host, port, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		return strings.TrimSpace(listenAddr)
+	if addr, ok := normalizeListenAddr(listenAddr); ok {
+		return addr
 	}
-	return net.JoinHostPort(normalizeWildcardHost(host), port)
+	return strings.TrimSpace(listenAddr)
 }
 
 func loadCardFile(path string) (*a2a.AgentCard, error) {
@@ -164,6 +166,12 @@ func loadCardFile(path string) (*a2a.AgentCard, error) {
 	}
 	parser := a2av0.NewAgentCardParser()
 	return parser(data)
+}
+
+func replaceSlice[S ~[]E, E any](dst *S, src S) {
+	if len(src) > 0 {
+		*dst = slices.Clone(src)
+	}
 }
 
 func mergeCard(dst, src *a2a.AgentCard) {
@@ -176,63 +184,37 @@ func mergeCard(dst, src *a2a.AgentCard) {
 	dst.Provider = cmp.Or(src.Provider, dst.Provider)
 	dst.IconURL = cmp.Or(src.IconURL, dst.IconURL)
 	dst.DocumentationURL = cmp.Or(src.DocumentationURL, dst.DocumentationURL)
-	if len(src.DefaultInputModes) > 0 {
-		dst.DefaultInputModes = slices.Clone(src.DefaultInputModes)
-	}
-	if len(src.DefaultOutputModes) > 0 {
-		dst.DefaultOutputModes = slices.Clone(src.DefaultOutputModes)
-	}
-	if len(src.Skills) > 0 {
-		dst.Skills = slices.Clone(src.Skills)
-	}
-	if len(src.SupportedInterfaces) > 0 {
-		dst.SupportedInterfaces = slices.Clone(src.SupportedInterfaces)
-	}
+	replaceSlice(&dst.DefaultInputModes, src.DefaultInputModes)
+	replaceSlice(&dst.DefaultOutputModes, src.DefaultOutputModes)
+	replaceSlice(&dst.Skills, src.Skills)
+	replaceSlice(&dst.SupportedInterfaces, src.SupportedInterfaces)
 	if len(src.SecuritySchemes) > 0 {
 		dst.SecuritySchemes = maps.Clone(src.SecuritySchemes)
 	}
-	if len(src.SecurityRequirements) > 0 {
-		dst.SecurityRequirements = slices.Clone(src.SecurityRequirements)
-	}
-	if len(src.Signatures) > 0 {
-		dst.Signatures = slices.Clone(src.Signatures)
-	}
-	if len(src.Capabilities.Extensions) > 0 {
-		dst.Capabilities.Extensions = slices.Clone(src.Capabilities.Extensions)
-	}
+	replaceSlice(&dst.SecurityRequirements, src.SecurityRequirements)
+	replaceSlice(&dst.Signatures, src.Signatures)
+	replaceSlice(&dst.Capabilities.Extensions, src.Capabilities.Extensions)
 }
 
 func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
-	if skills == nil || len(skills.SkillByFilePath) == 0 {
+	list := skills.Sorted()
+	if len(list) == 0 {
 		return nil
 	}
-	list := slices.Collect(maps.Values(skills.SkillByFilePath))
-	slices.SortFunc(list, func(a, b *skill.Skill) int {
-		return cmp.Compare(a.FilePath, b.FilePath)
-	})
 
-	usedIDs := make(map[string]struct{}, len(list))
+	usedIDs := make(map[string]bool, len(list))
 	out := make([]a2a.AgentSkill, 0, len(list))
 	for _, sk := range list {
 		fm, _ := sk.Frontmatter.(map[string]any)
-		name := stringFromMap(fm, "name")
-		if name == "" {
-			name = filepath.Base(filepath.Dir(sk.FilePath))
-		}
-		desc := stringFromMap(fm, "description")
-		if desc == "" {
-			desc = fmt.Sprintf("Execute the %s skill", name)
-		}
+		name := cmp.Or(stringFromMap(fm, "name"), filepath.Base(filepath.Dir(sk.FilePath)))
+		desc := cmp.Or(stringFromMap(fm, "description"), fmt.Sprintf("Execute the %s skill", name))
 
 		baseID := cmp.Or(slugify(name), "skill")
 		id := baseID
-		for suffix := 2; ; suffix++ {
-			if _, exists := usedIDs[id]; !exists {
-				break
-			}
+		for suffix := 2; usedIDs[id]; suffix++ {
 			id = fmt.Sprintf("%s-%d", baseID, suffix)
 		}
-		usedIDs[id] = struct{}{}
+		usedIDs[id] = true
 
 		tags := stringSliceFromMap(fm, "tags")
 		if cat := stringFromMap(fm, "category"); cat != "" && !slices.Contains(tags, cat) {

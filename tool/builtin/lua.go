@@ -114,19 +114,25 @@ typedef struct {
 	FILE *stderr_file;
 } ag_lua_session;
 
+static void ag_close_file(FILE **file, const char *err_msg, int *result, char **error_message) {
+	if (*file == NULL) {
+		return;
+	}
+	FILE *f = *file;
+	*file = NULL;
+	if (fclose(f) != 0 && result != NULL && *result == 0) {
+		*error_message = strdup(err_msg);
+		*result = 1;
+	}
+}
+
 static void ag_lua_close(ag_lua_session *sess) {
 	if (sess->state != NULL) {
 		lua_close(sess->state);
 		sess->state = NULL;
 	}
-	if (sess->stdout_file != NULL) {
-		fclose(sess->stdout_file);
-		sess->stdout_file = NULL;
-	}
-	if (sess->stderr_file != NULL) {
-		fclose(sess->stderr_file);
-		sess->stderr_file = NULL;
-	}
+	ag_close_file(&sess->stdout_file, NULL, NULL, NULL);
+	ag_close_file(&sess->stderr_file, NULL, NULL, NULL);
 }
 
 static int ag_lua_run(
@@ -206,22 +212,8 @@ static int ag_lua_finish(
 		lua_close(sess->state);
 		sess->state = NULL;
 	}
-	if (sess->stdout_file != NULL) {
-		FILE *f = sess->stdout_file;
-		sess->stdout_file = NULL;
-		if (fclose(f) != 0 && result == 0) {
-			*error_message = strdup("failed to close Lua stdout buffer");
-			result = 1;
-		}
-	}
-	if (sess->stderr_file != NULL) {
-		FILE *f = sess->stderr_file;
-		sess->stderr_file = NULL;
-		if (fclose(f) != 0 && result == 0) {
-			*error_message = strdup("failed to close Lua stderr buffer");
-			result = 1;
-		}
-	}
+	ag_close_file(&sess->stdout_file, "failed to close Lua stdout buffer", &result, error_message);
+	ag_close_file(&sess->stderr_file, "failed to close Lua stderr buffer", &result, error_message);
 	if (result != 0) {
 		free(*stdout_data);
 		free(*stderr_data);
@@ -250,10 +242,12 @@ import (
 const luaMaxTableDepth = 64
 
 var (
-	errLuaMaxDepth    = errors.New("Lua return values exceed maximum nesting depth")
-	errLuaNonFinite   = errors.New("Lua return values cannot contain non-finite numbers")
-	errLuaCyclicTable = errors.New("Lua return values cannot contain cyclic tables")
-	errLuaInvalidKey  = errors.New("Lua return value table keys must be strings or positive integer indices")
+	errLuaMaxDepth       = errors.New("Lua return values exceed maximum nesting depth")
+	errLuaNonFinite      = errors.New("Lua return values cannot contain non-finite numbers")
+	errLuaCyclicTable    = errors.New("Lua return values cannot contain cyclic tables")
+	errLuaInvalidKey     = errors.New("Lua return value table keys must be strings or positive integer indices")
+	errLuaMixedTable     = errors.New("Lua return value tables cannot mix object and array keys")
+	errLuaNonContigArray = errors.New("Lua return value arrays must use contiguous integer keys starting at 1")
 )
 
 // Lua returns the built-in Lua script execution tool backed by C Lua via CGo.
@@ -264,11 +258,33 @@ func Lua() *tool.Tool {
 		func(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
 			// C.CString requires NUL-free script names.
 			if strings.IndexByte(input.Name, 0) >= 0 {
-				return nil, fmt.Errorf("Lua script name contains a NUL byte")
+				return nil, errors.New("Lua script name contains a NUL byte")
 			}
 			return executeLua(ctx, input)
 		},
 	)
+}
+
+func setupLuaCancel(ctx context.Context) (*C.ag_cancel_flag, func(), error) {
+	if ctx.Done() == nil {
+		return nil, func() {}, nil
+	}
+	cancelFlag := C.ag_cancel_flag_new()
+	if cancelFlag == nil {
+		return nil, nil, errors.New("failed to allocate Lua cancellation flag")
+	}
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		C.ag_cancel_flag_set(cancelFlag)
+		close(cancelDone)
+	})
+	cleanup := func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+		C.free(unsafe.Pointer(cancelFlag))
+	}
+	return cancelFlag, cleanup, nil
 }
 
 func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
@@ -276,24 +292,11 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		return nil, err
 	}
 
-	var cancelFlag *C.ag_cancel_flag
-	if ctx.Done() != nil {
-		cancelFlag = C.ag_cancel_flag_new()
-		if cancelFlag == nil {
-			return nil, errors.New("failed to allocate Lua cancellation flag")
-		}
-		cancelDone := make(chan struct{})
-		stopCancel := context.AfterFunc(ctx, func() {
-			C.ag_cancel_flag_set(cancelFlag)
-			close(cancelDone)
-		})
-		defer func() {
-			if !stopCancel() {
-				<-cancelDone
-			}
-			C.free(unsafe.Pointer(cancelFlag))
-		}()
+	cancelFlag, cleanupCancel, err := setupLuaCancel(ctx)
+	if err != nil {
+		return nil, err
 	}
+	defer cleanupCancel()
 
 	name := C.CString(input.Name)
 	defer C.free(unsafe.Pointer(name))
@@ -349,15 +352,19 @@ func captureLuaResult(state *C.lua_State) (any, error) {
 		return nil, nil
 	}
 
+	seen := make(map[unsafe.Pointer]bool)
 	values := make([]any, resultCount)
 	for index := range values {
-		val, err := readLuaJSONValue(state, C.int(index-resultCount), make(map[unsafe.Pointer]bool), 0)
+		val, err := readLuaJSONValue(state, C.int(index-resultCount), seen, 0)
 		if err != nil {
 			return nil, err
 		}
 		values[index] = val
 	}
-	return unwrapLuaResults(values), nil
+	if len(values) == 1 {
+		return values[0], nil
+	}
+	return values, nil
 }
 
 func readLuaJSONValue(
@@ -381,64 +388,95 @@ func readLuaJSONValue(
 		text := C.lua_tolstring(state, index, &length)
 		return C.GoStringN(text, C.int(length)), nil
 	case C.LUA_TTABLE:
-		absoluteIndex := C.lua_absindex(state, index)
-		pointer := C.lua_topointer(state, absoluteIndex)
-		if seen[pointer] {
-			return nil, errLuaCyclicTable
-		}
-		seen[pointer] = true
-		defer delete(seen, pointer)
-
-		if C.lua_checkstack(state, 3) == 0 {
-			return nil, errors.New("Lua stack overflow")
-		}
-		tb := newLuaTableBuilder()
-		C.lua_pushnil(state)
-		for C.lua_next(state, absoluteIndex) != 0 {
-			switch C.lua_type(state, -2) {
-			case C.LUA_TSTRING:
-				var length C.size_t
-				key := C.lua_tolstring(state, -2, &length)
-				value, err := readLuaJSONValue(state, -1, seen, depth+1)
-				if err != nil {
-					C.ag_lua_pop(state, 2)
-					return nil, err
-				}
-				tb.addString(C.GoStringN(key, C.int(length)), value)
-			case C.LUA_TNUMBER:
-				keyNum := float64(C.ag_lua_tonumber(state, -2))
-				idx, ok := luaTableIndex(keyNum)
-				if !ok {
-					C.ag_lua_pop(state, 2)
-					return nil, errLuaInvalidKey
-				}
-				value, err := readLuaJSONValue(state, -1, seen, depth+1)
-				if err != nil {
-					C.ag_lua_pop(state, 2)
-					return nil, err
-				}
-				tb.addIndex(idx, value)
-			default:
-				C.ag_lua_pop(state, 2)
-				return nil, errLuaInvalidKey
-			}
-			C.ag_lua_pop(state, 1)
-		}
-		return tb.finalize()
+		return readLuaTable(state, index, seen, depth)
 	default:
 		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
 	}
 }
 
-func unwrapLuaResults(values []any) any {
-	switch len(values) {
-	case 0:
-		return nil
-	case 1:
-		return values[0]
-	default:
-		return values
+func readLuaTable(
+	state *C.lua_State,
+	index C.int,
+	seen map[unsafe.Pointer]bool,
+	depth int,
+) (any, error) {
+	absoluteIndex := C.lua_absindex(state, index)
+	pointer := C.lua_topointer(state, absoluteIndex)
+	if seen[pointer] {
+		return nil, errLuaCyclicTable
 	}
+	seen[pointer] = true
+	defer delete(seen, pointer)
+
+	if C.lua_checkstack(state, 3) == 0 {
+		return nil, errors.New("Lua stack overflow")
+	}
+
+	var (
+		obj map[string]any
+		arr map[int]any
+	)
+	C.lua_pushnil(state)
+	for C.lua_next(state, absoluteIndex) != 0 {
+		var (
+			strKey  string
+			idxKey  int
+			isIndex bool
+		)
+		switch C.lua_type(state, -2) {
+		case C.LUA_TSTRING:
+			var length C.size_t
+			key := C.lua_tolstring(state, -2, &length)
+			strKey = C.GoStringN(key, C.int(length))
+		case C.LUA_TNUMBER:
+			idx, ok := luaTableIndex(float64(C.ag_lua_tonumber(state, -2)))
+			if !ok {
+				C.ag_lua_pop(state, 2)
+				return nil, errLuaInvalidKey
+			}
+			idxKey, isIndex = idx, true
+		default:
+			C.ag_lua_pop(state, 2)
+			return nil, errLuaInvalidKey
+		}
+
+		value, err := readLuaJSONValue(state, -1, seen, depth+1)
+		if err != nil {
+			C.ag_lua_pop(state, 2)
+			return nil, err
+		}
+		if isIndex {
+			if arr == nil {
+				arr = make(map[int]any)
+			}
+			arr[idxKey] = value
+		} else {
+			if obj == nil {
+				obj = make(map[string]any)
+			}
+			obj[strKey] = value
+		}
+		C.ag_lua_pop(state, 1)
+	}
+
+	if len(obj) > 0 && len(arr) > 0 {
+		return nil, errLuaMixedTable
+	}
+	if len(arr) == 0 {
+		if obj == nil {
+			return map[string]any{}, nil
+		}
+		return obj, nil
+	}
+	values := make([]any, len(arr))
+	for i := range values {
+		value, ok := arr[i+1]
+		if !ok {
+			return nil, errLuaNonContigArray
+		}
+		values[i] = value
+	}
+	return values, nil
 }
 
 func validateLuaNumber(number float64) (float64, error) {
@@ -454,42 +492,4 @@ func luaTableIndex(number float64) (int, bool) {
 		return 0, false
 	}
 	return int(number), true
-}
-
-type luaTableBuilder struct {
-	object map[string]any
-	array  map[int]any
-}
-
-func newLuaTableBuilder() luaTableBuilder {
-	return luaTableBuilder{
-		object: make(map[string]any),
-		array:  make(map[int]any),
-	}
-}
-
-func (b *luaTableBuilder) addString(key string, val any) {
-	b.object[key] = val
-}
-
-func (b *luaTableBuilder) addIndex(idx int, val any) {
-	b.array[idx] = val
-}
-
-func (b *luaTableBuilder) finalize() (any, error) {
-	if len(b.object) > 0 && len(b.array) > 0 {
-		return nil, fmt.Errorf("Lua return value tables cannot mix object and array keys")
-	}
-	if len(b.array) == 0 {
-		return b.object, nil
-	}
-	values := make([]any, len(b.array))
-	for i := range values {
-		value, ok := b.array[i+1]
-		if !ok {
-			return nil, fmt.Errorf("Lua return value arrays must use contiguous integer keys starting at 1")
-		}
-		values[i] = value
-	}
-	return values, nil
 }

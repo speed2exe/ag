@@ -18,6 +18,11 @@ import (
 const maxPushConfigsPerTask = 50
 
 // FilePushConfigStore is a disk-backed implementation of push.ConfigStore.
+//
+// Concurrency invariant: per-task config maps and stored *a2a.PushConfig values
+// are immutable once published into configs (Save/Delete always copy-on-write
+// and replace the inner map wholesale), so Get and List may safely deep-copy
+// after releasing mu.RLock.
 type FilePushConfigStore struct {
 	dir     string
 	mu      sync.RWMutex
@@ -51,7 +56,7 @@ func NewFilePushConfigStore(dir string) (*FilePushConfigStore, error) {
 				taskID = cfg.TaskID
 			}
 		}
-		if taskID != "" && len(taskConfigs) > 0 {
+		if taskID != "" {
 			s.configs[taskID] = taskConfigs
 		}
 		return nil
@@ -80,11 +85,19 @@ func (s *FilePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	}
 	toSave.TaskID = taskID
 
+	if err := s.saveLocked(taskID, toSave); err != nil {
+		return nil, err
+	}
+	return deepCopyA2A(toSave)
+}
+
+func (s *FilePushConfigStore) saveLocked(taskID a2a.TaskID, toSave *a2a.PushConfig) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	configs := s.configs[taskID]
 	if _, exists := configs[toSave.ID]; !exists && len(configs) >= maxPushConfigsPerTask {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("%w: task %s already has the maximum number of push notification configs (%d)", a2a.ErrInvalidParams, taskID, maxPushConfigsPerTask)
+		return fmt.Errorf("%w: task %s already has the maximum number of push notification configs (%d)", a2a.ErrInvalidParams, taskID, maxPushConfigsPerTask)
 	}
 
 	next := maps.Clone(configs)
@@ -94,13 +107,10 @@ func (s *FilePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	next[toSave.ID] = toSave
 
 	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
+		return fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
 	}
 	s.configs[taskID] = next
-	s.mu.Unlock()
-
-	return deepCopyA2A(toSave)
+	return nil
 }
 
 // Get implements push.ConfigStore.

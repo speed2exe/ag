@@ -97,22 +97,20 @@ func New(rt *app.Runtime) (*Server, error) {
 		APIKeyHeader: s.A2aServerApiKeyHeader,
 	}
 
-	executor := NewAgentExecutor(rt, contextMap, nil)
-	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, executor.Tools(), httpBaseURL, grpcTarget, authCfg)
+	_, tools := executorTools(rt)
+	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, tools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-	// Keep executor's negotiated output modes aligned with the final card
-	// (including any --a2a-card-path override).
-	executor.outputModes = parseOutputModes(publicCard.DefaultOutputModes)
+	executor := NewAgentExecutor(rt, contextMap, publicCard.DefaultOutputModes)
 
-	reqHandler, panicHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
+	reqHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
 		return nil, err
 	}
 
 	transportOpts := []a2asrv.TransportOption{
-		a2asrv.WithTransportPanicHandler(panicHandler),
+		a2asrv.WithTransportPanicHandler(recoverPanic),
 	}
 	if s.A2aServerKeepAlive > 0 {
 		transportOpts = append(transportOpts, a2asrv.WithTransportKeepAlive(s.A2aServerKeepAlive))
@@ -144,6 +142,11 @@ func New(rt *app.Runtime) (*Server, error) {
 		grpcListener: grpcLn,
 		grpcServer:   grpcSrv,
 	}, nil
+}
+
+func recoverPanic(r any) error {
+	log.Errorf("a2aserver: recovered panic: %v\n%s", r, string(debug.Stack()))
+	return a2a.ErrInternalError
 }
 
 func initStores(dataDir string) (*FileTaskStore, *FilePushConfigStore, *ContextMapStore, error) {
@@ -185,10 +188,10 @@ func buildRequestHandler(
 	authCfg AuthConfig,
 	taskStore *FileTaskStore,
 	pushStore *FilePushConfigStore,
-) (a2asrv.RequestHandler, func(any) error, error) {
+) (a2asrv.RequestHandler, error) {
 	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(publicCard)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
+		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
 	}
 
 	interceptors := []a2asrv.CallInterceptor{
@@ -199,11 +202,6 @@ func buildRequestHandler(
 	}
 	interceptors = append(interceptors, cardEnforcer)
 
-	panicHandler := func(r any) error {
-		log.Errorf("a2aserver: recovered panic: %v\n%s", r, string(debug.Stack()))
-		return a2a.ErrInternalError
-	}
-
 	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
 		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,
 	})
@@ -213,7 +211,7 @@ func buildRequestHandler(
 		a2asrv.WithTaskStore(taskStore),
 		a2asrv.WithPushNotifications(pushStore, pushSender),
 		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
-		a2asrv.WithExecutionPanicHandler(panicHandler),
+		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
 	}
 	if extendedCard != nil {
@@ -228,7 +226,7 @@ func buildRequestHandler(
 		}))
 	}
 
-	return a2asrv.NewHandler(executor, handlerOpts...), panicHandler, nil
+	return a2asrv.NewHandler(executor, handlerOpts...), nil
 }
 
 func buildHTTPMux(
@@ -317,7 +315,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	if s.grpcServer != nil && s.grpcListener != nil {
 		wg.Go(func() {
-			if err := s.grpcServer.Serve(s.grpcListener); err != nil {
+			if err := s.grpcServer.Serve(s.grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 				errCh <- fmt.Errorf("gRPC server error: %w", err)
 				cancel()
 			}

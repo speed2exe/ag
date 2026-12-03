@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/speed2exe/ag/internal/fileutil"
 )
 
 type contextLock struct {
@@ -112,7 +114,7 @@ func (s *ContextMapStore) Set(contextID, agCtxID string) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal context map: %w", err)
 	}
-	if err := writeBytesAtomic(s.path, data); err != nil {
+	if err := fileutil.WriteAtomic(s.path, data); err != nil {
 		return err
 	}
 	s.mapping = next

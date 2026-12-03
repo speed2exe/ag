@@ -185,17 +185,20 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 		Printer:  printer.New(t.Context(), io.Discard),
 		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 10},
 	}
-	ctx := state.WithState(context.Background(), st)
+	ctx := state.WithState(t.Context(), st)
 	events := make(chan models.Event, 64)
 	var recorded []models.Message
 
-	runToolLoop(
+	runner := &turnRunner{
+		st:           st,
+		model:        model,
+		tools:        []*tool.Tool{noopTool, compactTool},
+		instructions: []string{"inst"},
+		events:       events,
+	}
+	runner.runToolLoop(
 		ctx,
-		model,
-		[]*tool.Tool{noopTool, compactTool},
-		[]string{"inst"},
 		[]models.Message{&models.UserPrompt{Text: "hello"}},
-		events,
 		&recorded,
 	)
 
@@ -238,16 +241,18 @@ func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 	}
 	events := make(chan models.Event, 16)
 
-	summary, err := summarizeMessagesWithPrompt(
-		context.Background(),
-		model,
-		tools,
-		instructions,
+	runner := &turnRunner{
+		model:        model,
+		tools:        tools,
+		instructions: instructions,
+		events:       events,
+	}
+	summary, err := runner.summarizeMessagesWithPrompt(
+		t.Context(),
 		history,
 		"summarize now",
 		"start",
 		"end",
-		events,
 	)
 	if err != nil {
 		t.Fatalf("summarizeMessagesWithPrompt returned unexpected error: %v", err)
@@ -276,16 +281,18 @@ func TestSummarizeMessagesWithPromptRejectsEmptyOutput(t *testing.T) {
 	}
 	events := make(chan models.Event, 16)
 
-	_, err := summarizeMessagesWithPrompt(
-		context.Background(),
-		model,
-		[]*tool.Tool{{Name: "bash"}},
-		[]string{"sys"},
+	runner := &turnRunner{
+		model:        model,
+		tools:        []*tool.Tool{{Name: "bash"}},
+		instructions: []string{"sys"},
+		events:       events,
+	}
+	_, err := runner.summarizeMessagesWithPrompt(
+		t.Context(),
 		[]models.Message{&models.UserPrompt{Text: "hello"}},
 		"summarize now",
 		"start",
 		"end",
-		events,
 	)
 	if err == nil {
 		t.Fatal("expected error for empty summarization output, got nil")
@@ -312,7 +319,15 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		req := &compactRequest{requested: true}
 		events := make(chan models.Event, 16)
 
-		next, compacted, ok := maybeCompactMessages(context.Background(), st, model, tools, instructions, req, history, 1, events)
+		runner := &turnRunner{
+			st:           st,
+			model:        model,
+			tools:        tools,
+			instructions: instructions,
+			events:       events,
+			compactReq:   req,
+		}
+		next, compacted, ok := runner.maybeCompactMessages(t.Context(), history, 1)
 		if !ok || !compacted {
 			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
 		}
@@ -331,7 +346,15 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		req := &compactRequest{}
 		events := make(chan models.Event, 16)
 
-		next, compacted, ok := maybeCompactMessages(context.Background(), st, model, tools, instructions, req, history, 5, events)
+		runner := &turnRunner{
+			st:           st,
+			model:        model,
+			tools:        tools,
+			instructions: instructions,
+			events:       events,
+			compactReq:   req,
+		}
+		next, compacted, ok := runner.maybeCompactMessages(t.Context(), history, 5)
 		if !ok || !compacted {
 			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
 		}

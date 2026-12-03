@@ -48,20 +48,20 @@ func JoinInstructions(instructions []string) string {
 	return strings.Join(instructions, "\n\n")
 }
 
-// ParseToolSchemaMap unmarshals a tool's JSON Schema bytes into a generic map.
+// UnmarshalToolSchema unmarshals a tool's JSON Schema bytes into T.
 // Panics if the tool's InputSchema is invalid JSON (a programmer error).
-func ParseToolSchemaMap(t *tool.Tool) map[string]any {
-	var params map[string]any
-	if err := json.Unmarshal(t.InputSchema, &params); err != nil {
+func UnmarshalToolSchema[T any](t *tool.Tool) T {
+	var schema T
+	if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
 		panic(fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err))
 	}
-	return params
+	return schema
 }
 
 // ParseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil
 // map suitable for provider APIs that require a JSON object input.
 func ParseToolArgsMap(raw string) map[string]any {
-	args := map[string]any{}
+	var args map[string]any
 	if raw != "" {
 		_ = json.Unmarshal([]byte(raw), &args)
 	}
@@ -89,7 +89,7 @@ type MessageHandler struct {
 //   - deduplicates repeated non-empty ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
-	seenCallIds := make(map[string]struct{})
+	seenCallIds := make(map[string]bool)
 	seenUser := false
 	for _, msg := range messages {
 		switch m := msg.(type) {
@@ -110,32 +110,32 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			}
 		case *models.AgentReasoning:
 			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
-		case *models.AgentResponse:
+		case *models.AgentResponse, *models.OutputErr, *models.ToolCalls:
 			if h.RequireLeadingUser && !seenUser {
 				continue
 			}
-			h.Assistant(m.Text)
-		case *models.OutputErr:
-			if h.RequireLeadingUser && !seenUser {
-				continue
-			}
-			h.Assistant(m.Err)
-		case *models.ToolCalls:
-			if (h.RequireLeadingUser && !seenUser) || len(m.Items) == 0 {
-				continue
-			}
-			items := make([]*models.ToolCall, 0, len(m.Items))
-			for _, tc := range m.Items {
-				if tc.CallId != "" {
-					if _, seen := seenCallIds[tc.CallId]; seen {
-						continue
-					}
-					seenCallIds[tc.CallId] = struct{}{}
+			switch m := m.(type) {
+			case *models.AgentResponse:
+				h.Assistant(m.Text)
+			case *models.OutputErr:
+				h.Assistant(m.Err)
+			case *models.ToolCalls:
+				if len(m.Items) == 0 {
+					continue
 				}
-				items = append(items, tc)
-			}
-			if len(items) > 0 {
-				h.ToolCalls(items)
+				items := make([]*models.ToolCall, 0, len(m.Items))
+				for _, tc := range m.Items {
+					if tc.CallId != "" {
+						if seenCallIds[tc.CallId] {
+							continue
+						}
+						seenCallIds[tc.CallId] = true
+					}
+					items = append(items, tc)
+				}
+				if len(items) > 0 {
+					h.ToolCalls(items)
+				}
 			}
 		default:
 			panic(fmt.Sprintf("unsupported message type: %T", msg))

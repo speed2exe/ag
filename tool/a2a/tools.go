@@ -65,7 +65,7 @@ func (c *Clients) Tools() []*tool.Tool {
 		return nil
 	}
 	return []*tool.Tool{
-		newTool(c, ToolPrefix+"send_message",
+		newTool(c, "send_message",
 			"Send a message to an A2A agent (non-streaming). Creates a new task, continues an existing task when taskId is set, or returns a direct message response.",
 			func(ctx context.Context, client *a2aclient.Client, in *sendMessageInput) (*a2acore.StreamResponse, error) {
 				req, err := in.toRequest()
@@ -78,7 +78,7 @@ func (c *Clients) Tools() []*tool.Tool {
 				}
 				return &a2acore.StreamResponse{Event: res}, nil
 			}),
-		newTool(c, ToolPrefix+"send_streaming_message",
+		newTool(c, "send_streaming_message",
 			"Send a message to an A2A agent using streaming and collect all streamed events until the stream completes. Automatically falls back to non-streaming if the agent does not support streaming.",
 			func(ctx context.Context, client *a2aclient.Client, in *sendMessageInput) (*streamEventsOutput, error) {
 				req, err := in.toRequest()
@@ -87,7 +87,7 @@ func (c *Clients) Tools() []*tool.Tool {
 				}
 				return collectStream(client.SendStreamingMessage(ctx, req))
 			}),
-		newTool(c, ToolPrefix+"get_task",
+		newTool(c, "get_task",
 			"Get the current state, status, artifacts, and optional history of a task from an A2A agent.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -95,7 +95,7 @@ func (c *Clients) Tools() []*tool.Tool {
 			}) (*a2acore.Task, error) {
 				return client.GetTask(ctx, &in.GetTaskRequest)
 			}),
-		newTool(c, ToolPrefix+"list_tasks",
+		newTool(c, "list_tasks",
 			"List tasks from an A2A agent with optional filtering (status: TASK_STATE_SUBMITTED, TASK_STATE_WORKING, TASK_STATE_COMPLETED, TASK_STATE_FAILED, TASK_STATE_CANCELED, TASK_STATE_INPUT_REQUIRED, TASK_STATE_REJECTED, TASK_STATE_AUTH_REQUIRED; statusTimestampAfter: RFC3339) and pagination.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -103,7 +103,7 @@ func (c *Clients) Tools() []*tool.Tool {
 			}) (*a2acore.ListTasksResponse, error) {
 				return client.ListTasks(ctx, (*a2acore.ListTasksRequest)(&in.listTasksReq))
 			}),
-		newTool(c, ToolPrefix+"cancel_task",
+		newTool(c, "cancel_task",
 			"Request cancellation of an ongoing task on an A2A agent.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -111,7 +111,7 @@ func (c *Clients) Tools() []*tool.Tool {
 			}) (*a2acore.Task, error) {
 				return client.CancelTask(ctx, &in.CancelTaskRequest)
 			}),
-		newTool(c, ToolPrefix+"subscribe_to_task",
+		newTool(c, "subscribe_to_task",
 			"Subscribe to streaming updates for an existing task on an A2A agent and collect events until the stream finishes.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -119,7 +119,7 @@ func (c *Clients) Tools() []*tool.Tool {
 			}) (*streamEventsOutput, error) {
 				return collectStream(client.SubscribeToTask(ctx, &in.SubscribeToTaskRequest))
 			}),
-		newTool(c, ToolPrefix+"get_task_push_config",
+		newTool(c, "get_task_push_config",
 			"Get a specific push notification configuration for a task on an A2A agent.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -127,7 +127,7 @@ func (c *Clients) Tools() []*tool.Tool {
 			}) (*a2acore.PushConfig, error) {
 				return client.GetTaskPushConfig(ctx, &in.GetTaskPushConfigRequest)
 			}),
-		newTool(c, ToolPrefix+"list_task_push_configs",
+		newTool(c, "list_task_push_configs",
 			"List push notification configurations for a task on an A2A agent.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -139,7 +139,7 @@ func (c *Clients) Tools() []*tool.Tool {
 				}
 				return &a2acore.ListTaskPushConfigResponse{Configs: configs}, nil
 			}),
-		newTool(c, ToolPrefix+"create_task_push_config",
+		newTool(c, "create_task_push_config",
 			"Create a push notification configuration for a task on an A2A agent.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -147,7 +147,7 @@ func (c *Clients) Tools() []*tool.Tool {
 			}) (*a2acore.PushConfig, error) {
 				return client.CreateTaskPushConfig(ctx, &in.PushConfig)
 			}),
-		newTool(c, ToolPrefix+"delete_task_push_config",
+		newTool(c, "delete_task_push_config",
 			"Delete a push notification configuration for a task on an A2A agent.",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -158,7 +158,7 @@ func (c *Clients) Tools() []*tool.Tool {
 				}
 				return &deleteOutput{Deleted: true}, nil
 			}),
-		newTool(c, ToolPrefix+"get_extended_agent_card",
+		newTool(c, "get_extended_agent_card",
 			"Fetch the authenticated extended agent card from an A2A agent (when supported by the agent).",
 			func(ctx context.Context, client *a2aclient.Client, in *struct {
 				agentRef
@@ -174,7 +174,7 @@ func newTool[In interface{ agentURL() string }, Out any](
 	name, desc string,
 	fn func(context.Context, *a2aclient.Client, *In) (*Out, error),
 ) *tool.Tool {
-	return tool.NewJSONTool(name, desc, func(ctx context.Context, in *In) (*Out, error) {
+	return tool.NewJSONTool(ToolPrefix+name, desc, func(ctx context.Context, in *In) (*Out, error) {
 		client, err := c.resolveClient((*in).agentURL())
 		if err != nil {
 			return nil, err

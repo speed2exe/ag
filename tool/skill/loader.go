@@ -2,6 +2,7 @@ package skill
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -32,8 +33,10 @@ func normalizePath(p string) string {
 }
 
 func loadFromPaths[T any](log func(string), roots []string, verb string, parse func(string) (T, error)) map[string]T {
-	if log == nil {
-		log = func(string) {}
+	logf := func(format string, args ...any) {
+		if log != nil {
+			log(fmt.Sprintf(format, args...))
+		}
 	}
 	result := make(map[string]T)
 	visited := make(map[string]bool)
@@ -41,7 +44,10 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 		count := 0
 		_ = filepath.WalkDir(root, func(leaf string, d fs.DirEntry, err error) error {
 			if err != nil {
-				log(fmt.Sprintf("warning: walking skill path %q: %v\n", leaf, err))
+				logf("warning: walking skill path %q: %v\n", leaf, err)
+				return nil
+			}
+			if !d.IsDir() && d.Name() != "SKILL.md" {
 				return nil
 			}
 			key := normalizePath(leaf)
@@ -52,19 +58,19 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 				return nil
 			}
 			visited[key] = true
-			if d.IsDir() || d.Name() != "SKILL.md" {
+			if d.IsDir() {
 				return nil
 			}
 			v, err := parse(leaf)
 			if err != nil {
-				log(fmt.Sprintf("warning: skill %q: %v\n", leaf, err))
+				logf("warning: skill %q: %v\n", leaf, err)
 				return nil
 			}
 			result[leaf] = v
 			count++
 			return nil
 		})
-		log(fmt.Sprintf("%s %d skills from %s\n", verb, count, root))
+		logf("%s %d skills from %s\n", verb, count, root)
 	}
 	return result
 }
@@ -73,13 +79,13 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 // The loader requires delimited, parseable YAML frontmatter that can be
 // serialized to JSON, but does not interpret individual fields.
 func loadSkillFile(filePath string) (*Skill, error) {
-	frontmatterStr, err := readFrontmatter(filePath)
+	frontmatter, err := readFrontmatter(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("reading SKILL.md: %w", err)
 	}
 
 	var fm any
-	if err := yaml.Unmarshal([]byte(frontmatterStr), &fm); err != nil {
+	if err := yaml.Unmarshal(frontmatter, &fm); err != nil {
 		return nil, fmt.Errorf("SKILL.md frontmatter: %w", err)
 	}
 	if _, err := json.Marshal(fm); err != nil {
@@ -92,10 +98,10 @@ func loadSkillFile(filePath string) (*Skill, error) {
 	}, nil
 }
 
-func readFrontmatter(filePath string) (string, error) {
+func readFrontmatter(filePath string) ([]byte, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return "", fmt.Errorf("reading file: %w", err)
+		return nil, err
 	}
 	defer f.Close()
 
@@ -104,24 +110,24 @@ func readFrontmatter(filePath string) (string, error) {
 	// First line must be "---" (skip BOM if present).
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
-			return "", fmt.Errorf("reading file: %w", err)
+			return nil, err
 		}
 	}
 	if strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "\xef\xbb\xbf")) != "---" {
-		return "", errors.New("SKILL.md must begin with YAML frontmatter (---)")
+		return nil, errors.New("SKILL.md must begin with YAML frontmatter (---)")
 	}
 
-	var sb strings.Builder
+	var buf bytes.Buffer
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "---" {
-			return sb.String(), nil
+			return buf.Bytes(), nil
 		}
-		sb.WriteString(line)
-		sb.WriteByte('\n')
+		buf.WriteString(line)
+		buf.WriteByte('\n')
 	}
 	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("reading file: %w", err)
+		return nil, err
 	}
-	return "", errors.New("SKILL.md has unclosed frontmatter (missing closing ---)")
+	return nil, errors.New("SKILL.md has unclosed frontmatter (missing closing ---)")
 }

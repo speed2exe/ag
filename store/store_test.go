@@ -1,0 +1,237 @@
+//go:build cgo
+
+package store
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/speed2exe/ag/models"
+)
+
+func openTestStore(t *testing.T, dbPath string) *Store {
+	t.Helper()
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		_ = s.Close()
+	})
+	return s
+}
+
+func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
+	s := openTestStore(t, dbPath)
+
+	if err := s.SaveContext("ctx1", []models.Message{
+		&models.Summary{Text: "prev summary"},
+		&models.UserPrompt{Text: "hi"},
+		&models.AgentReasoning{Reasoning: "thinking"},
+		&models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Args: "{}", Result: "ok"}}},
+		&models.AgentResponse{Text: "hello"},
+		&models.OutputErr{Err: "warn"},
+		&models.SystemReminder{Text: "rem"},
+	}); err != nil {
+		t.Fatalf("SaveContext ctx1: %v", err)
+	}
+	if err := s.SaveContext("ctx2", []models.Message{
+		&models.ContextId{Id: "ctx1"},
+		&models.UserPrompt{Text: "follow-up"},
+	}); err != nil {
+		t.Fatalf("SaveContext ctx2: %v", err)
+	}
+
+	msgs, err := s.LoadContext("ctx2")
+	if err != nil {
+		t.Fatalf("LoadContext ctx2: %v", err)
+	}
+	if len(msgs) != 8 {
+		t.Fatalf("len(msgs) = %d, want 8", len(msgs))
+	}
+	if got, ok := msgs[0].(*models.Summary); !ok || got.Text != "prev summary" {
+		t.Fatalf("msgs[0] = %#v, want Summary(prev summary)", msgs[0])
+	}
+	if got, ok := msgs[7].(*models.UserPrompt); !ok || got.Text != "follow-up" {
+		t.Fatalf("msgs[7] = %#v, want UserPrompt(follow-up)", msgs[7])
+	}
+
+	// Empty context is valid and loads as empty slice.
+	if err := s.SaveContext("ctx-empty", nil); err != nil {
+		t.Fatalf("SaveContext ctx-empty: %v", err)
+	}
+	emptyMsgs, err := s.LoadContext("ctx-empty")
+	if err != nil {
+		t.Fatalf("LoadContext ctx-empty: %v", err)
+	}
+	if len(emptyMsgs) != 0 {
+		t.Fatalf("len(emptyMsgs) = %d, want 0", len(emptyMsgs))
+	}
+
+	// Missing context returns os.ErrNotExist.
+	if _, err := s.LoadContext("does-not-exist"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadContext missing err = %v, want os.ErrNotExist", err)
+	}
+
+	// Nil message should fail without creating a partial context.
+	if err := s.SaveContext("ctx-bad", []models.Message{
+		&models.UserPrompt{Text: "ok"},
+		nil,
+	}); err == nil {
+		t.Fatal("expected error saving nil message, got nil")
+	}
+	if _, err := s.LoadContext("ctx-bad"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ctx-bad not to exist after failed SaveContext, got err=%v", err)
+	}
+
+	// Cyclic reference should return an error.
+	if err := s.SaveContext("cyc-a", []models.Message{&models.ContextId{Id: "cyc-b"}}); err != nil {
+		t.Fatalf("SaveContext cyc-a: %v", err)
+	}
+	if err := s.SaveContext("cyc-b", []models.Message{&models.ContextId{Id: "cyc-a"}}); err != nil {
+		t.Fatalf("SaveContext cyc-b: %v", err)
+	}
+	if _, err := s.LoadContext("cyc-a"); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected cyclic error, got %v", err)
+	}
+}
+
+func TestStoreRemoveOldContextsCascadesMessages(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+
+	if err := s.SaveContext("old-ctx", []models.Message{&models.UserPrompt{Text: "old"}}); err != nil {
+		t.Fatalf("SaveContext old-ctx: %v", err)
+	}
+	if err := s.SaveContext("new-ctx", []models.Message{&models.UserPrompt{Text: "new"}}); err != nil {
+		t.Fatalf("SaveContext new-ctx: %v", err)
+	}
+
+	oldTime := time.Now().Add(-2 * time.Hour).UnixNano()
+	if _, err := s.db.Exec(`UPDATE contexts SET created_at = ? WHERE id = ?`, oldTime, "old-ctx"); err != nil {
+		t.Fatalf("backdate old-ctx: %v", err)
+	}
+
+	// Non-positive TTL is a no-op.
+	if removed, err := s.RemoveOldContexts(0); err != nil || removed != 0 {
+		t.Fatalf("RemoveOldContexts(0) = (%d, %v), want (0, nil)", removed, err)
+	}
+
+	removed, err := s.RemoveOldContexts(time.Hour)
+	if err != nil {
+		t.Fatalf("RemoveOldContexts: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+
+	if _, err := s.LoadContext("old-ctx"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected old-ctx deleted, got err=%v", err)
+	}
+	if _, err := s.LoadContext("new-ctx"); err != nil {
+		t.Fatalf("expected new-ctx kept, got err=%v", err)
+	}
+
+	// Verify foreign key cascade removed orphan rows from context_messages.
+	var remaining int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM context_messages WHERE context_id = ?`, "old-ctx").Scan(&remaining); err != nil {
+		t.Fatalf("count context_messages: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 orphan context_messages for old-ctx, got %d", remaining)
+	}
+}
+
+func TestStoreHistoryAddLoadAndPrune(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+
+	for _, p := range []string{"first", "second", "third", "fourth"} {
+		if err := s.AddHistory(p, 3); err != nil {
+			t.Fatalf("AddHistory(%q): %v", p, err)
+		}
+	}
+
+	got, err := s.LoadHistory(3)
+	if err != nil {
+		t.Fatalf("LoadHistory(3): %v", err)
+	}
+	want := []string{"second", "third", "fourth"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("LoadHistory(3) = %v, want %v", got, want)
+	}
+
+	// LoadHistory with smaller limit returns latest N in chronological order.
+	got2, err := s.LoadHistory(2)
+	if err != nil {
+		t.Fatalf("LoadHistory(2): %v", err)
+	}
+	if !slices.Equal(got2, []string{"third", "fourth"}) {
+		t.Fatalf("LoadHistory(2) = %v, want [third fourth]", got2)
+	}
+
+	// Negative maxCount disables pruning and loads all entries.
+	if err := s.AddHistory("fifth", -1); err != nil {
+		t.Fatalf("AddHistory unlimited: %v", err)
+	}
+	gotAll, err := s.LoadHistory(-1)
+	if err != nil {
+		t.Fatalf("LoadHistory(-1): %v", err)
+	}
+	if !slices.Equal(gotAll, []string{"second", "third", "fourth", "fifth"}) {
+		t.Fatalf("LoadHistory(-1) = %v, want [second third fourth fifth]", gotAll)
+	}
+
+	// maxCount == 0 clears history and LoadHistory(0) returns nil.
+	if err := s.AddHistory("ignored", 0); err != nil {
+		t.Fatalf("AddHistory(0): %v", err)
+	}
+	gotZero, err := s.LoadHistory(-1)
+	if err != nil {
+		t.Fatalf("LoadHistory(-1) after clear: %v", err)
+	}
+	if len(gotZero) != 0 {
+		t.Fatalf("expected empty history after maxCount=0, got %v", gotZero)
+	}
+	if gotLoadZero, err := s.LoadHistory(0); err != nil || len(gotLoadZero) != 0 {
+		t.Fatalf("LoadHistory(0) = (%v, %v), want (nil, nil)", gotLoadZero, err)
+	}
+}
+
+func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "dir with space #1", "sqlite3.db")
+
+	s1, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	if err := s1.SaveContext("ctx1", []models.Message{&models.UserPrompt{Text: "persisted"}}); err != nil {
+		t.Fatalf("SaveContext: %v", err)
+	}
+	if err := s1.AddHistory("hello world", 10); err != nil {
+		t.Fatalf("AddHistory: %v", err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	s2 := openTestStore(t, dbPath)
+	msgs, err := s2.LoadContext("ctx1")
+	if err != nil {
+		t.Fatalf("LoadContext after reopen: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].(*models.UserPrompt).Text != "persisted" {
+		t.Fatalf("msgs after reopen = %#v", msgs)
+	}
+	hist, err := s2.LoadHistory(10)
+	if err != nil {
+		t.Fatalf("LoadHistory after reopen: %v", err)
+	}
+	if !slices.Equal(hist, []string{"hello world"}) {
+		t.Fatalf("hist after reopen = %v, want [hello world]", hist)
+	}
+}
