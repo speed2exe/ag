@@ -61,7 +61,7 @@ func (s *contextMapStore) set(contextID, agCtxID string) error {
 
 	next := maps.Clone(s.mapping)
 	next[contextID] = agCtxID
-	data, err := json.Marshal(next)
+	data, err := json.Marshal(next, json.Deterministic(true))
 	if err != nil {
 		return fmt.Errorf("failed to marshal context map: %w", err)
 	}

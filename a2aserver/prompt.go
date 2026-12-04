@@ -94,7 +94,7 @@ func appendMetadataSection(sections []string, title string, metadata map[string]
 	if len(metadata) == 0 {
 		return sections
 	}
-	if bs, err := json.Marshal(metadata); err == nil {
+	if bs, err := json.Marshal(metadata, json.Deterministic(true)); err == nil {
 		return append(sections, "["+title+"]\n"+string(bs))
 	}
 	return sections
@@ -112,7 +112,7 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 				chunks = append(chunks, text)
 			}
 		case a2a.Data:
-			bs, err := json.Marshal(content.Value, jsontext.WithIndent("  "))
+			bs, err := json.Marshal(content.Value, json.Deterministic(true), jsontext.WithIndent("  "))
 			if err != nil {
 				return "", fmt.Errorf("parts[%d]: failed to encode data part (%w): %w", i, err, a2a.ErrInvalidParams)
 			}

@@ -249,7 +249,7 @@ func formatCallToolResult(result *mcp.CallToolResult) string {
 			}
 			continue
 		}
-		if bs, err := json.Marshal(c); err == nil {
+		if bs, err := json.Marshal(c, json.Deterministic(true)); err == nil {
 			parts = append(parts, string(bs))
 		}
 	}
@@ -257,7 +257,7 @@ func formatCallToolResult(result *mcp.CallToolResult) string {
 		return strings.Join(parts, "\n")
 	}
 	if result.StructuredContent != nil {
-		if bs, err := json.Marshal(result.StructuredContent); err == nil {
+		if bs, err := json.Marshal(result.StructuredContent, json.Deterministic(true)); err == nil {
 			return string(bs)
 		}
 	}

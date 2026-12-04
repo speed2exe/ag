@@ -190,7 +190,7 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 		if err != nil {
 			return err
 		}
-		data, err := json.Marshal(msg)
+		data, err := json.Marshal(msg, json.Deterministic(true))
 		if err != nil {
 			return fmt.Errorf("failed to encode json: %w", err)
 		}

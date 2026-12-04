@@ -117,7 +117,9 @@ go build ./... && go vet ./... && go test -race ./...
   `github.com/google/jsonschema-go/jsonschema` from `json` and `jsonschema`
   struct tags), and register it in `(*Runtime).NewAgent` in `app/app.go`.
 - **Prompt cache determinism**: Keep tools (`tool.SortedListFromMap`) and
-  instruction/skill lists sorted deterministically so system prompt prefixes
+  instruction/skill lists sorted deterministically, and pass
+  `json.Deterministic(true)` to `encoding/json/v2` `json.Marshal` calls (v2
+  iterates Go maps in random order by default) so prompts and tool payloads
   stay cacheable across turns.
 - **Subagent isolation**: `(*Runtime).newAgentTool` in `app/app.go` binds each
   `agent` tool to an immutable allow-listed tool map and `skill.Skills` subset,

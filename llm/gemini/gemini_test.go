@@ -421,7 +421,9 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 		t.Fatalf("hits = %d, want 1", hits)
 	}
 	if len(got) != 6 {
-		for i, e := range got { t.Logf("got[%d] = %T %+v", i, e, e) }
+		for i, e := range got {
+			t.Logf("got[%d] = %T %+v", i, e, e)
+		}
 		t.Fatalf("got %d events, want 6", len(got))
 	}
 	if txt, ok := got[0].(*models.OutputText); !ok || txt.Text != "starting" {
@@ -441,5 +443,47 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 	}
 	if u, ok := got[5].(*models.TokenUsage); !ok || u.InputTokens != 120 || u.OutputTokens != 30 {
 		t.Fatalf("got[5] = %#v, want Input=120 Output=30", got[5])
+	}
+}
+
+func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
+	c := &Client{}
+	want := `{"alpha":2,"nested":{"a":1,"b":2,"c":3},"zeta":1}`
+
+	for i := range 50 {
+		state := newStreamState()
+		var gotArgs string
+		emit := func(ev models.Event) bool {
+			if a, ok := ev.(*models.OutputFnArgs); ok {
+				gotArgs = a.Args
+			}
+			return true
+		}
+		start := sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 0,
+			Step: interactions.NewStep(interactions.FunctionCallStep{
+				ID:   "call-1",
+				Name: "tool",
+				Arguments: map[string]any{
+					"zeta":  1,
+					"alpha": 2,
+					"nested": map[string]any{
+						"c": 3,
+						"a": 1,
+						"b": 2,
+					},
+				},
+			}),
+		}))
+		stop := sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 0}))
+		if ok, err := c.handleSSEEvent(start, emit, state); !ok || err != nil {
+			t.Fatalf("iteration %d: StepStart: ok=%v err=%v", i, ok, err)
+		}
+		if ok, err := c.handleSSEEvent(stop, emit, state); !ok || err != nil {
+			t.Fatalf("iteration %d: StepStop: ok=%v err=%v", i, ok, err)
+		}
+		if gotArgs != want {
+			t.Fatalf("iteration %d: got %s, want %s", i, gotArgs, want)
+		}
 	}
 }

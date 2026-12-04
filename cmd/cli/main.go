@@ -257,7 +257,7 @@ func saveSession(path, key, ctxId string) error {
 		return fmt.Errorf("load existing sessions: %w", err)
 	}
 	sessions[key] = ctxId
-	data, err := json.Marshal(sessions)
+	data, err := json.Marshal(sessions, json.Deterministic(true))
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}

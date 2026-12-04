@@ -396,7 +396,7 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 		if stdout != "" {
 			sb.WriteByte('\n')
 		}
-		if encoded, err := json.Marshal(result); err != nil {
+		if encoded, err := json.Marshal(result, json.Deterministic(true)); err != nil {
 			log.Errorf("failed to marshal Lua result: %v", err)
 		} else {
 			sb.WriteString(sanitizeTerminal(string(encoded)))

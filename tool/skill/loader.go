@@ -134,7 +134,7 @@ func loadSkillFile(filePath string) (*Skill, error) {
 	if len(fm) == 0 {
 		return nil, errors.New("SKILL.md frontmatter must be a non-empty YAML mapping")
 	}
-	if _, err := json.Marshal(fm); err != nil {
+	if _, err := json.Marshal(fm, json.Deterministic(true)); err != nil {
 		return nil, fmt.Errorf("SKILL.md frontmatter is not JSON-serializable: %w", err)
 	}
 

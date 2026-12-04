@@ -334,7 +334,7 @@ func (c *Client) handleSSEEvent(
 		}
 		var startArgs string
 		if len(fc.Arguments) > 0 {
-			bs, err := json.Marshal(fc.Arguments)
+			bs, err := json.Marshal(fc.Arguments, json.Deterministic(true))
 			if err != nil {
 				return false, fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
 			}
