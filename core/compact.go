@@ -24,7 +24,6 @@ type compactOutcome int
 const (
 	compactNotNeeded compactOutcome = iota
 	compactSucceeded
-	compactManualFailed
 	compactAutoFailed
 )
 
@@ -70,8 +69,8 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 
 	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
 		promptBeforeLastUserPrompt,
-		"Summarizing messages before last user prompt to reduce context length...",
-		"Finished summarizing messages.")
+		"summarizing",
+		"Summarizing messages before last user prompt to reduce context length...")
 	if err != nil {
 		if ctx.Err() != nil {
 			return false
@@ -135,7 +134,7 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, a
 		}
 		r.warnf(ctx, "failed to %s messages: %v", action, err)
 		if isManual {
-			return compactManualFailed, true
+			return compactNotNeeded, true
 		}
 		return compactAutoFailed, true
 	}
@@ -157,12 +156,12 @@ func (r *turnRunner) summarizeMessagesAfterUserPrompt(
 	}
 	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
 		promptAfterLastUserPrompt,
-		"Summarizing messages after last user prompt to reduce context length...",
-		"Finished summarizing messages.")
+		"summarizing",
+		"Summarizing messages after last user prompt to reduce context length...")
 	if err != nil {
 		return nil, err
 	}
-	return appendMessage(allMessages[:idx+1], summary), nil
+	return append(slices.Clip(allMessages[:idx+1]), summary), nil
 }
 
 func (r *turnRunner) compactMessages(
@@ -176,8 +175,8 @@ func (r *turnRunner) compactMessages(
 	}
 	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
 		prompt,
-		"Compacting conversation messages...",
-		"Finished compacting messages.")
+		"compacting",
+		"Compacting conversation messages...")
 	if err != nil {
 		return nil, err
 	}
@@ -188,15 +187,20 @@ func (r *turnRunner) compactMessages(
 	return []models.Message{summary}, nil
 }
 
+func isUserTurn(msg models.Message) bool {
+	switch msg.(type) {
+	case *models.UserPrompt, *models.Summary:
+		return true
+	}
+	return false
+}
+
 // dropLeadingNonUserMessages removes any leading messages before the first user
 // turn (UserPrompt or Summary). Providers like Gemini and Anthropic reject
 // conversation histories that start with a function call or model turn.
 func dropLeadingNonUserMessages(messages []models.Message) []models.Message {
-	for i, msg := range messages {
-		switch msg.(type) {
-		case *models.UserPrompt, *models.Summary:
-			return messages[i:]
-		}
+	if idx := slices.IndexFunc(messages, isUserTurn); idx != -1 {
+		return messages[idx:]
 	}
 	return nil
 }
@@ -212,8 +216,7 @@ func lastUserPromptIndex(messages []models.Message) int {
 
 func lastUserOrSummaryIndex(messages []models.Message) int {
 	for i, msg := range slices.Backward(messages) {
-		switch msg.(type) {
-		case *models.UserPrompt, *models.Summary:
+		if isUserTurn(msg) {
 			return i
 		}
 	}
@@ -223,18 +226,18 @@ func lastUserOrSummaryIndex(messages []models.Message) int {
 func (r *turnRunner) summarizeMessagesWithPrompt(
 	ctx context.Context,
 	messages []models.Message,
-	summaryPrompt, startLog, endLog string,
+	summaryPrompt, verb, startLog string,
 ) (summary *models.Summary, retErr error) {
 	if !r.emit(ctx, &models.Log{Text: startLog, Kind: models.LogSummaryStart}) {
 		return nil, ctx.Err()
 	}
 	defer func() {
-		endText := endLog
+		endText := fmt.Sprintf("Finished %s messages.", verb)
 		if retErr != nil {
 			if ctx.Err() != nil {
-				endText = "Cancelled summarizing messages."
+				endText = fmt.Sprintf("Cancelled %s messages.", verb)
 			} else {
-				endText = "Failed summarizing messages."
+				endText = fmt.Sprintf("Failed %s messages.", verb)
 			}
 		}
 		r.emitBestEffort(ctx, &models.Log{Text: endText, Kind: models.LogSummaryEnd})
@@ -245,7 +248,7 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 
 	// Pass the active instructions and tools alongside the cloned history so
 	// provider prompt caches remain warm instead of re-prefilling from scratch.
-	request := appendMessage(messages, &models.UserPrompt{Text: summaryPrompt})
+	request := append(slices.Clip(messages), &models.UserPrompt{Text: summaryPrompt})
 	sumCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -260,14 +263,15 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		switch ev := e.(type) {
 		case *models.OutputText:
 			if !r.emit(ctx, ev) {
+				sumErr = ctx.Err()
 				cancel()
-				return nil, ctx.Err()
+				continue
 			}
 			sb.WriteString(ev.Text)
 		case *models.TokenUsage, *models.OutputReasoning:
 			if !r.emit(ctx, ev) {
+				sumErr = ctx.Err()
 				cancel()
-				return nil, ctx.Err()
 			}
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)

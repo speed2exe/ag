@@ -53,16 +53,11 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 	)
 }
 
-func drainTurnEvents(events <-chan models.Event) {
-	for range events {
-	}
-}
-
 func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe TurnObserver) (*models.AgentOutput, error) {
-	defer drainTurnEvents(turn.Events)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	defer func() {
+		for range turn.Events {
+		}
+	}()
 
 	var (
 		onEvent        func(models.Event)

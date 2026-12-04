@@ -129,11 +129,30 @@ type MessageHandler struct {
 	ToolCalls          func(items []*models.ToolCall)
 }
 
+// EmitFnCall emits an OutputFnCall followed by its resolved OutputFnArgs (if
+// non-empty). It is a no-op (returning true) when callID or name is empty.
+func EmitFnCall(callID, name, deltaArgs, fallbackArgs string, emit func(models.Event) bool) bool {
+	if callID == "" || name == "" {
+		return true
+	}
+	if !emit(&models.OutputFnCall{CallId: callID, Name: name}) {
+		return false
+	}
+	args := deltaArgs
+	if args == "" {
+		args = fallbackArgs
+	}
+	if args != "" {
+		return emit(&models.OutputFnArgs{Args: args})
+	}
+	return true
+}
+
 // WalkMessages translates canonical conversation history messages for an LLM
 // provider, enforcing shared invariants:
 //   - panics on unexpanded *models.ContextId or unknown message types,
 //   - omits *models.AgentReasoning (providers lack persisted signatures/IDs),
-//   - skips nil messages and ToolCall entries with empty CallId or Name,
+//   - skips nil/empty text messages and ToolCall entries with empty CallId or Name,
 //   - deduplicates repeated ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
@@ -150,28 +169,22 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			}
 			panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
 		case *models.Summary:
-			if m == nil {
+			if m == nil || m.Text == "" {
 				continue
 			}
-			if m.Text != "" {
-				seenUser = true
-			}
+			seenUser = true
 			h.User(m.Text)
 		case *models.UserPrompt:
-			if m == nil {
+			if m == nil || m.Text == "" {
 				continue
 			}
-			if m.Text != "" {
-				seenUser = true
-			}
+			seenUser = true
 			h.User(m.Text)
 		case *models.SystemReminder:
-			if m == nil {
+			if m == nil || m.Text == "" {
 				continue
 			}
-			if m.Text != "" {
-				seenUser = true
-			}
+			seenUser = true
 			if h.SystemReminder != nil {
 				h.SystemReminder(m.Text)
 			} else {
@@ -185,12 +198,12 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			}
 			switch m := m.(type) {
 			case *models.AgentResponse:
-				if m == nil {
+				if m == nil || m.Text == "" {
 					continue
 				}
 				h.Assistant(m.Text)
 			case *models.OutputErr:
-				if m == nil {
+				if m == nil || m.Err == "" {
 					continue
 				}
 				h.Assistant(m.Err)

@@ -23,15 +23,18 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func newClientFactory() *a2aclient.Factory {
+func newClientFactory() (*a2aclient.Factory, *http.Transport) {
 	// Use ResponseHeaderTimeout instead of http.Client.Timeout so long-lived
 	// streaming responses (SendStreamingMessage / SubscribeToTask) are bounded
 	// by context cancellation rather than cut off after a fixed wall-clock duration.
-	var rt http.RoundTripper
+	var (
+		rt        http.RoundTripper
+		transport *http.Transport
+	)
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		cloned := dt.Clone()
-		cloned.ResponseHeaderTimeout = 3 * time.Minute
-		rt = cloned
+		transport = dt.Clone()
+		transport.ResponseHeaderTimeout = 3 * time.Minute
+		rt = transport
 	}
 	httpClient := &http.Client{
 		Transport:     rt,
@@ -51,7 +54,7 @@ func newClientFactory() *a2aclient.Factory {
 		a2av0.WithRESTTransport(a2av0.RESTTransportConfig{Client: httpClient}),
 		a2aclient.WithTransport(a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv1.NewGRPCTransport)),
 		a2aclient.WithCompatTransport(a2av0.Version, a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv0.NewGRPCTransport)),
-	)
+	), transport
 }
 
 // safeRedirectPolicy restricts HTTP redirects to at most 10 hops on the same
@@ -121,7 +124,7 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 		}
 		valid = append(valid, iface)
 	}
-	if len(card.SupportedInterfaces) > 0 && len(valid) == 0 {
+	if len(valid) == 0 {
 		return fmt.Errorf("no supported interfaces match configured host %q", baseHost)
 	}
 	card.SupportedInterfaces = valid
@@ -202,14 +205,6 @@ func isValidSchemelessGRPCHost(host string) bool {
 }
 
 func isValidPort(port string) bool {
-	if port == "" {
-		return false
-	}
-	for i := range len(port) {
-		if port[i] < '0' || port[i] > '9' {
-			return false
-		}
-	}
-	n, err := strconv.Atoi(port)
-	return err == nil && n >= 1 && n <= 65535
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n >= 1
 }

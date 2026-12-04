@@ -20,7 +20,7 @@ func main() {
 	p := printer.New(os.Stdout)
 	defer p.Close()
 	if err := mainErr(ctx, p); err != nil {
-		p.Print(printer.ColorRed, err.Error(), "\n", printer.Reset)
+		p.Print(printer.ColorRed, err.Error(), printer.Reset, "\n")
 		p.Flush()
 		os.Exit(1)
 	}

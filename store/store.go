@@ -13,6 +13,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -27,8 +28,6 @@ import (
 )
 
 const schemaSQL = `
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS contexts (
 	id TEXT PRIMARY KEY,
 	created_at INTEGER NOT NULL
@@ -106,7 +105,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("failed to initialize sqlite schema: %w", err)
 	}
 	if absPath != "" {
-		for _, path := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
+		for _, path := range []string{absPath + "-wal", absPath + "-shm"} {
 			if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
 				_ = db.Close()
 				return nil, fmt.Errorf("failed to set permissions on %q: %w", path, err)
@@ -198,7 +197,7 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 		if err != nil {
 			return err
 		}
-		data, err := json.Marshal(msg, json.Deterministic(true))
+		data, err := json.Marshal(msg, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
 		if err != nil {
 			return fmt.Errorf("failed to encode json: %w", err)
 		}
@@ -240,6 +239,9 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 // recursively expanding any parent *models.ContextId reference within a single
 // read-only transaction snapshot.
 func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
+	if contextId == "" {
+		return nil, fmt.Errorf("invalid context ID: %q", contextId)
+	}
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -352,8 +354,8 @@ func loadContextConn(
 func readContextMessageRowsConn(ctx context.Context, conn *sql.Conn, contextId string) ([]encodedMessage, error) {
 	rows, err := conn.QueryContext(
 		ctx,
-		`SELECT kind, payload FROM context_messages WHERE context_id = ? ORDER BY seq ASC`,
-		contextId,
+		`SELECT kind, payload FROM context_messages WHERE context_id = ? ORDER BY seq ASC LIMIT ?`,
+		contextId, maxLoadedMessages+1,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query messages for context %q: %w", contextId, err)

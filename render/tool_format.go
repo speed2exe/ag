@@ -140,6 +140,6 @@ func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, hea
 		return false
 	}
 	ep.replaceOutput(rawArgs, termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName),
-		slices.Concat(header, []string{rendered})...)
+		slices.Concat(header, []string{rendered, printer.Reset})...)
 	return true
 }

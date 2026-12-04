@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 )
 
@@ -62,6 +63,16 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
 		}
 
 		if key == helpFlagDef.name {
+			if hasInline {
+				showHelp, err := strconv.ParseBool(inlineVal)
+				if err != nil {
+					return nil, fmt.Errorf("invalid value for --help: %w", err)
+				}
+				if !showHelp {
+					i++
+					continue
+				}
+			}
 			return nil, errHelp
 		}
 

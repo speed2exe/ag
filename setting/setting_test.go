@@ -181,3 +181,29 @@ func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
 		t.Fatalf("missing default A2aServerDataDir: got err=%v, want error mentioning --a2a-data-dir", err)
 	}
 }
+
+func TestParseConfigHelpFalseAndValidationBeforeStdin(t *testing.T) {
+	s, err := parseConfig(ModeCLI, []string{"--help=false", "--llm-provider=anthropic"}, emptyEnv, true, nil)
+	if err != nil {
+		t.Fatalf("--help=false failed: %v", err)
+	}
+	if s.LlmProvider != LlmProviderAnthropic {
+		t.Fatalf("LlmProvider = %q, want anthropic", s.LlmProvider)
+	}
+
+	errReader := errTestReader{}
+	_, err = parseConfig(ModeCLI, []string{
+		"--llm-provider=anthropic",
+		"--session-key=s1",
+		"--context-id=c1",
+	}, emptyEnv, false, errReader)
+	if err == nil || !strings.Contains(err.Error(), "cannot specify both") {
+		t.Fatalf("expected mutual exclusion error before reading stdin, got: %v", err)
+	}
+}
+
+type errTestReader struct{}
+
+func (errTestReader) Read([]byte) (int, error) {
+	return 0, errors.New("stdin should not have been read")
+}

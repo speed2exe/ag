@@ -36,6 +36,9 @@ type Model interface {
 
 // New constructs the Model configured by s.LlmProvider.
 func New(s *setting.Settings) (Model, error) {
+	if s == nil {
+		return nil, fmt.Errorf("settings cannot be nil")
+	}
 	switch s.LlmProvider {
 	case setting.LlmProviderAnthropic:
 		return anthropic.New(s), nil

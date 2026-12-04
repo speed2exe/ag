@@ -70,6 +70,12 @@ type Runtime struct {
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
 // MCP clients, and system instructions, returning a ready Runtime.
 func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runtime, error) {
+	if settings == nil {
+		return nil, fmt.Errorf("settings cannot be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var (
 		ok         bool
 		ownsLog    bool

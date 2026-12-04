@@ -130,18 +130,15 @@ func readLuaTableKey(state *C.lua_State, budget *luaResultBudget) (strKey string
 		}
 		return s, 0, false, nil
 	case C.LUA_TNUMBER:
-		if C.lua_isinteger(state, -2) != 0 {
-			n := int64(C.lua_tointegerx(state, -2, nil))
-			if n < 1 || n > int64(math.MaxInt) {
-				return "", 0, false, errLuaInvalidKey
-			}
-			return "", int(n), true, nil
-		}
-		idx, ok := luaTableIndex(luaNumber(state, -2))
-		if !ok {
+		// Lua 5.4 normalizes any exact-integer float key to integer subtype on table insert.
+		if C.lua_isinteger(state, -2) == 0 {
 			return "", 0, false, errLuaInvalidKey
 		}
-		return "", idx, true, nil
+		n := int64(C.lua_tointegerx(state, -2, nil))
+		if n < 1 || n > int64(math.MaxInt) {
+			return "", 0, false, errLuaInvalidKey
+		}
+		return "", int(n), true, nil
 	default:
 		return "", 0, false, errLuaInvalidKey
 	}
@@ -221,12 +218,4 @@ func validateLuaNumber(number float64) (float64, error) {
 		return 0, errLuaNonFinite
 	}
 	return number, nil
-}
-
-func luaTableIndex(number float64) (int, bool) {
-	if math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number ||
-		number < 1 || number >= float64(math.MaxInt) {
-		return 0, false
-	}
-	return int(number), true
 }

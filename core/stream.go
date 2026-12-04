@@ -91,7 +91,7 @@ func (c *stepCollector) flushToolCall() {
 		// Some models (e.g. GLM) emit an empty arguments string for tools that
 		// take no parameters instead of "{}". Default to an empty JSON object so
 		// downstream JSON decoding does not fail and the call is not dropped.
-		args := cmp.Or(c.currentArgs.String(), "{}")
+		args := cmp.Or(strings.TrimSpace(c.currentArgs.String()), "{}")
 		c.toolCalls.Items = append(c.toolCalls.Items, &models.ToolCall{
 			CallId: c.currentCallId,
 			Name:   c.currentToolName,

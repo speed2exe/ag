@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"time"
 
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
@@ -47,6 +48,7 @@ func Bash() *tool.Tool {
 		`Runs a bash command (bash -c <cmd>).`,
 		func(ctx context.Context, input *models.BashInput) (*models.BashOutput, error) {
 			cmd := exec.CommandContext(ctx, "bash", "-c", input.Command)
+			cmd.WaitDelay = 5 * time.Second
 			configureCmdProcessGroup(cmd)
 
 			stdoutBuf := &cappedBuffer{limit: bashMaxOutputBytes}

@@ -46,13 +46,6 @@ func newContextID() string {
 	return fmt.Sprintf("%s-%x", time.Now().Format(time.RFC3339Nano), suffix)
 }
 
-func appendMessage(messages []models.Message, msg models.Message) []models.Message {
-	out := make([]models.Message, len(messages)+1)
-	copy(out, messages)
-	out[len(messages)] = msg
-	return out
-}
-
 type turnContextScopeKey struct{}
 
 type turnContextScope struct {
@@ -151,16 +144,11 @@ func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
 }
 
 func (r *turnRunner) emitBestEffort(ctx context.Context, ev models.Event) {
-	if ctx.Err() != nil {
+	if !r.emit(ctx, ev) {
 		select {
 		case r.events <- ev:
 		default:
 		}
-		return
-	}
-	select {
-	case r.events <- ev:
-	case <-ctx.Done():
 	}
 }
 
@@ -216,7 +204,7 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 		runner := &turnRunner{agent: a, events: events, ctxScope: newTurnContextScope()}
 		runner.loadHistory(ctx, ctxId)
 
-		if !runner.maybeSummarizeBeforeUserPrompt(ctx) {
+		if !runner.maybeSummarizeBeforeUserPrompt(ctx) || ctx.Err() != nil {
 			return
 		}
 
@@ -244,7 +232,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 
 	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
 	for _, t := range r.agent.Tools {
-		toolsByName[t.Name] = t
+		if t != nil {
+			toolsByName[t.Name] = t
+		}
 	}
 	_, hasCompactTool := toolsByName[models.CompactToolName]
 
@@ -350,7 +340,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 // size, step, and checkpoint budget without mutating the cached prompt prefix
 // or persisted conversation history.
 func appendStepReminder(messages []models.Message, priorCtxId string, step, maxSteps, contextTokens int, now time.Time, hasCompactTool bool) []models.Message {
-	return appendMessage(messages, &models.SystemReminder{
+	return append(slices.Clip(messages), &models.SystemReminder{
 		Text: formatStepReminder(priorCtxId, step, maxSteps, contextTokens, now, hasCompactTool),
 	})
 }
@@ -412,7 +402,7 @@ func formatStepStatus(step, maxSteps int, hasCompactTool bool) string {
 
 func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) string {
 	t, ok := toolsByName[tc.Name]
-	if !ok {
+	if !ok || t.Call == nil {
 		return fmt.Sprintf("tool %s not found", tc.Name)
 	}
 
@@ -422,7 +412,12 @@ func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc 
 	)
 	done := make(chan struct{}, 1)
 	go func() {
-		defer func() { done <- struct{}{} }()
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("panic: %v", rec)
+			}
+			done <- struct{}{}
+		}()
 		output, err = t.Call(ctx, []byte(tc.Args))
 	}()
 	select {

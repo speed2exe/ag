@@ -6,29 +6,29 @@ type Event interface{ isEvent() }
 
 // OutputText is an incremental chunk of assistant response text.
 type OutputText struct {
-	Text string `json:"Text"`
+	Text string
 }
 
 func (*OutputText) isEvent() {}
 
 // OutputReasoning is an incremental chunk of model reasoning/thinking text.
 type OutputReasoning struct {
-	Reasoning string `json:"Reasoning"`
+	Reasoning string
 }
 
 func (*OutputReasoning) isEvent() {}
 
 // OutputFnCall announces the start of a tool call with its call ID and name.
 type OutputFnCall struct {
-	CallId string `json:"CallId"`
-	Name   string `json:"Name"`
+	CallId string
+	Name   string
 }
 
 func (*OutputFnCall) isEvent() {}
 
 // OutputFnArgs is an incremental JSON argument chunk for the active tool call.
 type OutputFnArgs struct {
-	Args string `json:"Args"`
+	Args string
 }
 
 func (*OutputFnArgs) isEvent() {}
@@ -44,13 +44,18 @@ func (*OutputErr) isMessage() {}
 
 // TokenUsage reports token consumption for a single model generation call.
 type TokenUsage struct {
-	InputTokens           int `json:"InputTokens"`
-	InputTokensCached     int `json:"InputTokensCached"`
-	OutputTokens          int `json:"OutputTokens"`
-	OutputTokensReasoning int `json:"OutputTokensReasoning"`
+	InputTokens           int
+	InputTokensCached     int
+	OutputTokens          int
+	OutputTokensReasoning int
 }
 
 func (*TokenUsage) isEvent() {}
+
+// IsZero reports whether all token counts in u are zero.
+func (u TokenUsage) IsZero() bool {
+	return u == (TokenUsage{})
+}
 
 // Add accumulates other into u.
 func (u *TokenUsage) Add(other TokenUsage) {
@@ -74,8 +79,8 @@ const (
 
 // Log carries a status, warning, or progress message (e.g. summarization start/finish).
 type Log struct {
-	Text string  `json:"Text"`
-	Kind LogKind `json:"Kind"`
+	Text string
+	Kind LogKind
 }
 
 func (*Log) isEvent() {}

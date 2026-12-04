@@ -38,11 +38,14 @@ func (o *subagentObserver) beginTurn() func() {
 	if o.curTurn != nil {
 		o.curTurn.active = false
 	}
-	for _, ep := range o.stack[1:] {
-		ep.FinishCurrentOutput()
+	if len(o.stack) > 1 {
+		for _, ep := range o.stack[1:] {
+			ep.FinishCurrentOutput()
+		}
+		o.stack = []*render.EventPrinter{o.rootEP}
+		o.p.ResetIndent()
 	}
 	o.curTurn = ts
-	o.stack = []*render.EventPrinter{o.rootEP}
 	o.mu.Unlock()
 
 	return func() {
@@ -96,15 +99,17 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 		}
 		ep.Print(ev)
 	}
+	done := false
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if !ts.active {
+		if done || !ts.active {
 			return
 		}
+		done = true
 		ep.FinishCurrentOutput()
 		if ctxID != "" {
-			o.p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
+			o.p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s", ctxID), printer.Reset, "\n")
 		}
 		o.p.UnIndent()
 		if idx := slices.Index(o.stack[1:], ep); idx >= 0 {

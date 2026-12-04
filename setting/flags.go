@@ -20,8 +20,8 @@ type flagDef struct {
 	defDisplay string
 	required   bool
 	isBool     bool
-	isSlice    bool
 	additive   bool // when true, CLI values append to env values instead of overriding them
+	reset      func()
 	parse      func(string) error
 }
 
@@ -40,39 +40,18 @@ func (f flagDef) envName() string {
 }
 
 func (f flagDef) applyCLI(values []cliVal) error {
-	if f.isSlice {
-		for _, v := range values {
-			if !v.hasVal {
-				return errMissingFlagValue
-			}
-		}
-		if !f.additive {
-			// Replace mode: build combined slice once so multiple CLI flags accumulate
-			// while still replacing any default/env slice.
-			parts := make([]string, len(values))
-			for i, v := range values {
-				parts[i] = v.raw
-			}
-			return f.parse(strings.Join(parts, ","))
-		}
-		for _, v := range values {
-			if err := f.parse(v.raw); err != nil {
-				return err
-			}
-		}
-		return nil
+	if f.reset != nil {
+		f.reset()
 	}
 	for _, val := range values {
+		raw := val.raw
 		if !val.hasVal {
-			if f.isBool {
-				if err := f.parse("true"); err != nil {
-					return err
-				}
-				continue
+			if !f.isBool {
+				return errMissingFlagValue
 			}
-			return errMissingFlagValue
+			raw = "true"
 		}
-		if err := f.parse(val.raw); err != nil {
+		if err := f.parse(raw); err != nil {
 			return err
 		}
 	}
@@ -248,22 +227,19 @@ func boolFlag(dst *bool, name, desc string) flagDef {
 // otherwise values are appended.
 func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
 	defDisplay := ""
+	var reset func()
 	if replace {
 		defDisplay = strings.Join(*dst, ",")
+		reset = func() { *dst = nil }
 	}
 	return flagDef{
 		name:       name,
 		desc:       desc,
 		defDisplay: defDisplay,
-		isSlice:    true,
 		additive:   !replace,
+		reset:      reset,
 		parse: func(v string) error {
-			items := splitCommaList(v)
-			if replace {
-				*dst = items
-			} else {
-				*dst = append(*dst, items...)
-			}
+			*dst = append(*dst, splitCommaList(v)...)
 			return nil
 		},
 	}

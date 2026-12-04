@@ -28,8 +28,8 @@ func New(log func(string), skillPaths, preloadSkillPaths []string) *Skills {
 
 // Skill represents a loaded Agent Skills package (https://agentskills.io/specification).
 type Skill struct {
-	Frontmatter any    `json:"frontmatter"` // raw YAML frontmatter as a generic map
-	FilePath    string `json:"file_path"`   // discovered path to the SKILL.md file
+	Frontmatter map[string]any `json:"frontmatter"` // raw YAML frontmatter as a generic map
+	FilePath    string         `json:"file_path"`   // discovered path to the SKILL.md file
 }
 
 // SkillMetadata holds commonly used typed fields extracted from a Skill's
@@ -45,19 +45,15 @@ type SkillMetadata struct {
 // Metadata extracts typed frontmatter fields from s, ignoring missing or
 // non-matching field types.
 func (s *Skill) Metadata() SkillMetadata {
-	if s == nil {
-		return SkillMetadata{}
-	}
-	fm, _ := s.Frontmatter.(map[string]any)
-	if len(fm) == 0 {
+	if s == nil || len(s.Frontmatter) == 0 {
 		return SkillMetadata{}
 	}
 	return SkillMetadata{
-		Name:        frontmatterString(fm, "name"),
-		Description: frontmatterString(fm, "description"),
-		Category:    frontmatterString(fm, "category"),
-		Tags:        frontmatterStringSlice(fm, "tags"),
-		Examples:    frontmatterStringSlice(fm, "examples"),
+		Name:        frontmatterString(s.Frontmatter, "name"),
+		Description: frontmatterString(s.Frontmatter, "description"),
+		Category:    frontmatterString(s.Frontmatter, "category"),
+		Tags:        frontmatterStringSlice(s.Frontmatter, "tags"),
+		Examples:    frontmatterStringSlice(s.Frontmatter, "examples"),
 	}
 }
 
@@ -108,17 +104,17 @@ func (s *Skills) Subset(paths []string) (*Skills, error) {
 		sub.PreloadSkillByFilePath = maps.Clone(s.PreloadSkillByFilePath)
 		parent = s.SkillByFilePath
 	}
-	var byNorm map[string]*Skill
+	var byCanonical map[string]*Skill
 	for _, path := range paths {
 		sk, ok := parent[path]
 		if !ok && len(parent) > 0 {
-			if byNorm == nil {
-				byNorm = make(map[string]*Skill, len(parent))
+			if byCanonical == nil {
+				byCanonical = make(map[string]*Skill, len(parent))
 				for k, v := range parent {
-					byNorm[normalizePath(k)] = v
+					byCanonical[canonicalKey(k)] = v
 				}
 			}
-			sk, ok = byNorm[normalizePath(path)]
+			sk, ok = byCanonical[canonicalKey(path)]
 		}
 		if !ok {
 			return nil, fmt.Errorf("skill %s not found", path)

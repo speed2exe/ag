@@ -39,8 +39,7 @@ type focusTracker struct {
 // SIGINT). Returns nil if stdin or stdout is not a terminal or setup fails.
 func startFocusTracker(p *printer.Printer) *focusTracker {
 	stdinFd := int(os.Stdin.Fd())
-	stdoutFd := int(os.Stdout.Fd())
-	if !term.IsTerminal(stdinFd) || !term.IsTerminal(stdoutFd) {
+	if !term.IsTerminal(stdinFd) || !p.IsTTY() {
 		return nil
 	}
 

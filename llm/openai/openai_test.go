@@ -309,3 +309,26 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenAISkipsEmptyMessagesAndIncompleteFnCalls(t *testing.T) {
+	if items := toResponsesInput([]models.Message{
+		&models.UserPrompt{Text: ""},
+		&models.AgentResponse{Text: ""},
+		&models.OutputErr{Err: ""},
+	}); len(items) != 0 {
+		t.Fatalf("expected 0 input items for empty messages, got %d", len(items))
+	}
+
+	var emitted []models.Event
+	emit := func(ev models.Event) bool {
+		emitted = append(emitted, ev)
+		return true
+	}
+	call := &pendingFnCall{callID: "call_only"}
+	if !emitPendingFnCall(call, `{}`, emit) {
+		t.Fatal("expected emitPendingFnCall to return true")
+	}
+	if len(emitted) != 0 || call.emitted {
+		t.Fatalf("expected incomplete call to be skipped, got emitted=%v flag=%v", emitted, call.emitted)
+	}
+}

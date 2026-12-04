@@ -166,7 +166,7 @@ func trimANSISpace(s string, left, right bool) string {
 			size = 1
 			seq = rest[:1]
 		}
-		isANSI := (seq[0] == '\x1b' || seq[0] >= 0x80 && seq[0] <= 0x9f) && xansi.Strip(seq) == ""
+		isANSI := seq[0] == '\x1b'
 		if isANSI {
 			if firstStart == -1 {
 				if left {

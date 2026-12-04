@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -159,6 +160,9 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 			s.pendingThoughts = append(s.pendingThoughts, anthropic.NewRedactedThinkingBlock(anEvent.ContentBlock.Data))
 		}
 	case "tool_use":
+		if anEvent.ContentBlock.ID == "" || anEvent.ContentBlock.Name == "" {
+			return nil
+		}
 		if len(s.pendingThoughts) > 0 {
 			s.thoughts.Put(anEvent.ContentBlock.ID, s.pendingThoughts)
 			s.pendingThoughts = nil
@@ -350,21 +354,12 @@ func toAnthropicMessagesWithOptions(messages []models.Message, thoughts *thought
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
-			if text == "" {
-				return
-			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))
 		},
 		Assistant: func(text string) {
-			if text == "" || len(res) == 0 {
-				return
-			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
-			if len(res) == 0 {
-				return
-			}
 			if !allowToolBlocks {
 				res = appendFlattenedToolCalls(res, items)
 				return
@@ -418,15 +413,11 @@ func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall
 	// appear at the beginning of the assistant turn preceding any text or
 	// tool_use blocks.
 	if len(leadingThoughts) > 0 {
-		if n := len(res); n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant {
-			first := res[n-1].Content[0]
-			if first.OfThinking == nil && first.OfRedactedThinking == nil {
-				res[n-1].Content = append(append([]anthropic.ContentBlockParamUnion{}, leadingThoughts...), res[n-1].Content...)
-			} else {
-				useBlocks = append(append([]anthropic.ContentBlockParamUnion{}, leadingThoughts...), useBlocks...)
-			}
+		if n := len(res); n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant &&
+			res[n-1].Content[0].OfThinking == nil && res[n-1].Content[0].OfRedactedThinking == nil {
+			res[n-1].Content = slices.Concat(leadingThoughts, res[n-1].Content)
 		} else {
-			useBlocks = append(append([]anthropic.ContentBlockParamUnion{}, leadingThoughts...), useBlocks...)
+			useBlocks = slices.Concat(leadingThoughts, useBlocks)
 		}
 	}
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)

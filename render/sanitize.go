@@ -50,27 +50,11 @@ func sanitizeRenderedANSI(s string) string {
 			switch s[i+1] {
 			case '[':
 				// CSI: preserve only valid SGR (\x1b[[0-9;:]*m).
-				j := i + 2
-				sgrParams := true
-				for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
-					if !((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
-						sgrParams = false
-					}
-					j++
+				end, isSGR := scanCSI(s, i+2)
+				if isSGR {
+					b.WriteString(s[i:end])
 				}
-				hasIntermediates := false
-				for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
-					hasIntermediates = true
-					j++
-				}
-				if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-					finalByte := s[j]
-					j++
-					if sgrParams && !hasIntermediates && finalByte == 'm' {
-						b.WriteString(s[i:j])
-					}
-				}
-				i = j
+				i = end
 			case ']':
 				// OSC: terminated by BEL (\x07), ST (\x1b\\), C1 ST (\u009c), CAN/SUB, or ESC.
 				i = skipStringEscape(s, i+2, true)
@@ -113,17 +97,7 @@ func sanitizeRenderedANSI(s string) string {
 		if r >= 0x80 && r <= 0x9f {
 			switch r {
 			case 0x9b: // C1 CSI
-				j := i + size
-				for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
-					j++
-				}
-				for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
-					j++
-				}
-				if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-					j++
-				}
-				i = j
+				i, _ = scanCSI(s, i+size)
 			case 0x9d: // C1 OSC
 				i = skipStringEscape(s, i+size, true)
 			case 0x90, 0x98, 0x9e, 0x9f: // C1 DCS, SOS, PM, APC
@@ -139,13 +113,32 @@ func sanitizeRenderedANSI(s string) string {
 	return b.String()
 }
 
+func scanCSI(s string, start int) (end int, isSGR bool) {
+	j := start
+	sgrParams := true
+	for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+		if !((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
+			sgrParams = false
+		}
+		j++
+	}
+	hasIntermediates := false
+	for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
+		hasIntermediates = true
+		j++
+	}
+	if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+		finalByte := s[j]
+		j++
+		return j, sgrParams && !hasIntermediates && finalByte == 'm'
+	}
+	return j, false
+}
+
 func skipStringEscape(s string, i int, allowBEL bool) int {
 	for i < len(s) {
 		c := s[i]
-		if allowBEL && c == '\x07' {
-			return i + 1
-		}
-		if c == 0x18 || c == 0x1a { // CAN, SUB
+		if (allowBEL && c == '\x07') || c == 0x18 || c == 0x1a || c == 0x9c { // BEL, CAN, SUB, raw C1 ST
 			return i + 1
 		}
 		if c == '\x1b' {

@@ -488,3 +488,56 @@ func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T) {
+	c := &Client{}
+	state := newStreamState()
+	emit := func(models.Event) bool { return true }
+	hop1Usage := &interactions.Usage{
+		TotalInputTokens:   new(100),
+		TotalCachedTokens:  new(20),
+		TotalOutputTokens:  new(30),
+		TotalThoughtTokens: new(5),
+	}
+	stream := []*interactions.InteractionSSEStreamEvent{
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 0,
+			Step:  interactions.NewStep(interactions.ModelOutputStep{Content: textContent("part1")}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionStatusUpdate{
+			InteractionID: "int_1",
+			Status:        interactions.InteractionStatusUpdateStatusRequiresContinuation,
+			Usage:         hop1Usage,
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCompletedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{
+				ID:     "int_1",
+				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
+				Usage:  hop1Usage,
+			},
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 0,
+			Step:  interactions.NewStep(interactions.ModelOutputStep{Content: textContent("part2")}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCompletedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{
+				ID:     "int_1",
+				Status: interactions.InteractionSseEventInteractionStatusCompleted,
+				Usage: &interactions.Usage{
+					TotalInputTokens:  new(50),
+					TotalOutputTokens: new(10),
+				},
+			},
+		})),
+	}
+	for i, ev := range stream {
+		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
+			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	got := state.totalUsage()
+	if got == nil || got.InputTokens != 150 || got.InputTokensCached != 20 || got.OutputTokens != 40 || got.OutputTokensReasoning != 5 {
+		t.Fatalf("got usage %+v, want in=150 cached=20 out=40 reasoning=5", got)
+	}
+}

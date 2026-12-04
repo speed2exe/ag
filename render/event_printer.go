@@ -187,10 +187,10 @@ func (ep *EventPrinter) Print(event models.Event) {
 func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
 	ep.totalTokens.Add(*usage)
 	ep.printBadge(printer.BgYellow, printer.ColorYellow,
-		fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)\n",
+		fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)",
 			usage.InputTokens, usage.InputTokensCached, usage.OutputTokens, usage.OutputTokensReasoning,
 			ep.totalTokens.InputTokens, ep.totalTokens.InputTokensCached, ep.totalTokens.OutputTokens, ep.totalTokens.OutputTokensReasoning),
-		printer.Reset,
+		printer.Reset, "\n",
 	)
 }
 

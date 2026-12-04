@@ -1,6 +1,7 @@
 package a2aserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -107,10 +108,7 @@ func New(rt *app.Runtime) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-	effectiveCard := publicCard
-	if extendedCard != nil {
-		effectiveCard = extendedCard
-	}
+	effectiveCard := cmp.Or(extendedCard, publicCard)
 	var hasContext func(string) bool
 	if rt.Store != nil {
 		hasContext = func(id string) bool {
@@ -210,9 +208,6 @@ func defaultHTTPURL(listenAddr string) string {
 	if addr, ok := normalizeListenAddr(listenAddr); ok {
 		return "http://" + addr
 	}
-	if strings.HasPrefix(listenAddr, "http://") || strings.HasPrefix(listenAddr, "https://") {
-		return strings.TrimRight(listenAddr, "/")
-	}
 	return "http://127.0.0.1:8080"
 }
 
@@ -232,11 +227,7 @@ func buildRequestHandler(
 	taskStore *fileTaskStore,
 	pushStore *filePushConfigStore,
 ) (a2asrv.RequestHandler, error) {
-	enforcedCard := publicCard
-	if extendedCard != nil {
-		enforcedCard = extendedCard
-	}
-	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(enforcedCard)
+	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(cmp.Or(extendedCard, publicCard))
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
 	}

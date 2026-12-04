@@ -95,21 +95,11 @@ func (t *fnCallTracker) getOrCreate(itemID string, outputIndex int64) *pendingFn
 }
 
 func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(models.Event) bool) bool {
-	if call == nil || call.emitted || (call.callID == "" && call.name == "") {
+	if call == nil || call.emitted || call.callID == "" || call.name == "" {
 		return true
 	}
 	call.emitted = true
-	if !emit(&models.OutputFnCall{CallId: call.callID, Name: call.name}) {
-		return false
-	}
-	args := call.deltaArgs.String()
-	if args == "" {
-		args = cmp.Or(fallbackArgs, call.addedArgs)
-	}
-	if args != "" {
-		return emit(&models.OutputFnArgs{Args: args})
-	}
-	return true
+	return provider.EmitFnCall(call.callID, call.name, call.deltaArgs.String(), cmp.Or(fallbackArgs, call.addedArgs), emit)
 }
 
 type streamState struct {
@@ -184,8 +174,8 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 				return false, nil
 			}
 		}
-		if hasResponseUsage(ev.Response.Usage) {
-			if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
+		if u := tokenUsageFromResponse(ev.Response.Usage); !u.IsZero() {
+			if !emit(u) {
 				return false, nil
 			}
 		}
@@ -193,15 +183,15 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 			return false, fmt.Errorf("response refused: %s", s.refusal.String())
 		}
 	case "response.incomplete":
-		if hasResponseUsage(ev.Response.Usage) {
-			if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
+		if u := tokenUsageFromResponse(ev.Response.Usage); !u.IsZero() {
+			if !emit(u) {
 				return false, nil
 			}
 		}
 		return false, fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
 	case "response.failed":
-		if hasResponseUsage(ev.Response.Usage) {
-			_ = emit(tokenUsageFromResponse(ev.Response.Usage))
+		if u := tokenUsageFromResponse(ev.Response.Usage); !u.IsZero() {
+			_ = emit(u)
 		}
 		return false, fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
 	case "error":
@@ -260,11 +250,6 @@ func (c *Client) GenerateStream(
 		}
 		return nil
 	})
-}
-
-func hasResponseUsage(usage responses.ResponseUsage) bool {
-	return usage.InputTokens > 0 || usage.OutputTokens > 0 ||
-		usage.InputTokensDetails.CachedTokens > 0 || usage.OutputTokensDetails.ReasoningTokens > 0
 }
 
 func tokenUsageFromResponse(usage responses.ResponseUsage) *models.TokenUsage {

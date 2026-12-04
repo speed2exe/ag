@@ -462,3 +462,20 @@ func TestStoreDatabaseAndSidecarPermissions(t *testing.T) {
 	checkPerm("tightened wal", dbPath+"-wal", true)
 	checkPerm("tightened shm", dbPath+"-shm", true)
 }
+
+func TestSaveAndLoadContextInvalidUTF8(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "test.db"))
+	bad := "prefix\xff\xfe-suffix"
+	if err := s.SaveContext("utf8-ctx", []models.Message{
+		&models.UserPrompt{Text: bad},
+	}); err != nil {
+		t.Fatalf("SaveContext with invalid UTF-8 failed: %v", err)
+	}
+	msgs, err := s.LoadContext("utf8-ctx")
+	if err != nil {
+		t.Fatalf("LoadContext failed: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+}

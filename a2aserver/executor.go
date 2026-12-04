@@ -214,10 +214,7 @@ func (e *agentExecutor) executeTurn(
 	}
 
 	lastErr, safeClientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
-	if stopped || tr.aborted() {
-		if stopped {
-			tr.emitShutdown()
-		}
+	if tr.aborted() || stopped {
 		return
 	}
 
@@ -260,7 +257,7 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	if tr.aborted() || !sink.finish(false) || tr.aborted() {
+	if tr.aborted() || !sink.finish(false) {
 		return
 	}
 	tr.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)

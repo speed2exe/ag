@@ -54,10 +54,11 @@ func newAgent(rawURL string, card *a2acore.AgentCard, client *a2aclient.Client) 
 
 // Clients manages a collection of initialized A2A agent clients.
 type Clients struct {
-	agents    []*agent
-	toolsOnce sync.Once
-	tools     []*tool.Tool
-	closeOnce sync.Once
+	agents        []*agent
+	httpTransport *http.Transport
+	toolsOnce     sync.Once
+	tools         []*tool.Tool
+	closeOnce     sync.Once
 }
 
 // New resolves agent cards and initializes A2A clients for each configured URL.
@@ -85,7 +86,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 		},
 		CardParser: compatCardParser(),
 	}
-	factory := newClientFactory()
+	factory, httpTransport := newClientFactory()
 
 	results := make([]*agent, len(unique))
 	logs := make([]string, len(unique))
@@ -114,7 +115,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	}
 	wg.Wait()
 
-	c := &Clients{}
+	c := &Clients{httpTransport: httpTransport}
 	for i, a := range results {
 		if log != nil && logs[i] != "" {
 			log(logs[i])
@@ -137,6 +138,9 @@ func (c *Clients) Close() {
 			if a.client != nil {
 				_ = a.client.Destroy()
 			}
+		}
+		if c.httpTransport != nil {
+			c.httpTransport.CloseIdleConnections()
 		}
 	})
 }

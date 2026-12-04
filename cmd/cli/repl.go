@@ -81,6 +81,7 @@ func (r *cliRunner) processPrompt(
 	}
 
 	endTurn := r.subObs.beginTurn()
+	defer endTurn()
 	nextCtxId, eventStream := r.agent.Run(ctx, contextId, userPrompt)
 	for ev := range eventStream {
 		r.subObs.printRoot(ev)
@@ -99,7 +100,7 @@ func (r *cliRunner) processPrompt(
 		}
 	}
 	if persisted {
-		r.printer.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
+		r.printer.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s", nextCtxId), printer.Reset, "\n")
 	}
 	if !focus.Stop() && ctx.Err() == nil {
 		r.printer.Print(printer.Bell)

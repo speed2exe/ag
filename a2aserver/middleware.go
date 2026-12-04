@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime/debug"
+	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -90,7 +91,8 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if err != nil {
 		return ctx, nil, err
 	}
-	if txt == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasNonEmptyReferenceTask(sendReq.Message.ReferenceTasks) {
+	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
+	if txt == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
 	}
 	ctx = withValidatedSend(ctx, validatedSend{
@@ -98,15 +100,6 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 		messageText:     txt,
 	})
 	return ctx, nil, nil
-}
-
-func hasNonEmptyReferenceTask(ids []a2a.TaskID) bool {
-	for _, id := range ids {
-		if id != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // cappedReferencedTasksLoader wraps a2asrv.ReferencedTasksLoader to deduplicate

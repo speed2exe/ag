@@ -162,11 +162,6 @@ static int ag_set_io_stream(lua_State *state, const char *name, FILE *file) {
 }
 
 static int ag_configure_runtime(lua_State *state) {
-	lua_pushcfunction(state, ag_lua_is_cancelled);
-	lua_setfield(state, LUA_REGISTRYINDEX, "ag_is_cancelled");
-	lua_pushcfunction(state, ag_lua_install_hook);
-	lua_setfield(state, LUA_REGISTRYINDEX, "ag_install_hook");
-
 	const char *setup =
 		"local is_cancelled, install_hook = ... "
 		"local stdout, select, tostring, error, type = io.stdout, select, tostring, error, type "
@@ -197,21 +192,17 @@ static int ag_configure_runtime(lua_State *state) {
 		"    end "
 		"  end "
 		"end "
+		"local function check_cancel(ok, ...) "
+		"  if not ok and is_cancelled() then error('Lua execution cancelled') end "
+		"  return ok, ... "
+		"end "
 		"local orig_pcall = pcall "
 		"function pcall(fn, ...) "
-		"  local function check(ok, ...) "
-		"    if not ok and is_cancelled() then error('Lua execution cancelled') end "
-		"    return ok, ... "
-		"  end "
-		"  return check(orig_pcall(fn, ...)) "
+		"  return check_cancel(orig_pcall(fn, ...)) "
 		"end "
 		"local orig_xpcall = xpcall "
 		"function xpcall(fn, msgh, ...) "
-		"  local function check(ok, ...) "
-		"    if not ok and is_cancelled() then error('Lua execution cancelled') end "
-		"    return ok, ... "
-		"  end "
-		"  return check(orig_xpcall(fn, msgh, ...)) "
+		"  return check_cancel(orig_xpcall(fn, msgh, ...)) "
 		"end "
 		"local orig_load = load "
 		"function load(chunk, chunkname, mode, ...) "
@@ -269,8 +260,8 @@ static int ag_configure_runtime(lua_State *state) {
 	if (status != LUA_OK) {
 		return status;
 	}
-	lua_getfield(state, LUA_REGISTRYINDEX, "ag_is_cancelled");
-	lua_getfield(state, LUA_REGISTRYINDEX, "ag_install_hook");
+	lua_pushcfunction(state, ag_lua_is_cancelled);
+	lua_pushcfunction(state, ag_lua_install_hook);
 	return lua_pcall(state, 2, 0, 0);
 }
 

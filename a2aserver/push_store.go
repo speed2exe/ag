@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -110,13 +111,9 @@ func (s *filePushConfigStore) saveTaskConfig(taskID a2a.TaskID, toSave *a2a.Push
 	}
 	next[toSave.ID] = toSave
 
-	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
+	if err := s.commitTaskConfigs(taskID, next); err != nil {
 		return fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
 	}
-
-	s.mu.Lock()
-	s.configs[taskID] = next
-	s.mu.Unlock()
 	return nil
 }
 
@@ -172,13 +169,7 @@ func (s *filePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, confi
 	if len(next) == 0 {
 		return s.removeAllForTask(taskID)
 	}
-	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.configs[taskID] = next
-	s.mu.Unlock()
-	return nil
+	return s.commitTaskConfigs(taskID, next)
 }
 
 // DeleteAll implements push.ConfigStore.
@@ -186,6 +177,16 @@ func (s *filePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) er
 	unlock := s.taskLocks.lockUninterruptible(string(taskID))
 	defer unlock()
 	return s.removeAllForTask(taskID)
+}
+
+func (s *filePushConfigStore) commitTaskConfigs(taskID a2a.TaskID, next map[string]*a2a.PushConfig) error {
+	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.configs[taskID] = next
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *filePushConfigStore) removeAllForTask(taskID a2a.TaskID) error {
@@ -206,7 +207,7 @@ func validatePushConfig(cfg *a2a.PushConfig) error {
 		return errors.New("push config endpoint cannot be empty")
 	}
 	u, err := url.Parse(cfg.URL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
 		return fmt.Errorf("invalid push config endpoint URL %q: must be an http or https URL with a host", cfg.URL)
 	}
 	return nil

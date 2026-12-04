@@ -287,3 +287,11 @@ func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeRenderedANSIRawC1ST(t *testing.T) {
+	// Raw 8-bit C1 OSC (0x9d) terminated by raw 8-bit C1 ST (0x9c) must not swallow trailing text.
+	in := "a" + string([]byte{0x9d}) + "0;title" + string([]byte{0x9c}) + "b"
+	if got := sanitizeRenderedANSI(in); got != "ab" {
+		t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", in, got, "ab")
+	}
+}

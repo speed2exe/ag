@@ -713,3 +713,16 @@ func TestFormatStepStatusOmitsCompactWithoutTool(t *testing.T) {
 		t.Fatalf("formatStepStatus(31, 32, false) = %q, want %q", got, want)
 	}
 }
+
+func TestExecuteToolCallRecoversPanic(t *testing.T) {
+	tools := map[string]*tool.Tool{
+		"boom": {
+			Name: "boom",
+			Call: func(context.Context, []byte) ([]byte, error) { panic("kaboom") },
+		},
+	}
+	got := executeToolCall(t.Context(), tools, &models.ToolCall{CallId: "1", Name: "boom", Args: "{}"})
+	if !strings.Contains(got, "panic: kaboom") {
+		t.Fatalf("executeToolCall = %q, want panic error message", got)
+	}
+}

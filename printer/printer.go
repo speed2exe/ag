@@ -91,28 +91,25 @@ func (p *Printer) writeStringLocked(s string) (int, error) {
 	total := 0
 	for len(s) > 0 {
 		idx := strings.IndexAny(s, "\r\n")
-		if idx == -1 {
-			if p.atLineStart && p.indent > 0 {
-				if _, err := p.output.WriteString(p.indentStr); err != nil {
-					return total, err
-				}
-			}
-			p.atLineStart = false
-			n, err := p.output.WriteString(s)
-			return total + n, err
+		chunk := s
+		if idx >= 0 {
+			chunk = s[:idx]
 		}
-		if idx > 0 {
+		if len(chunk) > 0 {
 			if p.atLineStart && p.indent > 0 {
 				if _, err := p.output.WriteString(p.indentStr); err != nil {
 					return total, err
 				}
 			}
 			p.atLineStart = false
-			n, err := p.output.WriteString(s[:idx])
+			n, err := p.output.WriteString(chunk)
 			total += n
 			if err != nil {
 				return total, err
 			}
+		}
+		if idx == -1 {
+			return total, nil
 		}
 		end := idx + 1
 		if s[idx] == '\r' && end < len(s) && s[end] == '\n' {
@@ -194,6 +191,10 @@ func (p *Printer) flushLocked() {
 
 // Log writes str highlighted in yellow.
 func (p *Printer) Log(str string) {
+	if body, hasNL := strings.CutSuffix(str, "\n"); hasNL {
+		p.Print(ColorYellow, body, Reset, "\n")
+		return
+	}
 	p.Print(ColorYellow, str, Reset)
 }
 

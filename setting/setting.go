@@ -197,6 +197,9 @@ func parseConfigWithDefs(
 		cliValues, hasCLI := cliArgs[f.name]
 		if !hasCLI || f.additive {
 			if value, ok := lookupEnv(envName); ok {
+				if f.reset != nil {
+					f.reset()
+				}
 				if err := f.parse(value); err != nil {
 					return nil, fmt.Errorf("error parsing environment variable %s: %w", envName, err)
 				}
@@ -215,19 +218,18 @@ func parseConfigWithDefs(
 	}
 
 	if mode == ModeCLI {
+		if p.SessionKey != "" && p.ContextId != "" {
+			return nil, fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+		}
+		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
+			return nil, fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
+		}
 		if !stdinIsTerm && stdin != nil {
 			bs, err := io.ReadAll(stdin)
 			if err != nil {
 				return nil, fmt.Errorf("error reading user input from stdin: %w", err)
 			}
 			p.UserInput = string(bs)
-		}
-
-		if p.SessionKey != "" && p.ContextId != "" {
-			return nil, fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
-		}
-		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
-			return nil, fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
 		}
 	}
 	if mode == ModeA2AServer {
