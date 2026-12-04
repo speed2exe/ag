@@ -62,14 +62,21 @@ func (f flagDef) applyCLI(values []cliVal) error {
 		}
 		return nil
 	}
-	val := values[len(values)-1]
-	if !val.hasVal {
-		if f.isBool {
-			return f.parse("true")
+	for _, val := range values {
+		if !val.hasVal {
+			if f.isBool {
+				if err := f.parse("true"); err != nil {
+					return err
+				}
+				continue
+			}
+			return errMissingFlagValue
 		}
-		return errMissingFlagValue
+		if err := f.parse(val.raw); err != nil {
+			return err
+		}
 	}
-	return f.parse(val.raw)
+	return nil
 }
 
 func (s *Settings) flagDefsForMode(mode Mode) []flagDef {

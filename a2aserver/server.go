@@ -25,6 +25,8 @@ import (
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // HTTP route paths mounted by Server.
@@ -50,6 +52,7 @@ type Server struct {
 	httpServer   *http.Server
 	grpcListener net.Listener
 	grpcServer   *grpc.Server
+	executor     *agentExecutor
 
 	closeOnce sync.Once
 }
@@ -63,8 +66,8 @@ func New(rt *app.Runtime) (*Server, error) {
 	s := rt.Settings
 
 	authCfg := authConfig{
-		bearerToken:  s.A2aServerBearerToken,
-		apiKey:       s.A2aServerApiKey,
+		bearerToken:  strings.TrimSpace(s.A2aServerBearerToken),
+		apiKey:       strings.TrimSpace(s.A2aServerApiKey),
 		apiKeyHeader: s.A2aServerApiKeyHeader,
 	}
 
@@ -98,14 +101,26 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 
 	agent := rt.NewAgent(app.AgentOptions{
-		ExtraTools:        []*tool.Tool{requestInputTool()},
-		ExtraInstructions: []string{a2aSystemInstruction},
+		ExtraTools:            []*tool.Tool{requestInputTool()},
+		SubagentExcludedTools: []string{requestInputToolName},
+		ExtraInstructions:     []string{a2aSystemInstruction},
 	})
 	publicCard, extendedCard, err := buildAgentCards(s, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-	executor := newAgentExecutor(agent, contextMap, publicCard.DefaultOutputModes)
+	effectiveCard := publicCard
+	if extendedCard != nil {
+		effectiveCard = extendedCard
+	}
+	var hasContext func(string) bool
+	if rt.Store != nil {
+		hasContext = func(id string) bool {
+			ok, err := rt.Store.HasContext(id)
+			return err == nil && ok
+		}
+	}
+	executor := newAgentExecutor(agent, contextMap, effectiveCard.DefaultOutputModes, hasContext)
 
 	reqHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
@@ -128,7 +143,11 @@ func New(rt *app.Runtime) (*Server, error) {
 
 	var grpcSrv *grpc.Server
 	if grpcLn != nil {
-		grpcSrv = grpc.NewServer()
+		grpcSrv = grpc.NewServer(
+			grpc.MaxRecvMsgSize(maxHTTPRequestBodyBytes),
+			grpc.UnaryInterceptor(grpcUnaryPanicRecovery),
+			grpc.StreamInterceptor(grpcStreamPanicRecovery),
+		)
 		a2agrpcv1.NewHandler(reqHandler).RegisterWith(grpcSrv)
 		if s.A2aServerCompatV0 {
 			a2agrpcv0.NewHandler(reqHandler).RegisterWith(grpcSrv)
@@ -143,12 +162,127 @@ func New(rt *app.Runtime) (*Server, error) {
 		httpServer:   httpSrv,
 		grpcListener: grpcLn,
 		grpcServer:   grpcSrv,
+		executor:     executor,
 	}, nil
 }
 
 func recoverPanic(r any) error {
 	log.Errorf("a2aserver: recovered panic: %v\n%s", r, string(debug.Stack()))
 	return a2a.ErrInternalError
+}
+
+func grpcUnaryPanicRecovery(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = recoverPanic(r)
+			err = status.Error(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(ctx, req)
+}
+
+func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = recoverPanic(r)
+			err = status.Error(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(srv, ss)
+}
+
+// sendValidationInterceptor validates SendMessage / SendStreamingMessage
+// parameters (output modes, message parts, non-empty content) before a2asrv
+// mutates any stored task (preventing bad follow-up requests from failing
+// paused input-required tasks).
+type sendValidationInterceptor struct {
+	a2asrv.PassthroughCallInterceptor
+	outputModes []string
+}
+
+func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
+	if req == nil {
+		return ctx, nil, nil
+	}
+	sendReq, ok := req.Payload.(*a2a.SendMessageRequest)
+	if !ok || sendReq == nil {
+		return ctx, nil, nil
+	}
+	if sendReq.Message == nil {
+		return ctx, nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams)
+	}
+	var accepted []string
+	if sendReq.Config != nil {
+		accepted = sendReq.Config.AcceptedOutputModes
+	}
+	if _, err := negotiateOutputMode(v.outputModes, accepted); err != nil {
+		return ctx, nil, err
+	}
+	txt, err := formatMessageParts(sendReq.Message.Parts)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if txt == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasNonEmptyReferenceTask(sendReq.Message.ReferenceTasks) {
+		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
+	}
+	return ctx, nil, nil
+}
+
+func hasNonEmptyReferenceTask(ids []a2a.TaskID) bool {
+	for _, id := range ids {
+		if id != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// cappedReferencedTasksLoader wraps a2asrv.ReferencedTasksLoader to deduplicate
+// and cap referenced task IDs without mutating execCtx.Message.ReferenceTasks.
+type cappedReferencedTasksLoader struct {
+	loader *a2asrv.ReferencedTasksLoader
+	limit  int
+}
+
+var _ a2asrv.ExecutorContextInterceptor = (*cappedReferencedTasksLoader)(nil)
+
+func (c *cappedReferencedTasksLoader) Intercept(ctx context.Context, execCtx *a2asrv.ExecutorContext) (context.Context, error) {
+	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 {
+		return ctx, nil
+	}
+	dedup := dedupReferenceTasks(execCtx.Message.ReferenceTasks, c.limit)
+	if len(dedup) == 0 {
+		return ctx, nil
+	}
+	msgCopy := *execCtx.Message
+	msgCopy.ReferenceTasks = dedup
+	ctxCopy := *execCtx
+	ctxCopy.Message = &msgCopy
+	nextCtx, err := c.loader.Intercept(ctx, &ctxCopy)
+	if err != nil {
+		return nextCtx, err
+	}
+	execCtx.RelatedTasks = ctxCopy.RelatedTasks
+	return nextCtx, nil
+}
+
+func dedupReferenceTasks(ids []a2a.TaskID, limit int) []a2a.TaskID {
+	if len(ids) == 0 || limit <= 0 {
+		return nil
+	}
+	seen := make(map[a2a.TaskID]bool, min(len(ids), limit))
+	dedup := make([]a2a.TaskID, 0, min(len(ids), limit))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		dedup = append(dedup, id)
+		if len(dedup) >= limit {
+			break
+		}
+	}
+	return dedup
 }
 
 const maxHTTPRequestBodyBytes = 16 << 20 // 16 MiB pre-auth body limit
@@ -230,7 +364,11 @@ func buildRequestHandler(
 	taskStore *fileTaskStore,
 	pushStore *filePushConfigStore,
 ) (a2asrv.RequestHandler, error) {
-	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(publicCard)
+	enforcedCard := publicCard
+	if extendedCard != nil {
+		enforcedCard = extendedCard
+	}
+	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(enforcedCard)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
 	}
@@ -241,7 +379,10 @@ func buildRequestHandler(
 	if authCfg.enabled() {
 		interceptors = append(interceptors, newAuthInterceptor(authCfg))
 	}
-	interceptors = append(interceptors, cardEnforcer)
+	interceptors = append(interceptors,
+		cardEnforcer,
+		&sendValidationInterceptor{outputModes: executor.outputModes},
+	)
 
 	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
 		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,
@@ -251,7 +392,10 @@ func buildRequestHandler(
 		a2asrv.WithLogger(slog.Default()),
 		a2asrv.WithTaskStore(taskStore),
 		a2asrv.WithPushNotifications(pushStore, pushSender),
-		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
+		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{
+			loader: &a2asrv.ReferencedTasksLoader{Store: taskStore},
+			limit:  maxReferenceTasks,
+		}),
 		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
 	}
@@ -382,6 +526,11 @@ func (s *Server) shutdown() {
 		defer cancel()
 
 		var wg sync.WaitGroup
+		if s.executor != nil {
+			wg.Go(func() {
+				s.executor.shutdown(shutdownCtx)
+			})
+		}
 		if s.httpServer != nil {
 			wg.Go(func() {
 				if err := s.httpServer.Shutdown(shutdownCtx); err != nil {

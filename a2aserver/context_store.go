@@ -22,7 +22,7 @@ type contextMapStore struct {
 }
 
 func newContextMapStore(path string) (*contextMapStore, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create context map directory: %w", err)
 	}
 	s := &contextMapStore{

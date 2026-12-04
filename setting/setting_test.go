@@ -113,3 +113,71 @@ func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
 		t.Fatalf("DBPath = %q, want /tmp/custom.db", s2.DBPath)
 	}
 }
+
+func TestParseConfigRejectsMalformedEarlierRepeatedFlag(t *testing.T) {
+	if _, err := parseConfig(ModeCLI, []string{
+		"--llm-provider=bogus",
+		"--llm-provider=openai",
+	}, emptyEnv, true, nil); err == nil {
+		t.Fatal("expected error for invalid earlier --llm-provider value")
+	}
+	if _, err := parseConfig(ModeCLI, []string{
+		"--llm-provider=openai",
+		"--logging-enabled=notabool",
+		"--logging-enabled",
+	}, emptyEnv, true, nil); err == nil {
+		t.Fatal("expected error for invalid earlier --logging-enabled value")
+	}
+}
+
+func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
+	// Explicit empty/whitespace --session-path with --session-key must fail.
+	for _, sp := range []string{"", "   "} {
+		if _, err := parseConfig(ModeCLI, []string{
+			"--llm-provider=openai",
+			"--session-key=my-session",
+			"--session-path=" + sp,
+		}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--session-path") {
+			t.Fatalf("SessionPath=%q: got err=%v, want error mentioning --session-path", sp, err)
+		}
+	}
+
+	// Simulate home directory unavailable (default SessionPath == "") with --session-key.
+	p := defaultSettings()
+	p.SessionPath = ""
+	if _, err := parseConfigWithDefs(ModeCLI, &p, p.flagDefsForMode(ModeCLI), []string{
+		"--llm-provider=openai",
+		"--session-key=my-session",
+	}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--session-path") {
+		t.Fatalf("missing default SessionPath with --session-key: got err=%v, want error mentioning --session-path", err)
+	}
+
+	// Without --session-key, empty SessionPath is allowed.
+	p2 := defaultSettings()
+	p2.SessionPath = ""
+	if _, err := parseConfigWithDefs(ModeCLI, &p2, p2.flagDefsForMode(ModeCLI), []string{
+		"--llm-provider=openai",
+	}, emptyEnv, true, nil); err != nil {
+		t.Fatalf("expected empty SessionPath without --session-key to succeed, got %v", err)
+	}
+}
+
+func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
+	for _, dir := range []string{"", "   "} {
+		if _, err := parseConfig(ModeA2AServer, []string{
+			"--llm-provider=anthropic",
+			"--a2a-data-dir=" + dir,
+		}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
+			t.Fatalf("A2aServerDataDir=%q: got err=%v, want error mentioning --a2a-data-dir", dir, err)
+		}
+	}
+
+	// Simulate home directory unavailable (default A2aServerDataDir == "").
+	p := defaultSettings()
+	p.A2aServerDataDir = ""
+	if _, err := parseConfigWithDefs(ModeA2AServer, &p, p.flagDefsForMode(ModeA2AServer), []string{
+		"--llm-provider=anthropic",
+	}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
+		t.Fatalf("missing default A2aServerDataDir: got err=%v, want error mentioning --a2a-data-dir", err)
+	}
+}

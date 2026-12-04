@@ -64,6 +64,9 @@ type turnRunner struct {
 }
 
 func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	select {
 	case r.events <- ev:
 		return true

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +24,7 @@ import (
 	"github.com/speed2exe/ag/readline"
 	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
+	"github.com/speed2exe/ag/store"
 )
 
 func main() {
@@ -50,47 +52,110 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	defer rt.Close()
 
 	eventPrinter := render.NewEventPrinter(p)
+	subObs := newSubagentObserver(p, eventPrinter)
 	agent := rt.NewAgent(app.AgentOptions{
-		SubagentObserver: newSubagentObserver(p, eventPrinter),
+		SubagentObserver: subObs.Observe,
 	})
 	if setting.StdinIsTerm {
-		runInteractive(ctx, p, eventPrinter, rt, agent)
+		runInteractive(ctx, p, eventPrinter, subObs, rt, agent)
 	} else {
-		processPrompt(ctx, p, eventPrinter, agent, settings.ContextId, settings.UserInput, false)
+		ctxId := resolveInitialContextId(settings)
+		nextCtxId, persisted := processPrompt(ctx, p, eventPrinter, subObs, rt.Store, agent, ctxId, settings.UserInput, false)
+		if persisted {
+			persistSessionIfEnabled(settings, nextCtxId)
+		}
 	}
 	return nil
 }
 
-func newSubagentObserver(p *printer.Printer, rootEP *render.EventPrinter) func() (func(models.Event), func(string)) {
-	var mu sync.Mutex
-	stack := []*render.EventPrinter{rootEP}
-	return func() (func(models.Event), func(string)) {
-		mu.Lock()
-		parentEP := stack[len(stack)-1]
-		parentEP.FinishCurrentOutput()
-		p.Indent()
-		ep := render.NewEventPrinter(p)
-		stack = append(stack, ep)
-		mu.Unlock()
+type turnState struct {
+	active bool
+}
 
-		return ep.Print, func(ctxID string) {
-			mu.Lock()
-			ep.FinishCurrentOutput()
-			p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
-			p.UnIndent()
-			if len(stack) > 1 && stack[len(stack)-1] == ep {
-				stack = stack[:len(stack)-1]
-			}
-			mu.Unlock()
-		}
+type subagentObserver struct {
+	p       *printer.Printer
+	rootEP  *render.EventPrinter
+	mu      sync.Mutex
+	stack   []*render.EventPrinter
+	curTurn *turnState
+}
+
+func newSubagentObserver(p *printer.Printer, rootEP *render.EventPrinter) *subagentObserver {
+	return &subagentObserver{
+		p:      p,
+		rootEP: rootEP,
+		stack:  []*render.EventPrinter{rootEP},
 	}
 }
 
-func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *render.EventPrinter, rt *app.Runtime, agent *core.Agent) {
-	settings := rt.Settings
-	ctxId := settings.ContextId
+func (o *subagentObserver) beginTurn() func() {
+	ts := &turnState{active: true}
+	o.mu.Lock()
+	if o.curTurn != nil {
+		o.curTurn.active = false
+	}
+	for _, ep := range o.stack[1:] {
+		ep.FinishCurrentOutput()
+	}
+	o.curTurn = ts
+	o.stack = []*render.EventPrinter{o.rootEP}
+	o.mu.Unlock()
 
-	// Restore session-key -> context-ID mapping when enabled.
+	return func() {
+		o.mu.Lock()
+		ts.active = false
+		if o.curTurn == ts {
+			o.curTurn = nil
+			for _, ep := range o.stack[1:] {
+				ep.FinishCurrentOutput()
+			}
+			o.stack = []*render.EventPrinter{o.rootEP}
+			o.p.ResetIndent()
+		}
+		o.mu.Unlock()
+	}
+}
+
+func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
+	o.mu.Lock()
+	ts := o.curTurn
+	if ts == nil || !ts.active {
+		o.mu.Unlock()
+		return func(models.Event) {}, func(string) {}
+	}
+	parentEP := o.stack[len(o.stack)-1]
+	parentEP.FinishCurrentOutput()
+	o.p.Indent()
+	ep := render.NewEventPrinter(o.p)
+	o.stack = append(o.stack, ep)
+	o.mu.Unlock()
+
+	onEvent := func(ev models.Event) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if !ts.active {
+			return
+		}
+		ep.Print(ev)
+	}
+	onDone := func(ctxID string) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if !ts.active {
+			return
+		}
+		ep.FinishCurrentOutput()
+		o.p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
+		o.p.UnIndent()
+		if idx := slices.Index(o.stack[1:], ep); idx >= 0 {
+			o.stack = slices.Delete(o.stack, idx+1, idx+2)
+		}
+	}
+	return onEvent, onDone
+}
+
+func resolveInitialContextId(settings *setting.Settings) string {
+	ctxId := settings.ContextId
 	if settings.SessionKey != "" {
 		if sessions, err := loadSessions(settings.SessionPath); err != nil {
 			log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
@@ -100,6 +165,21 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 			log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
 		}
 	}
+	return ctxId
+}
+
+func persistSessionIfEnabled(settings *setting.Settings, ctxId string) {
+	if settings.SessionKey == "" || ctxId == "" {
+		return
+	}
+	if err := saveSession(settings.SessionPath, settings.SessionKey, ctxId); err != nil {
+		log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
+	}
+}
+
+func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *render.EventPrinter, subObs *subagentObserver, rt *app.Runtime, agent *core.Agent) {
+	settings := rt.Settings
+	ctxId := resolveInitialContextId(settings)
 
 	// Restore interactive prompt history from SQLite.
 	readline.StifleHistory(settings.HistoryMaxCount)
@@ -120,16 +200,17 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 		if !ok || ctx.Err() != nil {
 			return
 		}
-		readline.AddHistory(userPrompt)
+		if settings.HistoryMaxCount != 0 {
+			readline.AddHistory(userPrompt)
+		}
 		if err := rt.Store.AddHistory(userPrompt, settings.HistoryMaxCount); err != nil {
 			log.Errorf("failed to save prompt history: %v", err)
 		}
 
-		ctxId = processPrompt(ctx, p, eventPrinter, agent, ctxId, userPrompt, settings.BellOnDone)
-		if settings.SessionKey != "" && ctxId != "" {
-			if err := saveSession(settings.SessionPath, settings.SessionKey, ctxId); err != nil {
-				log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
-			}
+		nextCtxId, persisted := processPrompt(ctx, p, eventPrinter, subObs, rt.Store, agent, ctxId, userPrompt, settings.BellOnDone)
+		if persisted {
+			ctxId = nextCtxId
+			persistSessionIfEnabled(settings, ctxId)
 		}
 		if ctx.Err() != nil {
 			return
@@ -159,6 +240,18 @@ func loadSessions(path string) (map[string]string, error) {
 }
 
 func saveSession(path, key, ctxId string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("session file path must not be empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create directory: %w", err)
+	}
+	unlock, err := lockSessionFile(path)
+	if err != nil {
+		return fmt.Errorf("lock session file: %w", err)
+	}
+	defer unlock()
+
 	sessions, err := loadSessions(path)
 	if err != nil {
 		return fmt.Errorf("load existing sessions: %w", err)
@@ -168,9 +261,6 @@ func saveSession(path, key, ctxId string) error {
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create directory: %w", err)
-	}
 	return fileutil.WriteAtomic(path, data)
 }
 
@@ -178,11 +268,13 @@ func processPrompt(
 	ctx context.Context,
 	p *printer.Printer,
 	eventPrinter *render.EventPrinter,
+	subObs *subagentObserver,
+	st *store.Store,
 	agent *core.Agent,
 	contextId string,
 	userPrompt string,
 	notifyWhenUnfocused bool,
-) string {
+) (string, bool) {
 	// Cancel only the active turn on Ctrl+C without exiting the REPL.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
@@ -193,17 +285,32 @@ func processPrompt(
 		defer focus.Stop()
 	}
 
+	endTurn := subObs.beginTurn()
 	nextCtxId, eventStream := agent.Run(ctx, contextId, userPrompt)
 	for ev := range eventStream {
 		eventPrinter.Print(ev)
 	}
+	endTurn()
 	eventPrinter.FinishCurrentOutput()
-	p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
+
+	persisted := true
+	if st != nil {
+		exists, err := st.HasContext(nextCtxId)
+		if err != nil {
+			log.Warnf("failed to check whether context %s was persisted: %v", nextCtxId, err)
+			persisted = false
+		} else if !exists {
+			persisted = false
+		}
+	}
+	if persisted {
+		p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", nextCtxId), printer.Reset)
+	}
 	if !focus.Stop() && ctx.Err() == nil {
 		p.Print(printer.Bell)
 		p.Flush()
 	}
-	return nextCtxId
+	return nextCtxId, persisted
 }
 
 func getUserPrompt(ctx context.Context) (string, bool) {

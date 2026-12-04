@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/speed2exe/ag/llm/internal/provider"
@@ -74,6 +75,120 @@ func New(s *setting.Settings) (*Client, error) {
 	return &Client{client: client, model: s.GeminiModel}, nil
 }
 
+type pendingFnCall struct {
+	callID    string
+	name      string
+	startArgs string
+	deltaArgs strings.Builder
+	emitted   bool
+}
+
+type streamState struct {
+	pendingThoughts   []interactions.Step
+	committedUsage    models.TokenUsage
+	hopUsage          *models.TokenUsage
+	hasUsage          bool
+	terminalCompleted bool
+
+	// Buffers per-index function calls until step.stop (or conflicting step /
+	// EOF) so OutputFnCall and OutputFnArgs are emitted contiguously without
+	// interleaving across parallel calls or leaking stale state across hops.
+	fnOrder []int
+	fnCalls map[int]*pendingFnCall
+}
+
+func newStreamState() *streamState {
+	return &streamState{
+		fnCalls: make(map[int]*pendingFnCall),
+	}
+}
+
+func (s *streamState) recordHopUsage(u *interactions.Usage) {
+	if u == nil {
+		return
+	}
+	s.hopUsage = tokenUsageFromGemini(u)
+	s.hasUsage = true
+}
+
+func (s *streamState) commitHopUsage() {
+	if s.hopUsage == nil {
+		return
+	}
+	s.committedUsage.InputTokens += s.hopUsage.InputTokens
+	s.committedUsage.InputTokensCached += s.hopUsage.InputTokensCached
+	s.committedUsage.OutputTokens += s.hopUsage.OutputTokens
+	s.committedUsage.OutputTokensReasoning += s.hopUsage.OutputTokensReasoning
+	s.hopUsage = nil
+}
+
+func (s *streamState) totalUsage() *models.TokenUsage {
+	if !s.hasUsage {
+		return nil
+	}
+	tot := s.committedUsage
+	if s.hopUsage != nil {
+		tot.InputTokens += s.hopUsage.InputTokens
+		tot.InputTokensCached += s.hopUsage.InputTokensCached
+		tot.OutputTokens += s.hopUsage.OutputTokens
+		tot.OutputTokensReasoning += s.hopUsage.OutputTokensReasoning
+	}
+	return &tot
+}
+
+func (s *streamState) addFnCall(index int, call *pendingFnCall) {
+	if s.fnCalls == nil {
+		s.fnCalls = make(map[int]*pendingFnCall)
+	}
+	if _, exists := s.fnCalls[index]; !exists {
+		s.fnOrder = append(s.fnOrder, index)
+	}
+	s.fnCalls[index] = call
+}
+
+func (s *streamState) flushFnCall(index int, emit func(models.Event) bool) bool {
+	call, ok := s.fnCalls[index]
+	if !ok {
+		return true
+	}
+	delete(s.fnCalls, index)
+	if call.emitted {
+		return true
+	}
+	call.emitted = true
+	if !emit(&models.OutputFnCall{CallId: call.callID, Name: call.name}) {
+		return false
+	}
+	args := call.deltaArgs.String()
+	if args == "" {
+		args = call.startArgs
+	}
+	if args != "" {
+		return emit(&models.OutputFnArgs{Args: args})
+	}
+	return true
+}
+
+func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
+	for _, idx := range s.fnOrder {
+		if !s.flushFnCall(idx, emit) {
+			return false
+		}
+	}
+	s.fnOrder = nil
+	clear(s.fnCalls)
+	return true
+}
+
+func (s *streamState) resetHopSteps(emit func(models.Event) bool) bool {
+	if !s.flushAllFnCalls(emit) {
+		return false
+	}
+	s.fnCalls = make(map[int]*pendingFnCall)
+	s.fnOrder = nil
+	return true
+}
+
 // GenerateStream streams a Gemini Interactions API response as models.Event values.
 func (c *Client) GenerateStream(
 	ctx context.Context,
@@ -81,10 +196,18 @@ func (c *Client) GenerateStream(
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
+	steps := c.toSteps(messages)
+	if len(steps) == 0 {
+		return provider.ErrorStream(errors.New("no non-empty messages to send to Gemini API"))
+	}
+	geminiTools, err := toTools(tools)
+	if err != nil {
+		return provider.ErrorStream(err)
+	}
 	body := interactions.CreateModelInteraction{
 		Model:  interactions.Model(c.model),
-		Input:  new(interactions.NewInteractionsInput(c.toSteps(messages))),
-		Tools:  toTools(tools),
+		Input:  new(interactions.NewInteractionsInput(steps)),
+		Tools:  geminiTools,
 		Stream: new(true),
 		GenerationConfig: &interactions.GenerationConfig{
 			ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
@@ -108,15 +231,12 @@ func (c *Client) GenerateStream(
 		}
 		defer stream.Close()
 
-		var (
-			pendingThoughts []interactions.Step
-			usage           *models.TokenUsage
-		)
+		state := newStreamState()
 		for stream.Next() {
-			ok, err := c.handleSSEEvent(stream.Value(), emit, &pendingThoughts, &usage)
+			ok, err := c.handleSSEEvent(stream.Value(), emit, state)
 			if err != nil {
-				if usage != nil {
-					_ = emit(usage)
+				if u := state.totalUsage(); u != nil {
+					_ = emit(u)
 				}
 				return err
 			}
@@ -126,10 +246,21 @@ func (c *Client) GenerateStream(
 		}
 
 		if err := stream.Err(); err != nil {
+			if u := state.totalUsage(); u != nil {
+				_ = emit(u)
+			}
 			return fmt.Errorf("stream error: %w", err)
 		}
-		if usage != nil {
-			_ = emit(usage)
+		if !state.flushAllFnCalls(emit) {
+			return nil
+		}
+		if u := state.totalUsage(); u != nil {
+			if !emit(u) {
+				return nil
+			}
+		}
+		if !state.terminalCompleted {
+			return errors.New("stream truncated: ended before interaction.completed")
 		}
 		return nil
 	})
@@ -138,56 +269,128 @@ func (c *Client) GenerateStream(
 func (c *Client) handleSSEEvent(
 	ev *interactions.InteractionSSEStreamEvent,
 	emit func(models.Event) bool,
-	pendingThoughts *[]interactions.Step,
-	usage **models.TokenUsage,
+	state *streamState,
 ) (bool, error) {
+	if ev == nil {
+		return true, nil
+	}
 	var out models.Event
 	switch ev.Data.Type {
 	case interactions.InteractionSSEEventTypeStepStart:
-		fc := ev.GetDataStepStart().GetStepFunctionCall()
-		if fc == nil {
+		start := ev.GetDataStepStart()
+		if start == nil {
 			return true, nil
 		}
-		if len(*pendingThoughts) > 0 {
-			c.thoughts.put(fc.ID, *pendingThoughts)
-			*pendingThoughts = nil
+		if thought := start.GetStepThought(); thought != nil {
+			if len(state.fnCalls) > 0 {
+				if !state.flushAllFnCalls(emit) {
+					return false, nil
+				}
+			}
+			if sig := deref(thought.GetSignature()); sig != "" {
+				state.pendingThoughts = append(state.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
+			}
+			for _, item := range thought.GetSummary() {
+				if item.TextContent != nil && item.TextContent.Text != "" {
+					if !emit(&models.OutputReasoning{Reasoning: item.TextContent.Text}) {
+						return false, nil
+					}
+				}
+			}
+			return true, nil
 		}
-		if !emit(&models.OutputFnCall{CallId: fc.ID, Name: fc.Name}) {
-			return false, nil
+		if mo := start.GetStepModelOutput(); mo != nil {
+			if len(state.fnCalls) > 0 {
+				if !state.flushAllFnCalls(emit) {
+					return false, nil
+				}
+			}
+			for _, item := range mo.GetContent() {
+				if item.TextContent != nil && item.TextContent.Text != "" {
+					if !emit(&models.OutputText{Text: item.TextContent.Text}) {
+						return false, nil
+					}
+				}
+			}
+			return true, nil
 		}
+		fc := start.GetStepFunctionCall()
+		if fc == nil {
+			if _, exists := state.fnCalls[start.Index]; exists {
+				if !state.flushAllFnCalls(emit) {
+					return false, nil
+				}
+			}
+			return true, nil
+		}
+		if _, exists := state.fnCalls[start.Index]; exists {
+			if !state.flushAllFnCalls(emit) {
+				return false, nil
+			}
+		}
+		if len(state.pendingThoughts) > 0 {
+			c.thoughts.put(fc.ID, state.pendingThoughts)
+			state.pendingThoughts = nil
+		}
+		var startArgs string
 		if len(fc.Arguments) > 0 {
 			bs, err := json.Marshal(fc.Arguments)
 			if err != nil {
 				return false, fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
 			}
-			out = &models.OutputFnArgs{Args: string(bs)}
+			startArgs = string(bs)
 		}
+		state.addFnCall(start.Index, &pendingFnCall{
+			callID:    fc.ID,
+			name:      fc.Name,
+			startArgs: startArgs,
+		})
 	case interactions.InteractionSSEEventTypeStepDelta:
-		out = translateStepDelta(ev.GetDataStepDelta(), pendingThoughts)
+		delta := ev.GetDataStepDelta()
+		out = translateStepDelta(delta, state)
+	case interactions.InteractionSSEEventTypeStepStop:
+		if stop := ev.GetDataStepStop(); stop != nil {
+			if !state.flushFnCall(stop.Index, emit) {
+				return false, nil
+			}
+		}
 	case interactions.InteractionSSEEventTypeInteractionCompleted:
 		completed := ev.GetDataInteractionCompleted()
 		if completed != nil {
 			interaction := completed.GetInteraction()
-			if interaction.Usage != nil {
-				*usage = tokenUsageFromGemini(interaction.Usage)
-			}
+			state.recordHopUsage(interaction.Usage)
 			switch interaction.Status {
 			case interactions.InteractionSseEventInteractionStatusRequiresContinuation:
-				// Continuation hop; keep streaming without emitting TokenUsage yet.
+				// Continuation hop; flush pending calls, reset per-hop step
+				// state, accumulate hop usage, and keep streaming.
+				if !state.resetHopSteps(emit) {
+					return false, nil
+				}
+				state.commitHopUsage()
+				state.terminalCompleted = false
 			case interactions.InteractionSseEventInteractionStatusFailed,
 				interactions.InteractionSseEventInteractionStatusCancelled,
 				interactions.InteractionSseEventInteractionStatusIncomplete,
 				interactions.InteractionSseEventInteractionStatusBudgetExceeded:
 				return false, fmt.Errorf("interaction %s", interaction.Status)
+			default:
+				if !state.flushAllFnCalls(emit) {
+					return false, nil
+				}
+				state.terminalCompleted = true
 			}
 		}
 	case interactions.InteractionSSEEventTypeInteractionStatusUpdate:
 		upd := ev.GetDataInteractionStatusUpdate()
 		if upd != nil {
-			if upd.Usage != nil {
-				*usage = tokenUsageFromGemini(upd.Usage)
-			}
+			state.recordHopUsage(upd.Usage)
 			switch upd.Status {
+			case interactions.InteractionStatusUpdateStatusRequiresContinuation:
+				if !state.resetHopSteps(emit) {
+					return false, nil
+				}
+				state.commitHopUsage()
+				state.terminalCompleted = false
 			case interactions.InteractionStatusUpdateStatusFailed,
 				interactions.InteractionStatusUpdateStatusCancelled,
 				interactions.InteractionStatusUpdateStatusIncomplete,
@@ -215,25 +418,29 @@ func tokenUsageFromGemini(u *interactions.Usage) *models.TokenUsage {
 	}
 }
 
-func translateStepDelta(delta *interactions.StepDelta, pendingThoughts *[]interactions.Step) models.Event {
+func translateStepDelta(delta *interactions.StepDelta, state *streamState) models.Event {
 	if delta == nil {
 		return nil
 	}
 	switch delta.Delta.Type {
 	case interactions.StepDeltaDataTypeText:
-		if td := delta.GetDeltaText(); td != nil {
+		if td := delta.GetDeltaText(); td != nil && td.Text != "" {
 			return &models.OutputText{Text: td.Text}
 		}
 	case interactions.StepDeltaDataTypeThoughtSummary:
-		if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil {
+		if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil && thought.Text != "" {
 			return &models.OutputReasoning{Reasoning: thought.Text}
 		}
 	case interactions.StepDeltaDataTypeThoughtSignature:
 		if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
-			*pendingThoughts = append(*pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
+			state.pendingThoughts = append(state.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
 		}
 	case interactions.StepDeltaDataTypeArgumentsDelta:
 		if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
+			if call, ok := state.fnCalls[delta.Index]; ok {
+				call.deltaArgs.WriteString(args)
+				return nil
+			}
 			return &models.OutputFnArgs{Args: args}
 		}
 	}
@@ -249,9 +456,15 @@ func (c *Client) toSteps(messages []models.Message) []interactions.Step {
 	provider.WalkMessages("Gemini", messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
+			if text == "" {
+				return
+			}
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(text)}))
 		},
 		Assistant: func(text string) {
+			if text == "" {
+				return
+			}
 			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(text)}))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
@@ -277,16 +490,20 @@ func (c *Client) toSteps(messages []models.Message) []interactions.Step {
 	return steps
 }
 
-func toTools(tools []*tool.Tool) []interactions.Tool {
+func toTools(tools []*tool.Tool) ([]interactions.Tool, error) {
 	res := make([]interactions.Tool, 0, len(tools))
 	for _, t := range tools {
+		params, err := provider.UnmarshalToolSchema[map[string]any](t)
+		if err != nil {
+			return nil, err
+		}
 		res = append(res, interactions.NewTool(interactions.Function{
 			Name:        new(t.Name),
 			Description: t.Description,
-			Parameters:  provider.UnmarshalToolSchema[map[string]any](t),
+			Parameters:  params,
 		}))
 	}
-	return res
+	return res, nil
 }
 
 func deref[T any](p *T) (v T) {

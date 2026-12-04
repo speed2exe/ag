@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,4 +285,173 @@ func containsSubstring(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestBashNonUTF8Output(t *testing.T) {
+	bashTool := Bash()
+	args, _ := json.Marshal(models.BashInput{Command: `printf 'ok\377'`})
+	raw, err := bashTool.Call(t.Context(), args)
+	if err != nil {
+		t.Fatalf("bash tool failed on non-UTF-8 output: %v", err)
+	}
+	var out models.BashOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal bash output: %v", err)
+	}
+	if !strings.Contains(out.Stdout, "ok\ufffd") {
+		t.Fatalf("Stdout = %q, want to contain %q", out.Stdout, "ok\ufffd")
+	}
+}
+
+func TestLuaSandboxHardeningAndCumulativeBytes(t *testing.T) {
+	luaTool := Lua()
+
+	t.Run("package cpath and C searchers cleared", func(t *testing.T) {
+		args, _ := json.Marshal(models.LuaInput{
+			Name:   "cpath.lua",
+			Script: `return package.cpath == "" and package.loadlib == nil and package.searchers[3] == nil and package.searchers[4] == nil`,
+		})
+		raw, err := luaTool.Call(t.Context(), args)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var out models.LuaOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if out.Result != true {
+			t.Fatalf("Result = %v, want true", out.Result)
+		}
+	})
+
+	t.Run("load rejects binary bytecode", func(t *testing.T) {
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "bytecode.lua",
+			Script: `
+				local bin = string.dump(function() return 1 end)
+				local f1, e1 = load(bin, "bin", "b")
+				local f2, e2 = load(bin)
+				return f1 == nil and e1 ~= nil and f2 == nil and e2 ~= nil
+			`,
+		})
+		raw, err := luaTool.Call(t.Context(), args)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var out models.LuaOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if out.Result != true {
+			t.Fatalf("Result = %v, want true", out.Result)
+		}
+	})
+
+	t.Run("shared string amplification bounded", func(t *testing.T) {
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "amp.lua",
+			Script: `
+				local big = string.rep("a", 1024 * 1024)
+				local t = {}
+				for i = 1, 20 do t[i] = big end
+				return t
+			`,
+		})
+		_, err := luaTool.Call(t.Context(), args)
+		if err == nil {
+			t.Fatal("expected error for cumulative string bytes exceeding limit")
+		}
+	})
+
+	t.Run("require rejects binary bytecode but allows text modules", func(t *testing.T) {
+		dir := t.TempDir()
+		textModPath := filepath.Join(dir, "textmod.lua")
+		if err := os.WriteFile(textModPath, []byte("return { answer = 42 }\n"), 0o600); err != nil {
+			t.Fatalf("write text module: %v", err)
+		}
+		binModPath := filepath.Join(dir, "binmod.lua")
+		pathPattern := filepath.Join(dir, "?.lua")
+
+		// Write a binary bytecode file using string.dump from inside Lua, then verify
+		// require rejects it while still allowing the text module.
+		script := fmt.Sprintf(`
+			local f = assert(io.open(%q, "wb"))
+			f:write(string.dump(function() return { hacked = true } end))
+			f:close()
+
+			package.path = %q
+			local mod = require("textmod")
+			local ok, err = pcall(require, "binmod")
+			return {
+				text_answer = mod.answer,
+				bin_ok = ok,
+				bin_err = tostring(err),
+			}
+		`, binModPath, pathPattern)
+
+		args, _ := json.Marshal(models.LuaInput{
+			Name:   "require_test.lua",
+			Script: script,
+		})
+		raw, err := luaTool.Call(t.Context(), args)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var out models.LuaOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		m, ok := out.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected result type: %#v", out.Result)
+		}
+		if m["text_answer"] != float64(42) {
+			t.Fatalf("text_answer = %#v, want 42", m["text_answer"])
+		}
+		if m["bin_ok"] != false {
+			t.Fatalf("expected require('binmod') to fail, got result: %#v", m)
+		}
+		binErr, _ := m["bin_err"].(string)
+		if !strings.Contains(binErr, "binary") {
+			t.Fatalf("bin_err = %q, want error mentioning binary chunk", binErr)
+		}
+	})
+
+	t.Run("loadfile and dofile reject nil filename instead of blocking on stdin", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "nil_file.lua",
+			Script: `
+				local lf, lerr = loadfile()
+				local dok, derr = pcall(dofile)
+				return {
+					lf_nil = lf == nil,
+					lerr = tostring(lerr),
+					dok = dok,
+					derr = tostring(derr),
+				}
+			`,
+		})
+		raw, err := luaTool.Call(ctx, args)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var out models.LuaOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		m, ok := out.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected result type: %#v", out.Result)
+		}
+		if m["lf_nil"] != true || m["dok"] != false {
+			t.Fatalf("expected loadfile() and dofile() to reject nil filename, got %#v", m)
+		}
+		if !strings.Contains(fmt.Sprint(m["lerr"]), "filename must be a string") ||
+			!strings.Contains(fmt.Sprint(m["derr"]), "filename must be a string") {
+			t.Fatalf("unexpected error messages: %#v", m)
+		}
+	})
 }

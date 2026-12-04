@@ -3,7 +3,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"strings"
@@ -43,19 +45,40 @@ func Stream(ctx context.Context, run func(emit func(models.Event) bool) error) <
 	return events
 }
 
+// ErrorStream returns a closed, 1-buffered event channel containing a single
+// *models.OutputErr for err. It is used for synchronous validation or
+// conversion errors before spawning a streaming goroutine.
+func ErrorStream(err error) <-chan models.Event {
+	events := make(chan models.Event, 1)
+	if err != nil {
+		events <- &models.OutputErr{Err: err.Error()}
+	}
+	close(events)
+	return events
+}
+
 // JoinInstructions joins system instruction blocks separated by blank lines.
 func JoinInstructions(instructions []string) string {
 	return strings.Join(instructions, "\n\n")
 }
 
-// UnmarshalToolSchema unmarshals a tool's JSON Schema bytes into T.
-// Panics if the tool's InputSchema is invalid JSON (a programmer error).
-func UnmarshalToolSchema[T any](t *tool.Tool) T {
+// UnmarshalToolSchema unmarshals a tool's JSON Schema object bytes into T.
+func UnmarshalToolSchema[T any](t *tool.Tool) (T, error) {
 	var schema T
-	if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
-		panic(fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err))
+	if t == nil {
+		return schema, fmt.Errorf("missing tool input schema for tool <nil>")
 	}
-	return schema
+	trimmed := bytes.TrimSpace(t.InputSchema)
+	if len(trimmed) == 0 {
+		return schema, fmt.Errorf("missing tool input schema for tool %s", t.Name)
+	}
+	if jsontext.Value(trimmed).Kind() != '{' {
+		return schema, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
+	}
+	if err := json.Unmarshal(trimmed, &schema); err != nil {
+		return schema, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
+	}
+	return schema, nil
 }
 
 // ParseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil
@@ -63,7 +86,9 @@ func UnmarshalToolSchema[T any](t *tool.Tool) T {
 func ParseToolArgsMap(raw string) map[string]any {
 	var args map[string]any
 	if raw != "" {
-		_ = json.Unmarshal([]byte(raw), &args)
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			args = map[string]any{}
+		}
 	}
 	if args == nil {
 		args = map[string]any{}
@@ -71,9 +96,20 @@ func ParseToolArgsMap(raw string) map[string]any {
 	return args
 }
 
+// NormalizeToolArgsJSON ensures raw tool arguments are a valid JSON object
+// string, falling back to "{}" if raw is empty or malformed.
+func NormalizeToolArgsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" && jsontext.Value(trimmed).Kind() == '{' && jsontext.Value(trimmed).IsValid() {
+		return trimmed
+	}
+	return "{}"
+}
+
 // MessageHandler receives normalized conversation messages from WalkMessages.
 // SystemReminder defaults to User when nil. When RequireLeadingUser is true,
-// assistant and tool-call messages preceding the first user message are skipped.
+// assistant and tool-call messages preceding the first non-empty user message
+// are skipped.
 type MessageHandler struct {
 	RequireLeadingUser bool
 	User               func(text string)
@@ -86,26 +122,48 @@ type MessageHandler struct {
 // provider, enforcing shared invariants:
 //   - panics on unexpanded *models.ContextId or unknown message types,
 //   - omits *models.AgentReasoning (providers lack persisted signatures/IDs),
-//   - deduplicates repeated non-empty ToolCall.CallId entries, and
+//   - skips nil messages and ToolCall entries with empty CallId or Name,
+//   - deduplicates repeated ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
 	seenCallIds := make(map[string]bool)
 	seenUser := false
 	for _, msg := range messages {
+		if msg == nil {
+			continue
+		}
 		switch m := msg.(type) {
 		case *models.ContextId:
+			if m == nil {
+				continue
+			}
 			panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
 		case *models.Summary:
-			seenUser = true
+			if m == nil {
+				continue
+			}
+			if m.Text != "" {
+				seenUser = true
+			}
 			h.User(m.Text)
 		case *models.UserPrompt:
-			seenUser = true
+			if m == nil {
+				continue
+			}
+			if m.Text != "" {
+				seenUser = true
+			}
 			h.User(m.Text)
 		case *models.SystemReminder:
+			if m == nil {
+				continue
+			}
 			if h.SystemReminder != nil {
 				h.SystemReminder(m.Text)
 			} else {
-				seenUser = true
+				if m.Text != "" {
+					seenUser = true
+				}
 				h.User(m.Text)
 			}
 		case *models.AgentReasoning:
@@ -116,24 +174,28 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			}
 			switch m := m.(type) {
 			case *models.AgentResponse:
+				if m == nil {
+					continue
+				}
 				h.Assistant(m.Text)
 			case *models.OutputErr:
+				if m == nil {
+					continue
+				}
 				h.Assistant(m.Err)
 			case *models.ToolCalls:
-				if len(m.Items) == 0 {
+				if m == nil || len(m.Items) == 0 {
 					continue
 				}
 				items := make([]*models.ToolCall, 0, len(m.Items))
 				for _, tc := range m.Items {
-					if tc == nil {
+					if tc == nil || tc.CallId == "" || tc.Name == "" {
 						continue
 					}
-					if tc.CallId != "" {
-						if seenCallIds[tc.CallId] {
-							continue
-						}
-						seenCallIds[tc.CallId] = true
+					if seenCallIds[tc.CallId] {
+						continue
 					}
+					seenCallIds[tc.CallId] = true
 					items = append(items, tc)
 				}
 				if len(items) > 0 {

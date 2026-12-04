@@ -112,6 +112,14 @@ func (p *Printer) UnIndent() {
 	}
 }
 
+// ResetIndent resets the left indentation level to 0.
+func (p *Printer) ResetIndent() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.indent = 0
+	p.indentStr = ""
+}
+
 // IndentWidth returns the current left indentation width in columns.
 func (p *Printer) IndentWidth() int {
 	p.mu.Lock()

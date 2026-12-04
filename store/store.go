@@ -12,6 +12,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -55,12 +56,32 @@ type Store struct {
 	db *sql.DB
 }
 
+const (
+	maxContextDepth   = 256
+	maxLoadedMessages = 100000
+)
+
 // Open opens (or creates) the SQLite database at dbPath, initializes the
 // schema, and returns a ready Store.
 func Open(dbPath string) (*Store, error) {
-	dsn, err := buildDSN(dbPath)
+	dsn, absPath, err := buildDSN(dbPath)
 	if err != nil {
 		return nil, err
+	}
+
+	if absPath != "" {
+		// Pre-create with 0600 before sql.Open so SQLite inherits restrictive
+		// permissions when creating -wal and -shm sidecar files.
+		f, err := os.OpenFile(absPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create sqlite database %q: %w", absPath, err)
+		}
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close sqlite database %q: %w", absPath, err)
+		}
+		if err := os.Chmod(absPath, 0o600); err != nil {
+			return nil, fmt.Errorf("failed to set permissions on %q: %w", absPath, err)
+		}
 	}
 
 	db, err := sql.Open("sqlite3", dsn)
@@ -75,6 +96,14 @@ func Open(dbPath string) (*Store, error) {
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to initialize sqlite schema: %w", err)
+	}
+	if absPath != "" {
+		for _, path := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
+			if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = db.Close()
+				return nil, fmt.Errorf("failed to set permissions on %q: %w", path, err)
+			}
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -103,17 +132,17 @@ func (s *Store) withTx(fn func(*sql.Tx) error) error {
 	return nil
 }
 
-func buildDSN(dbPath string) (string, error) {
+func buildDSN(dbPath string) (string, string, error) {
 	if dbPath == "" {
-		return "", errors.New("sqlite database path must not be empty")
+		return "", "", errors.New("sqlite database path must not be empty")
 	}
 	if dbPath == ":memory:" {
-		return "file::memory:?_foreign_keys=on&_busy_timeout=5000&_txlock=immediate", nil
+		return "file::memory:?_foreign_keys=on&_busy_timeout=5000&_txlock=immediate", "", nil
 	}
 	if strings.HasPrefix(dbPath, "file:") {
 		u, err := url.Parse(dbPath)
 		if err != nil {
-			return "", fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
+			return "", "", fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
 		}
 		q := u.Query()
 		if !q.Has("_foreign_keys") {
@@ -126,21 +155,21 @@ func buildDSN(dbPath string) (string, error) {
 			q.Set("_txlock", "immediate")
 		}
 		u.RawQuery = q.Encode()
-		return u.String(), nil
+		return u.String(), "", nil
 	}
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
+		return "", "", fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return "", fmt.Errorf("failed to create database directory: %w", err)
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+		return "", "", fmt.Errorf("failed to create database directory: %w", err)
 	}
 	u := &url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(absPath),
 		RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate",
 	}
-	return u.String(), nil
+	return u.String(), absPath, nil
 }
 
 type encodedMessage struct {
@@ -216,18 +245,54 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	if _, err := conn.ExecContext(ctx, `BEGIN DEFERRED`); err != nil {
 		return nil, fmt.Errorf("failed to begin read transaction: %w", err)
 	}
-	defer func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }()
-	return loadContextConn(ctx, conn, contextId, make(map[string]bool))
+	defer func() {
+		if _, rbErr := conn.ExecContext(ctx, `ROLLBACK`); rbErr != nil && !errors.Is(rbErr, sql.ErrConnDone) {
+			// Force the single-connection pool to discard a connection stuck in
+			// an open transaction instead of poisoning subsequent queries.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	return loadContextConn(ctx, conn, contextId, make(map[string]bool), make(map[string][]models.Message), 0)
 }
 
-func loadContextConn(ctx context.Context, conn *sql.Conn, contextId string, visited map[string]bool) ([]models.Message, error) {
+// HasContext reports whether contextId exists in the store.
+func (s *Store) HasContext(contextId string) (bool, error) {
+	if contextId == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.db.QueryRow(`SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func loadContextConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	contextId string,
+	visited map[string]bool,
+	cache map[string][]models.Message,
+	depth int,
+) ([]models.Message, error) {
 	if contextId == "" {
 		return nil, fmt.Errorf("invalid context ID: %q", contextId)
 	}
 	if visited[contextId] {
 		return nil, fmt.Errorf("cyclic context reference detected: %q", contextId)
 	}
+	if depth > maxContextDepth {
+		return nil, fmt.Errorf("context reference depth exceeds limit (%d)", maxContextDepth)
+	}
+	if cached, ok := cache[contextId]; ok {
+		return cached, nil
+	}
 	visited[contextId] = true
+	defer delete(visited, contextId)
 
 	var exists int
 	if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists); err != nil {
@@ -254,15 +319,22 @@ func loadContextConn(ctx context.Context, conn *sql.Conn, contextId string, visi
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", row.kind, err)
 		}
 		if ctxMsg, ok := msg.(*models.ContextId); ok {
-			prevCtxMessages, err := loadContextConn(ctx, conn, ctxMsg.Id, visited)
+			prevCtxMessages, err := loadContextConn(ctx, conn, ctxMsg.Id, visited, cache, depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("failed to load previous context: %w", err)
+			}
+			if len(messages)+len(prevCtxMessages) > maxLoadedMessages {
+				return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", contextId, maxLoadedMessages)
 			}
 			messages = append(messages, prevCtxMessages...)
 			continue
 		}
+		if len(messages) >= maxLoadedMessages {
+			return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", contextId, maxLoadedMessages)
+		}
 		messages = append(messages, msg)
 	}
+	cache[contextId] = messages
 	return messages, nil
 }
 

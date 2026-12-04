@@ -179,27 +179,58 @@ func isTextualMediaType(mediaType string) bool {
 	return false
 }
 
+const (
+	maxReferenceTasks    = 16
+	maxRelatedTasksBytes = 256 << 10 // 256 KiB cap across all referenced tasks
+)
+
 func formatRelatedTasks(tasks []*a2a.Task) string {
 	var sb strings.Builder
 	sb.WriteString("[Referenced Tasks]")
+	seen := make(map[a2a.TaskID]bool, len(tasks))
+	count := 0
 	for _, t := range tasks {
-		if t == nil {
+		if t == nil || (t.ID != "" && seen[t.ID]) {
 			continue
 		}
+		if t.ID != "" {
+			seen[t.ID] = true
+		}
+		if count >= maxReferenceTasks || sb.Len() >= maxRelatedTasksBytes {
+			sb.WriteString("\n... (referenced tasks truncated)")
+			break
+		}
+		count++
 		fmt.Fprintf(&sb, "\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State)
 		if t.Status.Message != nil {
 			if txt, err := formatMessageParts(t.Status.Message.Parts); err == nil && txt != "" {
-				fmt.Fprintf(&sb, "\n  Status message: %s", txt)
+				writeCapped(&sb, "\n  Status message: "+txt, maxRelatedTasksBytes)
 			}
 		}
 		for _, art := range t.Artifacts {
-			if art == nil {
+			if art == nil || sb.Len() >= maxRelatedTasksBytes {
 				continue
 			}
 			if txt, err := formatMessageParts(art.Parts); err == nil && txt != "" {
-				fmt.Fprintf(&sb, "\n  Artifact %s (%s): %s", art.ID, art.Name, txt)
+				writeCapped(&sb, fmt.Sprintf("\n  Artifact %s (%s): %s", art.ID, art.Name, txt), maxRelatedTasksBytes)
 			}
 		}
 	}
 	return sb.String()
+}
+
+func writeCapped(sb *strings.Builder, s string, limit int) {
+	rem := limit - sb.Len()
+	if rem <= 0 {
+		return
+	}
+	if len(s) <= rem {
+		sb.WriteString(s)
+		return
+	}
+	for rem > 0 && !utf8.RuneStart(s[rem]) {
+		rem--
+	}
+	sb.WriteString(s[:rem])
+	sb.WriteString("... (truncated)")
 }

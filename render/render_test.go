@@ -156,3 +156,134 @@ func TestEventPrinterConcurrentPrintAndFinish(t *testing.T) {
 	ep.FinishCurrentOutput()
 	p.Flush()
 }
+
+func TestSanitizeTerminalLeadingControlAndDecodedEscapes(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"\rhello", "hello"},
+		{"\a", ""},
+		{"\ahello\aworld", "helloworld"},
+		{"ok\n\tline", "ok\n\tline"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeTerminal(tc.in); got != tc.want {
+			t.Errorf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Decoded JSON string / HTML entity escapes must not leak raw OSC/CSI sequences.
+	for _, payload := range []string{
+		`"\u001b]52;c;Zm9v\u0007hello"`,
+		`<p>&#27;]52;c;Zm9v&#7;hello</p>`,
+	} {
+		out, _ := renderText(80, payload)
+		if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x07") {
+			t.Fatalf("renderText(%q) leaked escape sequence: %q", payload, out)
+		}
+	}
+}
+
+func TestSanitizeRenderedANSI(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "preserves valid SGR sequences",
+			in:   "\x1b[1;38;2;255;0;0mhello\x1b[38:2:0:255:0m world\x1b[0m\x1b[m",
+			want: "\x1b[1;38;2;255;0;0mhello\x1b[38:2:0:255:0m world\x1b[0m\x1b[m",
+		},
+		{
+			name: "strips OSC terminated by BEL and ST",
+			in:   "a\x1b]52;c;Zm9v\x07b\x1b]0;title\x1b\\c",
+			want: "abc",
+		},
+		{
+			name: "strips DCS APC PM SOS",
+			in:   "a\x1bP1$r\x1b\\b\x1b_Ga=T\x1b\\c\x1b^pm\x1b\\d\x1bXsos\x1b\\e",
+			want: "abcde",
+		},
+		{
+			name: "strips non-SGR CSI and private-prefix SGR",
+			in:   "a\x1b[2Jb\x1b[?1049hc\x1b[>4md",
+			want: "abcd",
+		},
+		{
+			name: "strips 2-byte ESC and bare trailing ESC",
+			in:   "a\x1bcb\x1b(Bc\x1b",
+			want: "abc",
+		},
+		{
+			name: "strips C0 and C1 controls but keeps newline and tab",
+			in:   "a\rb\x07c\x7fd\u009b2Je\u009d52;c;Zm9v\u009cf\n\tg",
+			want: "abcdef\n\tg",
+		},
+		{
+			name: "unterminated OSC before SGR preserves SGR",
+			in:   "hi\x1b]52;c;Zm9v\x1b[0m",
+			want: "hi\x1b[0m",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeRenderedANSI(tc.in); got != tc.want {
+				t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
+	payloads := []struct {
+		name      string
+		in        string
+		wantPlain string
+	}{
+		{
+			name:      "plain markdown HTML-entity OSC",
+			in:        "hello &#27;]52;c;Zm9v&#7; world",
+			wantPlain: "hello",
+		},
+		{
+			name:      "plain markdown HTML-entity CSI",
+			in:        "hello &#27;[2J world",
+			wantPlain: "hello",
+		},
+		{
+			name:      "double-encoded HTML OSC",
+			in:        "<p>&amp;#27;]52;c;Zm9v&amp;#7;hi</p>",
+			wantPlain: "hi",
+		},
+	}
+	for _, tc := range payloads {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderText(80, tc.in)
+			if err != nil {
+				t.Fatalf("renderText(%q) error: %v", tc.in, err)
+			}
+			if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x1b[2J") || strings.Contains(out, "\x07") {
+				t.Fatalf("renderText(%q) leaked escape sequence: %q", tc.in, out)
+			}
+			plain := xansi.Strip(out)
+			if !strings.Contains(plain, tc.wantPlain) {
+				t.Fatalf("plain output %q missing expected %q", plain, tc.wantPlain)
+			}
+		})
+	}
+
+	t.Run("preserves normal Markdown SGR formatting", func(t *testing.T) {
+		out, err := renderText(80, "**bold** and `code`")
+		if err != nil {
+			t.Fatalf("renderText error: %v", err)
+		}
+		if !strings.Contains(out, "\x1b[") || !strings.Contains(out, "m") {
+			t.Fatalf("expected SGR formatting in rendered Markdown, got %q", out)
+		}
+		plain := xansi.Strip(out)
+		if !strings.Contains(plain, "bold") || !strings.Contains(plain, "code") {
+			t.Fatalf("unexpected plain output: %q", plain)
+		}
+	})
+}

@@ -16,10 +16,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/speed2exe/ag/tool"
 )
+
+const mcpConnectTimeout = 30 * time.Second
 
 type serverConfig struct {
 	path string
@@ -90,7 +93,9 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	for i, serverName := range serverNames {
 		cfg := servers[serverName]
 		wg.Go(func() {
-			session, tools, err := connectServer(ctx, logf, cfg)
+			serverCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+			defer cancel()
+			session, tools, err := connectServer(serverCtx, logf, cfg)
 			if err != nil {
 				logf("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
 				return
@@ -147,7 +152,7 @@ func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverCo
 		return nil, nil, err
 	}
 
-	session, err := mcp.NewClient(&mcp.Implementation{}, nil).Connect(ctx, transport, nil)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "ag", Version: "1.0.0"}, nil).Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to connect: %w", err)
 	}

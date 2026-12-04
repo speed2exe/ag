@@ -58,7 +58,7 @@ func renderText(termWidth int, s string) (string, error) {
 		case '"':
 			var un string
 			if err := json.Unmarshal([]byte(s), &un); err == nil {
-				s = un
+				s = sanitizeTerminal(un)
 				continue
 			}
 		case '{':
@@ -67,7 +67,7 @@ func renderText(termWidth int, s string) (string, error) {
 			}
 		case '<': // likely HTML
 			if md, err := htmltomarkdown.ConvertString(s); err == nil && md != s {
-				s = md
+				s = sanitizeTerminal(md)
 				continue
 			}
 		}
@@ -110,6 +110,7 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}
+	rendered = sanitizeRenderedANSI(rendered)
 
 	// Trim trailing spaces from each line and drop empty boundary lines in one pass.
 	lines := strings.Split(rendered, "\n")

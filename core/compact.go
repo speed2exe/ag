@@ -87,9 +87,14 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		return true
 	}
 
-	// Keep the last message after the summary for the model so a pending
-	// assistant question is not lost, while recorded history starts from summary.
-	r.messages = []models.Message{summary, r.messages[len(r.messages)-1]}
+	// Keep the last message after the summary for the model only when it is an
+	// assistant response so a pending assistant question is not lost, while
+	// recorded history starts from summary.
+	if last, ok := r.messages[len(r.messages)-1].(*models.AgentResponse); ok {
+		r.messages = []models.Message{summary, last}
+	} else {
+		r.messages = []models.Message{summary}
+	}
 	r.recorded = []models.Message{summary}
 	return true
 }

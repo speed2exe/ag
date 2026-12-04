@@ -4,8 +4,10 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -283,4 +285,180 @@ func TestStoreRemoveOldContextsPreservesChainedAncestors(t *testing.T) {
 	if _, err := s.LoadContext("ctx-old-orphan"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("LoadContext orphan = %v, want os.ErrNotExist", err)
 	}
+}
+
+func TestLoadContextAllowsDAGDiamondAndHasContext(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.SaveContext("base", []models.Message{&models.UserPrompt{Text: "root"}}); err != nil {
+		t.Fatalf("save base: %v", err)
+	}
+	if err := st.SaveContext("left", []models.Message{&models.ContextId{Id: "base"}, &models.UserPrompt{Text: "L"}}); err != nil {
+		t.Fatalf("save left: %v", err)
+	}
+	if err := st.SaveContext("right", []models.Message{&models.ContextId{Id: "base"}, &models.UserPrompt{Text: "R"}}); err != nil {
+		t.Fatalf("save right: %v", err)
+	}
+	if err := st.SaveContext("top", []models.Message{&models.ContextId{Id: "left"}, &models.ContextId{Id: "right"}}); err != nil {
+		t.Fatalf("save top: %v", err)
+	}
+
+	msgs, err := st.LoadContext("top")
+	if err != nil {
+		t.Fatalf("LoadContext on DAG diamond failed: %v", err)
+	}
+	if len(msgs) != 4 {
+		t.Fatalf("len(msgs) = %d, want 4", len(msgs))
+	}
+	if ok, err := st.HasContext("top"); err != nil || !ok {
+		t.Fatalf("HasContext(top) = %v, %v; want true, nil", ok, err)
+	}
+	if ok, err := st.HasContext("missing"); err != nil || ok {
+		t.Fatalf("HasContext(missing) = %v, %v; want false, nil", ok, err)
+	}
+}
+
+func TestLoadContextDiamondDAGMemoizationAndCaps(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+
+	// 10-level binary diamond: 2^10 = 1024 expanded messages, memoized in O(levels) queries.
+	if err := st.SaveContext("d0", []models.Message{&models.UserPrompt{Text: "leaf"}}); err != nil {
+		t.Fatalf("save d0: %v", err)
+	}
+	for i := 1; i <= 10; i++ {
+		prev := fmt.Sprintf("d%d", i-1)
+		curr := fmt.Sprintf("d%d", i)
+		if err := st.SaveContext(curr, []models.Message{
+			&models.ContextId{Id: prev},
+			&models.ContextId{Id: prev},
+		}); err != nil {
+			t.Fatalf("save %s: %v", curr, err)
+		}
+	}
+	msgs, err := st.LoadContext("d10")
+	if err != nil {
+		t.Fatalf("LoadContext(d10): %v", err)
+	}
+	if len(msgs) != 1024 {
+		t.Fatalf("len(msgs) = %d, want 1024", len(msgs))
+	}
+
+	// 25-level diamond with an empty base must load cleanly and fast via memoization (26 queries, not 2^25).
+	if err := st.SaveContext("e0", nil); err != nil {
+		t.Fatalf("save e0: %v", err)
+	}
+	for i := 1; i <= 25; i++ {
+		prev := fmt.Sprintf("e%d", i-1)
+		curr := fmt.Sprintf("e%d", i)
+		if err := st.SaveContext(curr, []models.Message{
+			&models.ContextId{Id: prev},
+			&models.ContextId{Id: prev},
+		}); err != nil {
+			t.Fatalf("save %s: %v", curr, err)
+		}
+	}
+	start := time.Now()
+	emptyDiamond, err := st.LoadContext("e25")
+	if err != nil {
+		t.Fatalf("LoadContext(e25): %v", err)
+	}
+	if len(emptyDiamond) != 0 {
+		t.Fatalf("len(emptyDiamond) = %d, want 0", len(emptyDiamond))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("25-level memoized diamond took too long: %v", elapsed)
+	}
+
+	// Extending d10..d25 produces 2^25 expanded messages; must fail fast on maxLoadedMessages cap.
+	for i := 11; i <= 25; i++ {
+		prev := fmt.Sprintf("d%d", i-1)
+		curr := fmt.Sprintf("d%d", i)
+		if err := st.SaveContext(curr, []models.Message{
+			&models.ContextId{Id: prev},
+			&models.ContextId{Id: prev},
+		}); err != nil {
+			t.Fatalf("save %s: %v", curr, err)
+		}
+	}
+	start = time.Now()
+	if _, err := st.LoadContext("d25"); err == nil || !strings.Contains(err.Error(), "maximum message limit") {
+		t.Fatalf("LoadContext(d25) err = %v, want maximum message limit error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("capped 25-level diamond took too long: %v", elapsed)
+	}
+
+	// Chain exceeding maxContextDepth must fail cleanly with depth limit error.
+	if err := st.SaveContext("chain0", []models.Message{&models.UserPrompt{Text: "root"}}); err != nil {
+		t.Fatalf("save chain0: %v", err)
+	}
+	for i := 1; i <= maxContextDepth+2; i++ {
+		prev := fmt.Sprintf("chain%d", i-1)
+		curr := fmt.Sprintf("chain%d", i)
+		if err := st.SaveContext(curr, []models.Message{&models.ContextId{Id: prev}}); err != nil {
+			t.Fatalf("save %s: %v", curr, err)
+		}
+	}
+	if _, err := st.LoadContext(fmt.Sprintf("chain%d", maxContextDepth+2)); err == nil || !strings.Contains(err.Error(), "depth exceeds limit") {
+		t.Fatalf("expected depth limit error, got %v", err)
+	}
+}
+
+func TestStoreDatabaseAndSidecarPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Write a context so SQLite actively creates -wal and -shm sidecar files.
+	if err := s.SaveContext("ctx1", []models.Message{&models.UserPrompt{Text: "hello"}}); err != nil {
+		_ = s.Close()
+		t.Fatalf("SaveContext: %v", err)
+	}
+
+	checkPerm := func(label, path string, mustExist bool) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			if !mustExist && errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			t.Fatalf("%s stat %s: %v", label, path, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s perm on %s = %04o, want 0600", label, path, perm)
+		}
+	}
+
+	checkPerm("new db", dbPath, true)
+	checkPerm("new wal", dbPath+"-wal", true)
+	checkPerm("new shm", dbPath+"-shm", true)
+
+	// Loosen permissions on existing DB and sidecars, then reopen and verify tightening.
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Chmod(p, 0o644); err != nil {
+			_ = s.Close()
+			t.Fatalf("chmod 0644 %s: %v", p, err)
+		}
+	}
+	// Open a second handle while -wal/-shm exist so Open sees and tightens all three.
+	s2, err := Open(dbPath)
+	if err != nil {
+		_ = s.Close()
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+	defer func() { _ = s.Close() }()
+
+	checkPerm("tightened db", dbPath, true)
+	checkPerm("tightened wal", dbPath+"-wal", true)
+	checkPerm("tightened shm", dbPath+"-shm", true)
 }

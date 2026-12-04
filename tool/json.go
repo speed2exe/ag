@@ -3,6 +3,7 @@ package tool
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 
@@ -40,7 +41,7 @@ func NewJSONTool[Input, Output any](
 			if err != nil {
 				return nil, fmt.Errorf("tool call failed: %w", err)
 			}
-			bs, err := json.Marshal(output)
+			bs, err := json.Marshal(output, jsontext.AllowInvalidUTF8(true))
 			if err != nil {
 				return nil, fmt.Errorf("failed to marshal tool output: %w", err)
 			}

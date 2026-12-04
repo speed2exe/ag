@@ -36,8 +36,9 @@ type fileTaskStore struct {
 	authenticator taskstore.Authenticator
 	timeProvider  func() time.Time
 
-	mu    sync.RWMutex
-	tasks map[a2a.TaskID]*persistedTask
+	mu        sync.RWMutex
+	tasks     map[a2a.TaskID]*persistedTask
+	taskLocks keyedLock
 }
 
 type persistedTask struct {
@@ -61,7 +62,7 @@ type fileTaskStoreConfig struct {
 var _ taskstore.Store = (*fileTaskStore)(nil)
 
 func newFileTaskStore(dir string, cfg *fileTaskStoreConfig) (*fileTaskStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create task store directory %s: %w", dir, err)
 	}
 	s := &fileTaskStore{
@@ -128,17 +129,21 @@ func (s *fileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string
 	return userName, taskCopy, nil
 }
 
-func (s *fileTaskStore) persistTaskLocked(taskCopy *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
+func (s *fileTaskStore) persistTask(taskCopy *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
 	rec := &persistedTask{
 		Task:        taskCopy,
 		Version:     version,
 		User:        user,
 		LastUpdated: s.timeProvider(),
 	}
+	// Perform disk I/O + fsync outside s.mu while serialized per task ID by
+	// taskLocks so concurrent reads/writes to other tasks are not blocked.
 	if err := writeStdJSONAtomic(s.taskFilePath(taskCopy.ID), rec); err != nil {
 		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", taskCopy.ID, err)
 	}
+	s.mu.Lock()
 	s.tasks[taskCopy.ID] = rec
+	s.mu.Unlock()
 	return rec.Version, nil
 }
 
@@ -149,13 +154,19 @@ func (s *fileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.T
 		return taskstore.TaskVersionMissing, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.taskLocks.lock(context.WithoutCancel(ctx), string(taskCopy.ID))
+	if err != nil {
+		return taskstore.TaskVersionMissing, err
+	}
+	defer unlock()
 
-	if _, exists := s.tasks[taskCopy.ID]; exists {
+	s.mu.RLock()
+	_, exists := s.tasks[taskCopy.ID]
+	s.mu.RUnlock()
+	if exists {
 		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
 	}
-	return s.persistTaskLocked(taskCopy, taskstore.TaskVersion(1), userName)
+	return s.persistTask(taskCopy, taskstore.TaskVersion(1), userName)
 }
 
 // Update implements taskstore.Store.
@@ -169,10 +180,15 @@ func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 		return taskstore.TaskVersionMissing, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.taskLocks.lock(context.WithoutCancel(ctx), string(taskCopy.ID))
+	if err != nil {
+		return taskstore.TaskVersionMissing, err
+	}
+	defer unlock()
 
+	s.mu.RLock()
 	stored := s.tasks[taskCopy.ID]
+	s.mu.RUnlock()
 	if stored == nil || stored.User != userName {
 		// Mask ownership mismatch as ErrTaskNotFound per A2A spec §3.3.2.
 		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
@@ -180,7 +196,7 @@ func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 	if req.PrevVersion != taskstore.TaskVersionMissing && stored.Version != req.PrevVersion {
 		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 	}
-	return s.persistTaskLocked(taskCopy, stored.Version+1, stored.User)
+	return s.persistTask(taskCopy, stored.Version+1, stored.User)
 }
 
 // Get implements taskstore.Store.

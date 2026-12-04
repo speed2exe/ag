@@ -487,3 +487,86 @@ func TestMaybeSummarizeBeforeUserPromptPreservesAnchor(t *testing.T) {
 		t.Fatalf("messages[0] = %#v, want initial UserPrompt anchor", runner.messages[0])
 	}
 }
+
+func TestTurnRunnerEmitRespectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	events := make(chan models.Event, 4)
+	r := &turnRunner{events: events}
+	for range 20 {
+		if r.emit(ctx, &models.Spin{}) {
+			t.Fatal("emit returned true on already-canceled context")
+		}
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events emitted, got %d", len(events))
+	}
+}
+
+func TestMaybeSummarizeBeforeUserPromptTrailingMessageRetention(t *testing.T) {
+	t.Run("retains trailing AgentResponse", func(t *testing.T) {
+		model := &fakeModel{
+			events: []models.Event{&models.OutputText{Text: "# Summary"}},
+		}
+		events := make(chan models.Event, 16)
+		trailing := &models.AgentResponse{Text: "which option do you prefer?"}
+		runner := &turnRunner{
+			agent: &Agent{
+				Model:                       model,
+				MaxMessagesBeforeUserPrompt: 2,
+			},
+			events: events,
+			messages: []models.Message{
+				&models.UserPrompt{Text: "first"},
+				&models.AgentResponse{Text: "ack"},
+				trailing,
+			},
+		}
+		if ok := runner.maybeSummarizeBeforeUserPrompt(t.Context()); !ok {
+			t.Fatal("expected maybeSummarizeBeforeUserPrompt to succeed")
+		}
+		if len(runner.messages) != 2 {
+			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
+		}
+		if sum, ok := runner.messages[0].(*models.Summary); !ok || sum.Text != "# Summary" {
+			t.Fatalf("messages[0] = %#v, want Summary", runner.messages[0])
+		}
+		if got, ok := runner.messages[1].(*models.AgentResponse); !ok || got != trailing {
+			t.Fatalf("messages[1] = %#v, want trailing AgentResponse", runner.messages[1])
+		}
+		if len(runner.recorded) != 1 {
+			t.Fatalf("len(runner.recorded) = %d, want 1 (summary only)", len(runner.recorded))
+		}
+	})
+
+	t.Run("drops trailing non-AgentResponse such as ToolCalls", func(t *testing.T) {
+		model := &fakeModel{
+			events: []models.Event{&models.OutputText{Text: "# Summary"}},
+		}
+		events := make(chan models.Event, 16)
+		runner := &turnRunner{
+			agent: &Agent{
+				Model:                       model,
+				MaxMessagesBeforeUserPrompt: 2,
+			},
+			events: events,
+			messages: []models.Message{
+				&models.UserPrompt{Text: "first"},
+				&models.AgentResponse{Text: "running tool"},
+				&models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Result: "ok"}}},
+			},
+		}
+		if ok := runner.maybeSummarizeBeforeUserPrompt(t.Context()); !ok {
+			t.Fatal("expected maybeSummarizeBeforeUserPrompt to succeed")
+		}
+		if len(runner.messages) != 1 {
+			t.Fatalf("len(runner.messages) = %d, want 1 (trailing ToolCalls dropped)", len(runner.messages))
+		}
+		if sum, ok := runner.messages[0].(*models.Summary); !ok || sum.Text != "# Summary" {
+			t.Fatalf("messages[0] = %#v, want Summary", runner.messages[0])
+		}
+		if len(runner.recorded) != 1 {
+			t.Fatalf("len(runner.recorded) = %d, want 1 (summary only)", len(runner.recorded))
+		}
+	})
+}

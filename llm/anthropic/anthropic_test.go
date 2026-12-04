@@ -1,11 +1,18 @@
 package anthropic
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/speed2exe/ag/models"
 )
+
+type unknownMessage struct{ models.Message }
 
 func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 	msgs := toAnthropicMessages([]models.Message{
@@ -61,5 +68,200 @@ func TestToAnthropicMessagesSkipsAssistantAfterEmptyLeadingUser(t *testing.T) {
 	})
 	if len(msgs) != 1 || msgs[0].Role != anthropic.MessageParamRoleUser {
 		t.Fatalf("msgs = %#v, want single user message", msgs)
+	}
+}
+
+func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
+	msgs := toAnthropicMessages([]models.Message{
+		&models.UserPrompt{Text: "run"},
+		&models.ToolCalls{Items: []*models.ToolCall{
+			{CallId: "c1", Name: "bash", Args: `{}`, Result: ""},
+		}},
+	})
+	if len(msgs) != 3 {
+		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
+	}
+	tr := msgs[2].Content[0].OfToolResult
+	if tr == nil || len(tr.Content) != 0 {
+		t.Fatalf("expected empty Content slice on empty tool_result, got %+v", tr)
+	}
+	if canEnableThinking(msgs) {
+		t.Fatal("expected canEnableThinking=false when active-loop tool_use lacks cached thinking block")
+	}
+
+	var tc thoughtCache
+	tc.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
+	tc.put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
+	msgsWithThoughts := toAnthropicMessagesWithThoughts([]models.Message{
+		&models.UserPrompt{Text: "run"},
+		&models.ToolCalls{Items: []*models.ToolCall{
+			{CallId: "c1", Name: "bash", Args: `{}`, Result: "ok"},
+			{CallId: "c2", Name: "lua", Args: `{}`, Result: "ok"},
+		}},
+	}, &tc)
+	if !canEnableThinking(msgsWithThoughts) {
+		t.Fatal("expected canEnableThinking=true when active-loop tool_use starts with thinking")
+	}
+	// Verify interleaved order: thinking1 -> tool_use1 -> thinking2 -> tool_use2
+	asst := msgsWithThoughts[1].Content
+	if len(asst) != 4 || asst[0].OfThinking == nil || asst[1].OfToolUse == nil || asst[2].OfThinking == nil || asst[3].OfToolUse == nil {
+		t.Fatalf("unexpected interleaved block order: %+v", asst)
+	}
+}
+
+func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T) {
+	history := []models.Message{
+		&models.UserPrompt{Text: "run bash"},
+		&models.ToolCalls{Items: []*models.ToolCall{
+			{CallId: "c1", Name: "bash", Args: `{"cmd":"ls"}`, Result: "file.go"},
+		}},
+		&models.SystemReminder{Text: "Agent loop step 2/32."},
+	}
+
+	// Without cached thinking block, trailing SystemReminder coalesces into the
+	// tool_result user message; canEnableThinking must still inspect the active
+	// tool-use loop and return false.
+	msgsWithoutThinking := toAnthropicMessages(history)
+	if len(msgsWithoutThinking) != 3 {
+		t.Fatalf("len(msgs) = %d, want 3", len(msgsWithoutThinking))
+	}
+	if len(msgsWithoutThinking[2].Content) != 2 {
+		t.Fatalf("expected coalesced tool_result + reminder text, got %d blocks", len(msgsWithoutThinking[2].Content))
+	}
+	if canEnableThinking(msgsWithoutThinking) {
+		t.Fatal("expected canEnableThinking=false when active tool_use lacks thinking despite trailing SystemReminder")
+	}
+
+	// With cached thinking block present, canEnableThinking must return true.
+	var tc thoughtCache
+	tc.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
+	msgsWithThinking := toAnthropicMessagesWithThoughts(history, &tc)
+	if !canEnableThinking(msgsWithThinking) {
+		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing SystemReminder")
+	}
+}
+
+func TestGenerateStreamPanicsSynchronouslyOnInvalidMessages(t *testing.T) {
+	c := &Client{model: "claude-sonnet-4-5"}
+
+	t.Run("unexpanded ContextId", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected synchronous panic for ContextId")
+			}
+		}()
+		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{
+			&models.ContextId{Id: "ctx-1"},
+		})
+	})
+
+	t.Run("unknown message type", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected synchronous panic for unknown message type")
+			}
+		}()
+		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{
+			&unknownMessage{},
+		})
+	})
+}
+
+func TestGenerateStreamSSE(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		events := []struct{ name, data string }{
+			{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":25,"output_tokens":1}}}`},
+			{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi there"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+			{"content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"bash","input":{}}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":2}`},
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}`},
+			{"message_stop", `{"type":"message_stop"}`},
+		}
+		for _, ev := range events {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		client: anthropic.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(srv.URL)),
+		model:  "claude-sonnet-4-5",
+	}
+
+	// Empty messages should return a synchronous error without making an HTTP call.
+	emptyCh := c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}})
+	var emptyErr *models.OutputErr
+	for ev := range emptyCh {
+		if e, ok := ev.(*models.OutputErr); ok {
+			emptyErr = e
+		}
+	}
+	if emptyErr == nil || hits != 0 {
+		t.Fatalf("empty messages: err=%v hits=%d, want error and 0 HTTP hits", emptyErr, hits)
+	}
+
+	ch := c.GenerateStream(t.Context(), []string{"sys"}, nil, []models.Message{
+		&models.UserPrompt{Text: "hello"},
+	})
+	var (
+		reasoning strings.Builder
+		text      strings.Builder
+		fnCalls   []*models.OutputFnCall
+		fnArgs    strings.Builder
+		usage     *models.TokenUsage
+		outErr    *models.OutputErr
+	)
+	for ev := range ch {
+		switch e := ev.(type) {
+		case *models.OutputReasoning:
+			reasoning.WriteString(e.Reasoning)
+		case *models.OutputText:
+			text.WriteString(e.Text)
+		case *models.OutputFnCall:
+			fnCalls = append(fnCalls, e)
+		case *models.OutputFnArgs:
+			fnArgs.WriteString(e.Args)
+		case *models.TokenUsage:
+			usage = e
+		case *models.OutputErr:
+			outErr = e
+		}
+	}
+	if outErr != nil {
+		t.Fatalf("unexpected OutputErr: %v", outErr.Err)
+	}
+	if reasoning.String() != "plan" {
+		t.Fatalf("reasoning = %q, want plan", reasoning.String())
+	}
+	if text.String() != "hi there" {
+		t.Fatalf("text = %q, want 'hi there'", text.String())
+	}
+	if len(fnCalls) != 1 || fnCalls[0].CallId != "call_1" || fnCalls[0].Name != "bash" {
+		t.Fatalf("fnCalls = %+v", fnCalls)
+	}
+	if fnArgs.String() != `{"cmd":"ls"}` {
+		t.Fatalf("fnArgs = %q, want {\"cmd\":\"ls\"}", fnArgs.String())
+	}
+	if usage == nil || usage.InputTokens != 175 || usage.InputTokensCached != 25 || usage.OutputTokens != 42 {
+		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42", usage)
+	}
+	// Verify thinking block was cached for call_1 so next turn preserves it.
+	if cached, ok := c.thoughts.get("call_1"); !ok || len(cached) != 1 || cached[0].OfThinking == nil {
+		t.Fatalf("expected cached thinking block for call_1, got ok=%v blocks=%+v", ok, cached)
 	}
 }

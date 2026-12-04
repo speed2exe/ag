@@ -1,6 +1,7 @@
 package a2aserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -98,7 +99,7 @@ func buildInputRequiredEvent(
 ) *a2a.TaskStatusUpdateEvent {
 	statusPart := &a2a.Part{
 		Content:   a2a.Text(inputPrompt),
-		MediaType: defaultOutputMimeType,
+		MediaType: cmp.Or(outputMediaType, defaultOutputMimeType),
 	}
 	if outputMediaType == jsonOutputMimeType {
 		payload := map[string]any{"prompt": inputPrompt}

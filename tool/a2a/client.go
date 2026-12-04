@@ -15,8 +15,11 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -82,7 +85,14 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 		return &Clients{}
 	}
 
-	resolver := &agentcard.Resolver{CardParser: compatCardParser()}
+	const a2aDiscoveryTimeout = 30 * time.Second
+	resolver := &agentcard.Resolver{
+		Client: &http.Client{
+			Timeout:       a2aDiscoveryTimeout,
+			CheckRedirect: safeRedirectPolicy,
+		},
+		CardParser: compatCardParser(),
+	}
 	factory := newClientFactory()
 
 	results := make([]*agent, len(unique))
@@ -90,7 +100,9 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	var wg sync.WaitGroup
 	for i, rawURL := range unique {
 		wg.Go(func() {
-			card, err := resolveCard(ctx, resolver, rawURL)
+			cardCtx, cancel := context.WithTimeout(ctx, a2aDiscoveryTimeout)
+			defer cancel()
+			card, err := resolveCard(cardCtx, resolver, rawURL)
 			if err != nil {
 				logs[i] = fmt.Sprintf("warning: failed to resolve A2A agent card %q: %v; skipping\n", rawURL, err)
 				return
@@ -99,7 +111,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 				logs[i] = fmt.Sprintf("warning: rejecting A2A agent card %q: %v; skipping\n", rawURL, err)
 				return
 			}
-			client, err := factory.CreateFromCard(ctx, card)
+			client, err := factory.CreateFromCard(cardCtx, card)
 			if err != nil {
 				logs[i] = fmt.Sprintf("warning: failed to create A2A client for %q (%s): %v; skipping\n", rawURL, card.Name, err)
 				return
@@ -250,6 +262,10 @@ func shouldFallbackToLegacyCardPath(err error) bool {
 }
 
 func newClientFactory() *a2aclient.Factory {
+	httpClient := &http.Client{
+		Timeout:       3 * time.Minute,
+		CheckRedirect: safeRedirectPolicy,
+	}
 	return a2aclient.NewFactory(
 		a2aclient.WithConfig(a2aclient.Config{
 			PreferredTransports: []a2acore.TransportProtocol{
@@ -258,11 +274,39 @@ func newClientFactory() *a2aclient.Factory {
 				a2acore.TransportProtocolGRPC,
 			},
 		}),
-		a2av0.WithJSONRPCTransport(a2av0.JSONRPCTransportConfig{}),
-		a2av0.WithRESTTransport(a2av0.RESTTransportConfig{}),
+		a2aclient.WithJSONRPCTransport(httpClient),
+		a2aclient.WithRESTTransport(httpClient),
+		a2av0.WithJSONRPCTransport(a2av0.JSONRPCTransportConfig{Client: httpClient}),
+		a2av0.WithRESTTransport(a2av0.RESTTransportConfig{Client: httpClient}),
 		a2aclient.WithTransport(a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv1.NewGRPCTransport)),
 		a2aclient.WithCompatTransport(a2av0.Version, a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv0.NewGRPCTransport)),
 	)
+}
+
+// safeRedirectPolicy restricts HTTP redirects to at most 10 hops on the same
+// hostname and rejects non-HTTP(S) schemes and HTTPS-to-HTTP downgrades.
+func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("disallowed redirect with nil URL")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+	}
+	if len(via) > 0 && via[0].URL != nil {
+		orig := via[0].URL
+		prev := via[len(via)-1].URL
+		if (strings.EqualFold(orig.Scheme, "https") || (prev != nil && strings.EqualFold(prev.Scheme, "https"))) && scheme != "https" {
+			return fmt.Errorf("disallowed redirect scheme downgrade to %q", req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {
+			return fmt.Errorf("disallowed cross-host redirect from %q to %q", orig.Hostname(), req.URL.Hostname())
+		}
+	}
+	return nil
 }
 
 func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transport) a2aclient.TransportFactory {
@@ -282,31 +326,50 @@ func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transpor
 // HTTP/gRPC endpoints on the same host).
 func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	baseURL, err := url.Parse(rawURL)
-	if err != nil || baseURL.Hostname() == "" {
+	if err != nil {
 		return fmt.Errorf("invalid configured agent URL %q", rawURL)
 	}
-	baseHost := baseURL.Hostname()
 	baseScheme := strings.ToLower(baseURL.Scheme)
+	isFileCard := baseScheme == "file"
+	baseHost := baseURL.Hostname()
+	if !isFileCard && baseHost == "" {
+		return fmt.Errorf("invalid configured agent URL %q", rawURL)
+	}
 	requireTLS := baseScheme == "https" || baseScheme == "grpcs"
 	valid := make([]*a2acore.AgentInterface, 0, len(card.SupportedInterfaces))
 	for _, iface := range card.SupportedInterfaces {
 		if iface == nil || iface.URL == "" {
 			continue
 		}
-		u, err := url.Parse(iface.URL)
-		if err != nil || u.Hostname() == "" {
-			continue
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "https", "grpcs":
-		case "http", "grpc":
-			if requireTLS {
+		var host string
+		if !strings.Contains(iface.URL, "://") && iface.ProtocolBinding == a2acore.TransportProtocolGRPC {
+			h, port, splitErr := net.SplitHostPort(iface.URL)
+			if splitErr != nil || !isValidSchemelessGRPCHost(h) || !isValidPort(port) {
 				continue
 			}
-		default:
-			continue
+			host = h
+			if requireTLS {
+				if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
+					continue
+				}
+			}
+		} else {
+			u, err := url.Parse(iface.URL)
+			if err != nil || u.Hostname() == "" {
+				continue
+			}
+			switch strings.ToLower(u.Scheme) {
+			case "https", "grpcs":
+			case "http", "grpc":
+				if requireTLS {
+					continue
+				}
+			default:
+				continue
+			}
+			host = u.Hostname()
 		}
-		if !strings.EqualFold(u.Hostname(), baseHost) {
+		if !isFileCard && !strings.EqualFold(host, baseHost) {
 			continue
 		}
 		valid = append(valid, iface)
@@ -342,4 +405,29 @@ func parseGRPCTarget(rawURL string) (string, credentials.TransportCredentials) {
 		return rawURL, insecure.NewCredentials()
 	}
 	return rawURL, credentials.NewTLS(&tls.Config{})
+}
+
+func isValidSchemelessGRPCHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	for _, r := range host {
+		if r == '/' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }

@@ -101,6 +101,17 @@ static void ag_open_safe_libs(lua_State *state) {
 	if (lua_istable(state, -1)) {
 		lua_pushnil(state);
 		lua_setfield(state, -2, "loadlib");
+		lua_pushliteral(state, "");
+		lua_setfield(state, -2, "cpath");
+		lua_getfield(state, -1, "searchers");
+		if (lua_istable(state, -1)) {
+			// Remove Lua 5.4 C library searchers (searcher_C at 3, searcher_Croot at 4).
+			lua_pushnil(state);
+			lua_rawseti(state, -2, 3);
+			lua_pushnil(state);
+			lua_rawseti(state, -2, 4);
+		}
+		lua_pop(state, 1);
 	}
 	lua_pop(state, 1);
 }
@@ -115,6 +126,7 @@ static char *ag_read_file(FILE *file, size_t *size) {
 	if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
 		return NULL;
 	}
+	clearerr(file);
 
 	const char *trunc_marker = "\n... (output truncated)";
 	size_t trunc_len = 0;
@@ -167,7 +179,7 @@ static int ag_configure_runtime(lua_State *state) {
 
 	const char *setup =
 		"local is_cancelled, install_hook = ... "
-		"local stdout, select, tostring, error = io.stdout, select, tostring, error "
+		"local stdout, select, tostring, error, type = io.stdout, select, tostring, error, type "
 		"function print(...) "
 		"  local n = select('#', ...) "
 		"  for i = 1, n do "
@@ -210,6 +222,57 @@ static int ag_configure_runtime(lua_State *state) {
 		"    return ok, ... "
 		"  end "
 		"  return check(orig_xpcall(fn, msgh, ...)) "
+		"end "
+		"local orig_load = load "
+		"function load(chunk, chunkname, mode, ...) "
+		"  if mode ~= nil and mode ~= 't' then "
+		"    return nil, 'binary chunks are not allowed' "
+		"  end "
+		"  if select('#', ...) > 0 then "
+		"    return orig_load(chunk, chunkname, 't', ...) "
+		"  end "
+		"  return orig_load(chunk, chunkname, 't') "
+		"end "
+		"local orig_loadfile = loadfile "
+		"local function safe_loadfile(filename, mode, ...) "
+		"  if type(filename) ~= 'string' then "
+		"    return nil, 'filename must be a string' "
+		"  end "
+		"  if mode ~= nil and mode ~= 't' then "
+		"    return nil, 'binary chunks are not allowed' "
+		"  end "
+		"  if select('#', ...) > 0 then "
+		"    return orig_loadfile(filename, 't', ...) "
+		"  end "
+		"  return orig_loadfile(filename, 't') "
+		"end "
+		"loadfile = safe_loadfile "
+		"function dofile(filename) "
+		"  local fn, err = safe_loadfile(filename, 't') "
+		"  if not fn then error(err, 2) end "
+		"  return fn() "
+		"end "
+		"if package and package.searchers and package.searchpath then "
+		"  local pkg = package "
+		"  local searchpath = package.searchpath "
+		"  package.searchers[2] = function(name) "
+		"    if type(name) ~= 'string' then "
+		"      error('module name must be a string', 2) "
+		"    end "
+		"    local path = pkg.path "
+		"    if type(path) ~= 'string' then "
+		"      error(\"'package.path' must be a string\", 2) "
+		"    end "
+		"    local filename, err = searchpath(name, path) "
+		"    if not filename then "
+		"      return err "
+		"    end "
+		"    local fn, load_err = safe_loadfile(filename, 't') "
+		"    if not fn then "
+		"      error(\"error loading module '\" .. name .. \"' from file '\" .. filename .. \"':\\n\\t\" .. tostring(load_err), 2) "
+		"    end "
+		"    return fn, filename "
+		"  end "
 		"end";
 
 	int status = luaL_loadstring(state, setup);
@@ -348,7 +411,15 @@ const (
 	luaMaxResultNodes = 100000
 	// luaMaxStringBytes bounds any single Lua string converted to Go.
 	luaMaxStringBytes = 10 * 1024 * 1024
+	// luaMaxResultBytes bounds total string bytes copied from Lua into Go across
+	// an entire return value (preventing shared-string amplification OOM).
+	luaMaxResultBytes = 16 * 1024 * 1024
 )
+
+type luaResultBudget struct {
+	nodes int
+	bytes int
+}
 
 var (
 	errLuaMaxDepth       = errors.New("Lua return values exceed maximum nesting depth")
@@ -467,12 +538,13 @@ func luaNumber(state *C.lua_State, index C.int) float64 {
 	return float64(C.lua_tonumberx(state, index, nil))
 }
 
-func luaString(state *C.lua_State, index C.int) (string, error) {
+func luaString(state *C.lua_State, index C.int, budget *luaResultBudget) (string, error) {
 	var length C.size_t
 	text := C.lua_tolstring(state, index, &length)
-	if length > luaMaxStringBytes {
+	if length > luaMaxStringBytes || int(length) > budget.bytes {
 		return "", errLuaResultTooLarge
 	}
+	budget.bytes -= int(length)
 	return C.GoStringN(text, C.int(length)), nil
 }
 
@@ -483,7 +555,7 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 	}
 
 	seen := make(map[unsafe.Pointer]bool)
-	budget := luaMaxResultNodes
+	budget := luaResultBudget{nodes: luaMaxResultNodes, bytes: luaMaxResultBytes}
 	values := make([]any, resultCount)
 	for index := range values {
 		val, err := readLuaJSONValue(ctx, state, C.int(index-resultCount), seen, 0, &budget)
@@ -504,15 +576,15 @@ func readLuaJSONValue(
 	index C.int,
 	seen map[unsafe.Pointer]bool,
 	depth int,
-	budget *int,
+	budget *luaResultBudget,
 ) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if *budget <= 0 {
+	if budget.nodes <= 0 {
 		return nil, errLuaResultTooLarge
 	}
-	*budget--
+	budget.nodes--
 	if depth > luaMaxTableDepth {
 		return nil, errLuaMaxDepth
 	}
@@ -527,7 +599,7 @@ func readLuaJSONValue(
 		}
 		return validateLuaNumber(luaNumber(state, index))
 	case C.LUA_TSTRING:
-		return luaString(state, index)
+		return luaString(state, index, budget)
 	case C.LUA_TTABLE:
 		return readLuaTable(ctx, state, index, seen, depth, budget)
 	default:
@@ -535,10 +607,10 @@ func readLuaJSONValue(
 	}
 }
 
-func readLuaTableKey(state *C.lua_State) (strKey string, idxKey int, isIndex bool, err error) {
+func readLuaTableKey(state *C.lua_State, budget *luaResultBudget) (strKey string, idxKey int, isIndex bool, err error) {
 	switch C.lua_type(state, -2) {
 	case C.LUA_TSTRING:
-		s, err := luaString(state, -2)
+		s, err := luaString(state, -2, budget)
 		if err != nil {
 			return "", 0, false, err
 		}
@@ -567,7 +639,7 @@ func readLuaTable(
 	index C.int,
 	seen map[unsafe.Pointer]bool,
 	depth int,
-	budget *int,
+	budget *luaResultBudget,
 ) (any, error) {
 	absoluteIndex := C.lua_absindex(state, index)
 	pointer := C.lua_topointer(state, absoluteIndex)
@@ -587,7 +659,7 @@ func readLuaTable(
 	)
 	C.lua_pushnil(state)
 	for C.lua_next(state, absoluteIndex) != 0 {
-		strKey, idxKey, isIndex, err := readLuaTableKey(state)
+		strKey, idxKey, isIndex, err := readLuaTableKey(state, budget)
 		if err == nil && ((isIndex && obj != nil) || (!isIndex && arr != nil)) {
 			err = errLuaMixedTable
 		}

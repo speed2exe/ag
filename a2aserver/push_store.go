@@ -32,7 +32,7 @@ type filePushConfigStore struct {
 var _ push.ConfigStore = (*filePushConfigStore)(nil)
 
 func newFilePushConfigStore(dir string) (*filePushConfigStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create push config store directory %s: %w", dir, err)
 	}
 	s := &filePushConfigStore{

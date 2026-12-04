@@ -41,6 +41,9 @@ type AgentOptions struct {
 	ExtraInstructions []string
 	// SubagentObserver optionally observes subagent streaming events (e.g. for CLI rendering).
 	SubagentObserver builtin.TurnObserver
+	// SubagentExcludedTools lists tool names available to the parent agent that
+	// must not be delegated to subagents.
+	SubagentExcludedTools []string
 }
 
 // Runtime bundles initialized agent dependencies shared by CLI and server binaries.
@@ -96,15 +99,26 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
+	var logFn func(string)
+	if opts.Log != nil {
+		var logMu sync.Mutex
+		origLog := opts.Log
+		logFn = func(msg string) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			origLog(msg)
+		}
+	}
+
 	var (
 		skills     *skill.Skills
 		a2aClients *a2a.Clients
 		mcpClients *mcp.Clients
 		initWg     sync.WaitGroup
 	)
-	initWg.Go(func() { skills = skill.New(opts.Log, settings.SkillPaths, settings.PreloadSkillPaths) })
-	initWg.Go(func() { a2aClients = a2a.New(ctx, opts.Log, settings.A2aUrls) })
-	initWg.Go(func() { mcpClients = mcp.New(ctx, opts.Log, settings.McpConfPaths) })
+	initWg.Go(func() { skills = skill.New(logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
+	initWg.Go(func() { a2aClients = a2a.New(ctx, logFn, settings.A2aUrls) })
+	initWg.Go(func() { mcpClients = mcp.New(ctx, logFn, settings.McpConfPaths) })
 	initWg.Wait()
 
 	rt := &Runtime{
@@ -114,8 +128,8 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		A2aClients:   a2aClients,
 		McpClients:   mcpClients,
 		Store:        st,
-		Instructions: buildInstructions(opts.Log, settings.InstructionPath, skills, a2aClients),
-		logFn:        opts.Log,
+		Instructions: buildInstructions(logFn, settings.InstructionPath, skills, a2aClients),
+		logFn:        logFn,
 		ownsLog:      ownsLog,
 	}
 	rt.bgWg.Go(func() {
@@ -154,7 +168,25 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	if _, exists := toolsByName[models.AgentToolName]; exists {
 		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
 	}
-	toolsByName[models.AgentToolName] = r.newAgentTool(toolsByName, r.Skills, opts.SubagentObserver)
+	subagentAllowed := toolsByName
+	var excluded map[string]bool
+	if len(opts.SubagentExcludedTools) > 0 {
+		subagentAllowed = make(map[string]*tool.Tool, len(toolsByName))
+		excluded = make(map[string]bool, len(opts.SubagentExcludedTools))
+		for _, name := range opts.SubagentExcludedTools {
+			excluded[name] = true
+		}
+		for name, t := range toolsByName {
+			if !excluded[name] {
+				subagentAllowed[name] = t
+			}
+		}
+	}
+	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver)
+	if !excluded[models.AgentToolName] {
+		subagentAllowed[models.AgentToolName] = agentTool
+	}
+	toolsByName[models.AgentToolName] = agentTool
 
 	instructions := slices.Clone(r.Instructions)
 	instructions = append(instructions, opts.ExtraInstructions...)

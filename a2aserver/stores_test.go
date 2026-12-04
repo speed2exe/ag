@@ -195,7 +195,7 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 		outputMediaType: jsonOutputMimeType,
 		yield:           func(a2a.Event, error) bool { return true },
 	}
-	lastErr, stopped := consumeEventStream(t.Context(), cancelStream, events, sink)
+	lastErr, _, stopped := consumeEventStream(t.Context(), cancelStream, events, sink, nil)
 	if stopped {
 		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
 	}
@@ -204,5 +204,123 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 	}
 	if streamCtx.Err() == nil {
 		t.Fatalf("expected streamCtx to be cancelled on overflow")
+	}
+}
+
+func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
+	ch := make(chan models.Event, 8)
+	ch <- &models.OutputText{Text: "Checking files..."}
+	ch <- &models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}}
+	ch <- &models.OutputText{Text: `{"ok":true}`}
+	close(ch)
+
+	var artifacts []*a2a.TaskArtifactUpdateEvent
+	sink := &artifactSink{
+		execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "ctx1"},
+		outputMediaType: jsonOutputMimeType,
+		yield: func(ev a2a.Event, _ error) bool {
+			if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
+				artifacts = append(artifacts, aev)
+			}
+			return true
+		},
+	}
+	lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, nil)
+	if lastErr != "" || stopped {
+		t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
+	}
+	if !sink.finish(false) {
+		t.Fatal("finish returned false")
+	}
+	if len(artifacts) != 1 || len(artifacts[0].Artifact.Parts) != 1 {
+		t.Fatalf("unexpected artifacts: %+v", artifacts)
+	}
+	data, ok := artifacts[0].Artifact.Parts[0].Content.(a2a.Data)
+	if !ok {
+		t.Fatalf("content type = %T, want a2a.Data", artifacts[0].Artifact.Parts[0].Content)
+	}
+	m, ok := data.Value.(map[string]any)
+	if !ok || m["ok"] != true {
+		t.Fatalf("parsed JSON payload = %#v, want {ok:true}", data.Value)
+	}
+}
+
+func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *testing.T) {
+	v := &sendValidationInterceptor{outputModes: parseOutputModes([]string{"text/plain"})}
+	badMode := &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+		Config:  &a2a.SendMessageConfig{AcceptedOutputModes: []string{"application/pdf"}},
+	}
+	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: badMode}); err == nil {
+		t.Fatal("expected error for unsupported output mode")
+	}
+
+	emptyText := &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("")),
+	}
+	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: emptyText}); !errors.Is(err, a2a.ErrInvalidParams) {
+		t.Fatalf("empty text part err = %v, want ErrInvalidParams", err)
+	}
+
+	emptyRefOnly := &a2a.SendMessageRequest{
+		Message: &a2a.Message{
+			Role:           a2a.MessageRoleUser,
+			Parts:          a2a.ContentParts{a2a.NewTextPart("")},
+			ReferenceTasks: []a2a.TaskID{""},
+		},
+	}
+	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: emptyRefOnly}); !errors.Is(err, a2a.ErrInvalidParams) {
+		t.Fatalf("empty ref only err = %v, want ErrInvalidParams", err)
+	}
+
+	metaOnly := &a2a.SendMessageRequest{
+		Message: &a2a.Message{
+			Role:     a2a.MessageRoleUser,
+			Metadata: map[string]any{"k": "v"},
+		},
+	}
+	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: metaOnly}); err != nil {
+		t.Fatalf("metadata-only message rejected unexpectedly: %v", err)
+	}
+
+	var refs []a2a.TaskID
+	for i := range 30 {
+		refs = append(refs, a2a.TaskID("dup"), a2a.TaskID(string(rune('a'+i))))
+	}
+	origLen := len(refs)
+	validReq := &a2a.SendMessageRequest{
+		Message: &a2a.Message{
+			Role:           a2a.MessageRoleUser,
+			Parts:          a2a.ContentParts{a2a.NewTextPart("hi")},
+			ReferenceTasks: refs,
+		},
+	}
+	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: validReq}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(validReq.Message.ReferenceTasks) != origLen {
+		t.Fatalf("ReferenceTasks mutated: len = %d, want %d", len(validReq.Message.ReferenceTasks), origLen)
+	}
+}
+
+func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
+	exec := newAgentExecutor(nil, nil, []string{"text/plain"}, nil)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	run := &activeRun{cancel: cancel, done: make(chan struct{})}
+	if !exec.registerRun("t1", run) {
+		t.Fatal("registerRun failed")
+	}
+	go func() {
+		<-ctx.Done()
+		close(run.done)
+	}()
+	shutdownCtx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	exec.shutdown(shutdownCtx)
+	if !errors.Is(context.Cause(ctx), errServerShuttingDown) {
+		t.Fatalf("context.Cause(ctx) = %v, want errServerShuttingDown", context.Cause(ctx))
+	}
+	if exec.registerRun("t2", &activeRun{cancel: func(error) {}, done: make(chan struct{})}) {
+		t.Fatal("expected registerRun to reject after shutdown")
 	}
 }

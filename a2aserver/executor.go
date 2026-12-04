@@ -3,6 +3,7 @@ package a2aserver
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -21,14 +22,19 @@ const (
 	defaultOutputMimeType = "text/plain"
 	jsonOutputMimeType    = "application/json"
 	maxJSONBufferBytes    = 16 << 20 // 16 MiB
+	artifactFlushBytes    = 4 << 10  // 4 KiB coalescing threshold
+	artifactFlushInterval = 150 * time.Millisecond
+	genericFailureMessage = "agent execution failed"
 )
 
 const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent) protocol.
 - Provide clear, self-contained responses to the caller's request.
 - If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + requestInputToolName + ` tool with the exact question, then end your turn without calling further tools so the task transitions to input-required state and the caller can reply on the same task.`
 
+var errServerShuttingDown = errors.New("server shutting down")
+
 type activeRun struct {
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
 
@@ -38,18 +44,26 @@ type agentExecutor struct {
 	outputModes []string
 	contextMap  *contextMapStore
 	ctxLocks    keyedLock
+	hasContext  func(string) bool
 
-	mu     sync.Mutex
-	active map[a2a.TaskID]*activeRun
+	mu           sync.Mutex
+	shuttingDown bool
+	active       map[a2a.TaskID]*activeRun
 }
 
 var _ a2asrv.AgentExecutor = (*agentExecutor)(nil)
 
-func newAgentExecutor(agent *core.Agent, contextMap *contextMapStore, outputModes []string) *agentExecutor {
+func newAgentExecutor(
+	agent *core.Agent,
+	contextMap *contextMapStore,
+	outputModes []string,
+	hasContext func(string) bool,
+) *agentExecutor {
 	return &agentExecutor{
 		agent:       agent,
 		outputModes: parseOutputModes(outputModes),
 		contextMap:  contextMap,
+		hasContext:  hasContext,
 		active:      make(map[a2a.TaskID]*activeRun),
 	}
 }
@@ -83,37 +97,76 @@ func (e *agentExecutor) executeTurn(
 	prompt string,
 	yield func(a2a.Event, error) bool,
 ) {
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancelCause(ctx)
 	run := &activeRun{cancel: cancel, done: make(chan struct{})}
-	e.registerRun(execCtx.TaskID, run)
+	if !e.registerRun(execCtx.TaskID, run) {
+		cancel(nil)
+		close(run.done)
+		yield(nil, errServerShuttingDown)
+		return
+	}
 	defer func() {
-		cancel()
+		cancel(nil)
 		e.unregisterRun(execCtx.TaskID, run)
 		close(run.done)
 	}()
 
-	if execCtx.StoredTask == nil {
-		submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
-		submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
-		if !yield(submitted, nil) {
+	yieldStopped := false
+	emit := func(ev a2a.Event, err error) bool {
+		if yieldStopped {
+			return false
+		}
+		if !yield(ev, err) {
+			yieldStopped = true
+			return false
+		}
+		return true
+	}
+
+	taskSubmitted := execCtx.StoredTask != nil
+	emitShutdown := func() {
+		if !errors.Is(context.Cause(runCtx), errServerShuttingDown) {
 			return
+		}
+		if taskSubmitted {
+			emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+		} else {
+			emit(nil, errServerShuttingDown)
 		}
 	}
 
-	if runCtx.Err() != nil {
-		return
+	if !taskSubmitted {
+		if runCtx.Err() != nil {
+			emitShutdown()
+			return
+		}
+		submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
+		submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
+		if !emit(submitted, nil) {
+			return
+		}
+		taskSubmitted = true
 	}
-	if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+
+	if runCtx.Err() != nil {
+		emitShutdown()
 		return
 	}
 
+	// Serialize turns per context before transitioning from submitted to working.
 	contextKey := scopedContextKey(ctx, execCtx.ContextID)
 	unlock, err := e.ctxLocks.lock(runCtx, contextKey)
 	if err != nil {
+		emitShutdown()
 		return
 	}
 	defer unlock()
 	if runCtx.Err() != nil {
+		emitShutdown()
+		return
+	}
+
+	if !emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
 		return
 	}
 
@@ -129,43 +182,69 @@ func (e *agentExecutor) executeTurn(
 	sink := &artifactSink{
 		execCtx:         execCtx,
 		outputMediaType: outputMediaType,
-		yield:           yield,
+		yield:           emit,
 	}
 
-	lastErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink)
+	lastErr, safeClientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
 	if stopped || runCtx.Err() != nil {
+		emitShutdown()
 		return
 	}
 
 	if lastErr != "" {
+		log.Errorf("a2aserver: task %s execution failed: %s", execCtx.TaskID, lastErr)
 		if !sink.finish(true) {
 			return
 		}
-		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(lastErr))
-		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg), nil)
+		clientMsg := genericFailureMessage
+		if safeClientErr {
+			clientMsg = lastErr
+		}
+		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
+		emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg), nil)
 		return
 	}
 
 	if runCtx.Err() != nil {
+		emitShutdown()
 		return
 	}
-	if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
-		log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
-	}
-
-	if runCtx.Err() != nil || !sink.finish(false) {
-		return
+	if e.hasContext == nil || e.hasContext(nextAgCtxID) {
+		if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
+			log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
+		}
 	}
 
 	if runCtx.Err() != nil {
+		emitShutdown()
 		return
 	}
 	if requested, inputPrompt, inputMeta := inputReq.get(); requested {
-		yield(buildInputRequiredEvent(execCtx, outputMediaType, inputPrompt, inputMeta), nil)
+		// Avoid duplicating the clarification question as a separate "response"
+		// artifact if nothing has been streamed out yet; if an artifact was
+		// already started, finalize it cleanly with LastChunk=true.
+		if sink.artifactID != "" {
+			if !sink.finish(false) {
+				return
+			}
+		}
+		emit(buildInputRequiredEvent(execCtx, outputMediaType, inputPrompt, inputMeta), nil)
 		return
 	}
 
-	yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+	if runCtx.Err() != nil {
+		emitShutdown()
+		return
+	}
+	if !sink.finish(false) {
+		return
+	}
+
+	if runCtx.Err() != nil {
+		emitShutdown()
+		return
+	}
+	emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
 }
 
 func consumeEventStream(
@@ -173,7 +252,8 @@ func consumeEventStream(
 	cancelStream context.CancelFunc,
 	eventStream <-chan models.Event,
 	sink *artifactSink,
-) (lastErr string, stopped bool) {
+	inputReq *inputRequest,
+) (lastErr string, safeClientErr bool, stopped bool) {
 	var abortStream bool
 	defer func() {
 		if !abortStream {
@@ -181,60 +261,87 @@ func consumeEventStream(
 		}
 		cancelStream()
 		// Drain synchronously so core.Agent.Run finishes persisting and
-		// exits before the per-context lock is released.
+		// exits before the per-context lock is released or shutdown events are yielded.
 		for range eventStream {
 		}
 	}()
 
 	var inSummary bool
-	for rawEv := range eventStream {
-		if runCtx.Err() != nil {
+
+	for {
+		select {
+		case <-runCtx.Done():
 			abortStream = true
-			return "", true
-		}
-		switch ev := rawEv.(type) {
-		case *models.Log:
-			switch ev.Kind {
-			case models.LogSummaryStart:
-				inSummary = true
-			case models.LogSummaryEnd:
-				inSummary = false
+			return "", false, true
+		case rawEv, ok := <-eventStream:
+			if !ok {
+				return lastErr, false, false
 			}
-		case *models.OutputText:
-			if inSummary || ev.Text == "" {
-				continue
-			}
-			if !sink.writeText(ev.Text) {
+			if runCtx.Err() != nil {
 				abortStream = true
-				if sink.err != nil {
-					return sink.err.Error(), false
+				return "", false, true
+			}
+			switch ev := rawEv.(type) {
+			case *models.Log:
+				switch ev.Kind {
+				case models.LogSummaryStart:
+					inSummary = true
+					if !sink.heartbeat() {
+						abortStream = true
+						return "", false, true
+					}
+				case models.LogSummaryEnd:
+					inSummary = false
+					if !sink.heartbeat() {
+						abortStream = true
+						return "", false, true
+					}
 				}
-				return "", true
+			case *models.OutputText:
+				if inSummary || ev.Text == "" {
+					continue
+				}
+				allowFlush := true
+				if inputReq != nil && sink.artifactID == "" {
+					if requested, _, _ := inputReq.get(); requested {
+						allowFlush = false
+					}
+				}
+				if !sink.writeText(ev.Text, allowFlush) {
+					abortStream = true
+					if sink.err != nil {
+						return sink.err.Error(), true, false
+					}
+					return "", false, true
+				}
+			case *models.ToolCalls:
+				inSummary = false
+				sink.onToolCalls()
+				// Emit a lightweight working heartbeat (nil message avoids polluting
+				// task.History) to keep long tool loops alive under inactivity timeouts.
+				if !sink.heartbeat() {
+					abortStream = true
+					return "", false, true
+				}
+			case *models.OutputErr:
+				lastErr = ev.Err
 			}
-		case *models.ToolCalls:
-			inSummary = false
-			// Emit a lightweight working heartbeat (nil message avoids polluting
-			// task.History) to keep long tool loops alive under inactivity timeouts.
-			if !sink.heartbeat() {
-				abortStream = true
-				return "", true
-			}
-		case *models.OutputErr:
-			lastErr = ev.Err
 		}
 	}
-	return lastErr, false
 }
 
-// artifactSink buffers one chunk of lookahead so the final streamed chunk can
-// be marked LastChunk=true, or collects full text for a single JSON artifact.
+// artifactSink coalesces streamed text chunks to avoid per-token disk fsync
+// amplification and keeps final chunk lookahead so LastChunk=true is set
+// cleanly, or collects the final step's text for a single JSON artifact.
 type artifactSink struct {
 	execCtx         *a2asrv.ExecutorContext
 	outputMediaType string
 	yield           func(a2a.Event, error) bool
 
 	fullText     strings.Builder
-	pendingChunk string
+	fallbackText string
+	pendingBuf   strings.Builder
+	lastFlush    time.Time
 	artifactID   a2a.ArtifactID
 	err          error
 }
@@ -247,7 +354,21 @@ func (a *artifactSink) heartbeat() bool {
 	return a.yield(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil), nil)
 }
 
-func (a *artifactSink) writeText(chunk string) bool {
+func (a *artifactSink) onToolCalls() {
+	// In JSON mode, discard intermediate preamble text before tool calls so it
+	// does not corrupt the final step's JSON payload.
+	if a.isJSON() && a.fullText.Len() > 0 {
+		if text := a.fullText.String(); strings.TrimSpace(text) != "" {
+			a.fallbackText = text
+		}
+		a.fullText.Reset()
+	}
+}
+
+func (a *artifactSink) writeText(chunk string, allowFlush bool) bool {
+	if chunk == "" {
+		return true
+	}
 	if a.isJSON() {
 		if a.fullText.Len()+len(chunk) > maxJSONBufferBytes {
 			a.err = fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
@@ -256,27 +377,32 @@ func (a *artifactSink) writeText(chunk string) bool {
 		a.fullText.WriteString(chunk)
 		return true
 	}
-	if a.pendingChunk != "" {
-		if !a.emitTextChunk(a.pendingChunk, false) {
+	if a.pendingBuf.Len() == 0 {
+		a.lastFlush = time.Now()
+	} else if allowFlush && (a.pendingBuf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval) {
+		flushed := a.pendingBuf.String()
+		a.pendingBuf.Reset()
+		a.lastFlush = time.Now()
+		if !a.emitTextChunk(flushed, false) {
 			return false
 		}
 	}
-	a.pendingChunk = chunk
+	a.pendingBuf.WriteString(chunk)
 	return true
 }
 
 func (a *artifactSink) finish(failed bool) bool {
 	if a.isJSON() {
-		if failed || a.fullText.Len() == 0 {
+		if failed || (a.fullText.Len() == 0 && a.fallbackText == "") {
 			return true
 		}
 		return a.emitJSON()
 	}
-	if a.pendingChunk == "" {
+	if a.pendingBuf.Len() == 0 {
 		return true
 	}
-	chunk := a.pendingChunk
-	a.pendingChunk = ""
+	chunk := a.pendingBuf.String()
+	a.pendingBuf.Reset()
 	return a.emitTextChunk(chunk, true)
 }
 
@@ -290,6 +416,9 @@ func (a *artifactSink) emitTextChunk(chunk string, last bool) bool {
 
 func (a *artifactSink) emitJSON() bool {
 	text := a.fullText.String()
+	if strings.TrimSpace(text) == "" {
+		text = a.fallbackText
+	}
 	var payload any
 	if trimmed := strings.TrimSpace(text); trimmed == "" || json.Unmarshal([]byte(trimmed), &payload) != nil {
 		payload = map[string]any{"text": text}
@@ -326,10 +455,14 @@ func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorCont
 	}
 }
 
-func (e *agentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) {
+func (e *agentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.shuttingDown {
+		return false
+	}
 	e.active[taskID] = run
+	return true
 }
 
 func (e *agentExecutor) unregisterRun(taskID a2a.TaskID, run *activeRun) {
@@ -347,11 +480,34 @@ func (e *agentExecutor) cancelRun(ctx context.Context, taskID a2a.TaskID) {
 	if run == nil {
 		return
 	}
-	run.cancel()
+	run.cancel(nil)
 	select {
 	case <-run.done:
 	case <-ctx.Done():
 	case <-time.After(3 * time.Second):
+	}
+}
+
+// shutdown rejects new executions, cancels all active runs, and waits for them
+// to drain until ctx expires.
+func (e *agentExecutor) shutdown(ctx context.Context) {
+	e.mu.Lock()
+	e.shuttingDown = true
+	runs := make([]*activeRun, 0, len(e.active))
+	for _, run := range e.active {
+		runs = append(runs, run)
+	}
+	e.mu.Unlock()
+
+	for _, run := range runs {
+		run.cancel(errServerShuttingDown)
+	}
+	for _, run := range runs {
+		select {
+		case <-run.done:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

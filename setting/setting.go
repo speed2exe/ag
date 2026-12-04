@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/term"
@@ -105,15 +106,21 @@ type Settings struct {
 }
 
 func defaultSettings() Settings {
+	var instructionPath, sessionPath, dbPath, a2aDataDir string
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not determine home directory: %v\n", err)
+	} else if homeDir != "" {
+		instructionPath = filepath.Join(homeDir, ".ag", "instruction.md")
+		sessionPath = filepath.Join(homeDir, ".ag", "sessions.json")
+		dbPath = filepath.Join(homeDir, ".ag", "sqlite3.db")
+		a2aDataDir = filepath.Join(homeDir, ".ag", "a2a")
 	}
 	return Settings{
 		LogFilePath:                 "./ag.log",
-		InstructionPath:             filepath.Join(homeDir, ".ag", "instruction.md"),
-		SessionPath:                 filepath.Join(homeDir, ".ag", "sessions.json"),
-		DBPath:                      filepath.Join(homeDir, ".ag", "sqlite3.db"),
+		InstructionPath:             instructionPath,
+		SessionPath:                 sessionPath,
+		DBPath:                      dbPath,
 		ContextTtl:                  7 * 24 * time.Hour,
 		HistoryMaxCount:             128,
 		BellOnDone:                  true,
@@ -121,7 +128,7 @@ func defaultSettings() Settings {
 		MaxStepsAfterUserPrompt:     32,
 
 		A2aServerAddr:         ":8080",
-		A2aServerDataDir:      filepath.Join(homeDir, ".ag", "a2a"),
+		A2aServerDataDir:      a2aDataDir,
 		A2aServerName:         "ag",
 		A2aServerDescription:  "Autonomous coding and task execution agent powered by ag",
 		A2aServerVersion:      "1.0.0",
@@ -218,6 +225,14 @@ func parseConfigWithDefs(
 
 		if p.SessionKey != "" && p.ContextId != "" {
 			return nil, fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+		}
+		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
+			return nil, fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
+		}
+	}
+	if mode == ModeA2AServer {
+		if strings.TrimSpace(p.A2aServerDataDir) == "" {
+			return nil, fmt.Errorf("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
 		}
 	}
 

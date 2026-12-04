@@ -30,12 +30,18 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			if run == nil {
 				return nil, errors.New("subagent runner is not configured")
 			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			nextCtxId, eventStream, err := run(ctx, input.ToolNames, input.SkillPaths, input.Prompts)
 			if err != nil {
 				return nil, err
 			}
 			if eventStream == nil {
 				return nil, errors.New("subagent runner returned nil event stream")
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 
 			var (
