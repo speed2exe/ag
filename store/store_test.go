@@ -235,3 +235,52 @@ func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
 		t.Fatalf("hist after reopen = %v, want [hello world]", hist)
 	}
 }
+
+func TestStoreRemoveOldContextsPreservesChainedAncestors(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
+	s := openTestStore(t, dbPath)
+
+	if err := s.SaveContext("ctx-old-parent", []models.Message{
+		&models.UserPrompt{Text: "parent msg"},
+	}); err != nil {
+		t.Fatalf("SaveContext parent: %v", err)
+	}
+	if err := s.SaveContext("ctx-old-orphan", []models.Message{
+		&models.UserPrompt{Text: "orphan msg"},
+	}); err != nil {
+		t.Fatalf("SaveContext orphan: %v", err)
+	}
+	if err := s.SaveContext("ctx-new-child", []models.Message{
+		&models.ContextId{Id: "ctx-old-parent"},
+		&models.UserPrompt{Text: "child msg"},
+	}); err != nil {
+		t.Fatalf("SaveContext child: %v", err)
+	}
+
+	oldTime := time.Now().Add(-2 * time.Hour).UnixNano()
+	if _, err := s.db.Exec(
+		`UPDATE contexts SET created_at = ? WHERE id IN ('ctx-old-parent', 'ctx-old-orphan')`,
+		oldTime,
+	); err != nil {
+		t.Fatalf("backdate contexts: %v", err)
+	}
+
+	removed, err := s.RemoveOldContexts(time.Hour)
+	if err != nil {
+		t.Fatalf("RemoveOldContexts: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1 (only orphan)", removed)
+	}
+
+	msgs, err := s.LoadContext("ctx-new-child")
+	if err != nil {
+		t.Fatalf("LoadContext child: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].(*models.UserPrompt).Text != "parent msg" || msgs[1].(*models.UserPrompt).Text != "child msg" {
+		t.Fatalf("LoadContext child = %#v, want parent+child messages", msgs)
+	}
+	if _, err := s.LoadContext("ctx-old-orphan"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadContext orphan = %v, want os.ErrNotExist", err)
+	}
+}

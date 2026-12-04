@@ -37,13 +37,14 @@ type agent struct {
 	URL         string             `json:"url"`
 	Card        *a2acore.AgentCard `json:"agent_card"`
 	client      *a2aclient.Client
+	primaryKey  string
 	urlKeys     []string
 	trimmedName string
 }
 
 func newAgent(rawURL string, card *a2acore.AgentCard, client *a2aclient.Client) *agent {
-	urlKeys := make([]string, 0, 1+len(card.SupportedInterfaces))
-	urlKeys = append(urlKeys, strings.TrimRight(rawURL, "/"))
+	primaryKey := strings.TrimRight(rawURL, "/")
+	urlKeys := make([]string, 0, len(card.SupportedInterfaces))
 	for _, iface := range card.SupportedInterfaces {
 		if iface != nil && iface.URL != "" {
 			urlKeys = append(urlKeys, strings.TrimRight(iface.URL, "/"))
@@ -53,6 +54,7 @@ func newAgent(rawURL string, card *a2acore.AgentCard, client *a2aclient.Client) 
 		URL:         rawURL,
 		Card:        card,
 		client:      client,
+		primaryKey:  primaryKey,
 		urlKeys:     urlKeys,
 		trimmedName: strings.TrimSpace(card.Name),
 	}
@@ -69,8 +71,10 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	seen := make(map[string]bool, len(urls))
 	unique := make([]string, 0, len(urls))
 	for _, u := range urls {
-		if u = strings.TrimSpace(u); u != "" && !seen[u] {
-			seen[u] = true
+		u = strings.TrimSpace(u)
+		norm := strings.TrimRight(u, "/")
+		if norm != "" && !seen[norm] {
+			seen[norm] = true
 			unique = append(unique, u)
 		}
 	}
@@ -89,6 +93,10 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 			card, err := resolveCard(ctx, resolver, rawURL)
 			if err != nil {
 				logs[i] = fmt.Sprintf("warning: failed to resolve A2A agent card %q: %v; skipping\n", rawURL, err)
+				return
+			}
+			if err := filterSafeInterfaces(rawURL, card); err != nil {
+				logs[i] = fmt.Sprintf("warning: rejecting A2A agent card %q: %v; skipping\n", rawURL, err)
 				return
 			}
 			client, err := factory.CreateFromCard(ctx, card)
@@ -146,6 +154,11 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 
 	trimmed := strings.TrimSpace(target)
 	key := strings.TrimRight(trimmed, "/")
+	for _, a := range c.agents {
+		if a.primaryKey == key {
+			return a.client, nil
+		}
+	}
 	for _, a := range c.agents {
 		if slices.Contains(a.urlKeys, key) {
 			return a.client, nil
@@ -263,20 +276,69 @@ func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transpor
 	})
 }
 
+// filterSafeInterfaces drops remote-advertised interface URLs that use
+// disallowed schemes or redirect traffic to a different hostname than rawURL
+// (preventing SSRF via untrusted AgentCards while permitting multi-port
+// HTTP/gRPC endpoints on the same host).
+func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
+	baseURL, err := url.Parse(rawURL)
+	if err != nil || baseURL.Hostname() == "" {
+		return fmt.Errorf("invalid configured agent URL %q", rawURL)
+	}
+	baseHost := baseURL.Hostname()
+	baseScheme := strings.ToLower(baseURL.Scheme)
+	requireTLS := baseScheme == "https" || baseScheme == "grpcs"
+	valid := make([]*a2acore.AgentInterface, 0, len(card.SupportedInterfaces))
+	for _, iface := range card.SupportedInterfaces {
+		if iface == nil || iface.URL == "" {
+			continue
+		}
+		u, err := url.Parse(iface.URL)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https", "grpcs":
+		case "http", "grpc":
+			if requireTLS {
+				continue
+			}
+		default:
+			continue
+		}
+		if !strings.EqualFold(u.Hostname(), baseHost) {
+			continue
+		}
+		valid = append(valid, iface)
+	}
+	if len(card.SupportedInterfaces) > 0 && len(valid) == 0 {
+		return fmt.Errorf("no supported interfaces match configured host %q", baseHost)
+	}
+	card.SupportedInterfaces = valid
+	return nil
+}
+
 func parseGRPCTarget(rawURL string) (string, credentials.TransportCredentials) {
 	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		host := u.Host
 		switch strings.ToLower(u.Scheme) {
 		case "http", "grpc":
-			return u.Host, insecure.NewCredentials()
+			if u.Port() == "" {
+				host = net.JoinHostPort(u.Hostname(), "80")
+			}
+			return host, insecure.NewCredentials()
 		case "https", "grpcs":
-			return u.Host, credentials.NewTLS(&tls.Config{})
+			if u.Port() == "" {
+				host = net.JoinHostPort(u.Hostname(), "443")
+			}
+			return host, credentials.NewTLS(&tls.Config{})
 		}
 	}
 	host, _, err := net.SplitHostPort(rawURL)
 	if err != nil {
 		host = rawURL
 	}
-	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+	if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
 		return rawURL, insecure.NewCredentials()
 	}
 	return rawURL, credentials.NewTLS(&tls.Config{})

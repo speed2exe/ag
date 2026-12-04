@@ -3,12 +3,18 @@ package a2aserver
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool/skill"
 )
 
@@ -116,5 +122,87 @@ func TestSkillsFromLoadedDeduplicatesIDs(t *testing.T) {
 			t.Fatalf("duplicate skill ID %q in %+v", s.ID, got)
 		}
 		seen[s.ID] = true
+	}
+}
+
+func TestValidatePushConfigRejectsNonHTTP(t *testing.T) {
+	bad := []string{
+		"",
+		"file:///etc/passwd",
+		"gopher://127.0.0.1:70/",
+		"http://",
+		"javascript:alert(1)",
+	}
+	for _, u := range bad {
+		if err := validatePushConfig(&a2a.PushConfig{URL: u}); err == nil {
+			t.Fatalf("validatePushConfig(%q) = nil, want error", u)
+		}
+	}
+	for _, u := range []string{"http://localhost:9000/hook", "https://example.com/cb"} {
+		if err := validatePushConfig(&a2a.PushConfig{URL: u}); err != nil {
+			t.Fatalf("validatePushConfig(%q) = %v, want nil", u, err)
+		}
+	}
+}
+
+func TestMaxBodyBytesMiddleware(t *testing.T) {
+	var readErr error
+	h := maxBodyBytesMiddleware(8, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, readErr = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("12345678")))
+	if readErr != nil {
+		t.Fatalf("small body readErr = %v, want nil", readErr)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("123456789")))
+	var maxErr *http.MaxBytesError
+	if !errors.As(readErr, &maxErr) {
+		t.Fatalf("oversized body readErr = %v, want *http.MaxBytesError", readErr)
+	}
+}
+
+func TestScopedContextKey(t *testing.T) {
+	if got := scopedContextKey(t.Context(), "ctx-1"); got != "ctx-1" {
+		t.Fatalf("unauthenticated key = %q, want ctx-1", got)
+	}
+
+	ctxA, callA := a2asrv.NewCallContext(t.Context(), nil)
+	callA.User = &a2asrv.User{Name: "bearer", Authenticated: true}
+	ctxB, callB := a2asrv.NewCallContext(t.Context(), nil)
+	callB.User = &a2asrv.User{Name: "apikey", Authenticated: true}
+
+	keyA := scopedContextKey(ctxA, "ctx-1")
+	keyB := scopedContextKey(ctxB, "ctx-1")
+	if keyA == keyB || keyA == "ctx-1" || keyB == "ctx-1" {
+		t.Fatalf("expected isolated principal keys, got A=%q B=%q", keyA, keyB)
+	}
+}
+
+func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
+	streamCtx, cancelStream := context.WithCancel(t.Context())
+	defer cancelStream()
+
+	events := make(chan models.Event, 2)
+	events <- &models.OutputText{Text: strings.Repeat("a", maxJSONBufferBytes+1)}
+	close(events)
+
+	sink := &artifactSink{
+		outputMediaType: jsonOutputMimeType,
+		yield:           func(a2a.Event, error) bool { return true },
+	}
+	lastErr, stopped := consumeEventStream(t.Context(), cancelStream, events, sink)
+	if stopped {
+		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
+	}
+	if !strings.Contains(lastErr, "exceeded maximum size") {
+		t.Fatalf("lastErr = %q, want size-limit error", lastErr)
+	}
+	if streamCtx.Err() == nil {
+		t.Fatalf("expected streamCtx to be cancelled on overflow")
 	}
 }

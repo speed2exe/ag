@@ -125,6 +125,9 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 				}
 				items := make([]*models.ToolCall, 0, len(m.Items))
 				for _, tc := range m.Items {
+					if tc == nil {
+						continue
+					}
 					if tc.CallId != "" {
 						if seenCallIds[tc.CallId] {
 							continue

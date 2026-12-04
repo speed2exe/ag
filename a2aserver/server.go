@@ -62,7 +62,13 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 	s := rt.Settings
 
-	taskStore, pushStore, contextMap, err := initStores(s.A2aServerDataDir)
+	authCfg := authConfig{
+		bearerToken:  s.A2aServerBearerToken,
+		apiKey:       s.A2aServerApiKey,
+		apiKeyHeader: s.A2aServerApiKeyHeader,
+	}
+
+	taskStore, pushStore, contextMap, err := initStores(s.A2aServerDataDir, authCfg.enabled())
 	if err != nil {
 		return nil, err
 	}
@@ -91,12 +97,6 @@ func New(rt *app.Runtime) (*Server, error) {
 		grpcTarget = defaultGRPCURL(grpcLn.Addr().String())
 	}
 
-	authCfg := authConfig{
-		bearerToken:  s.A2aServerBearerToken,
-		apiKey:       s.A2aServerApiKey,
-		apiKeyHeader: s.A2aServerApiKeyHeader,
-	}
-
 	agent := rt.NewAgent(app.AgentOptions{
 		ExtraTools:        []*tool.Tool{requestInputTool()},
 		ExtraInstructions: []string{a2aSystemInstruction},
@@ -120,7 +120,7 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 
 	httpSrv := &http.Server{
-		Handler:           buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...),
+		Handler:           maxBodyBytesMiddleware(maxHTTPRequestBodyBytes, buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...)),
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 		IdleTimeout:       httpIdleTimeout,
 		// WriteTimeout is intentionally 0 so SSE streams are not terminated.
@@ -151,8 +151,19 @@ func recoverPanic(r any) error {
 	return a2a.ErrInternalError
 }
 
-func initStores(dataDir string) (*fileTaskStore, *filePushConfigStore, *contextMapStore, error) {
-	taskStore, err := newFileTaskStore(filepath.Join(dataDir, "tasks"), nil)
+const maxHTTPRequestBodyBytes = 16 << 20 // 16 MiB pre-auth body limit
+
+func maxBodyBytesMiddleware(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func initStores(dataDir string, requireAuth bool) (*fileTaskStore, *filePushConfigStore, *contextMapStore, error) {
+	taskStore, err := newFileTaskStore(filepath.Join(dataDir, "tasks"), &fileTaskStoreConfig{requireAuth: requireAuth})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
 	}

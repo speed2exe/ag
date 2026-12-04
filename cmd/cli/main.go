@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/core"
@@ -24,7 +26,8 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
 	p := printer.New(os.Stdout)
 	defer p.Flush()
 	if err := mainErr(ctx, p); err != nil {
@@ -46,10 +49,10 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	}
 	defer rt.Close()
 
-	agent := rt.NewAgent(app.AgentOptions{
-		SubagentObserver: newSubagentObserver(p),
-	})
 	eventPrinter := render.NewEventPrinter(p)
+	agent := rt.NewAgent(app.AgentOptions{
+		SubagentObserver: newSubagentObserver(p, eventPrinter),
+	})
 	if setting.StdinIsTerm {
 		runInteractive(ctx, p, eventPrinter, rt, agent)
 	} else {
@@ -58,14 +61,27 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	return nil
 }
 
-func newSubagentObserver(p *printer.Printer) func() (func(models.Event), func(string)) {
+func newSubagentObserver(p *printer.Printer, rootEP *render.EventPrinter) func() (func(models.Event), func(string)) {
+	var mu sync.Mutex
+	stack := []*render.EventPrinter{rootEP}
 	return func() (func(models.Event), func(string)) {
+		mu.Lock()
+		parentEP := stack[len(stack)-1]
+		parentEP.FinishCurrentOutput()
 		p.Indent()
 		ep := render.NewEventPrinter(p)
+		stack = append(stack, ep)
+		mu.Unlock()
+
 		return ep.Print, func(ctxID string) {
+			mu.Lock()
 			ep.FinishCurrentOutput()
 			p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
 			p.UnIndent()
+			if len(stack) > 1 && stack[len(stack)-1] == ep {
+				stack = stack[:len(stack)-1]
+			}
+			mu.Unlock()
 		}
 	}
 }
@@ -86,6 +102,7 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 	}
 
 	// Restore interactive prompt history from SQLite.
+	readline.StifleHistory(settings.HistoryMaxCount)
 	if historyPrompts, err := rt.Store.LoadHistory(settings.HistoryMaxCount); err != nil {
 		log.Warnf("failed to load prompt history: %v", err)
 	} else {
@@ -95,9 +112,12 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		p.Flush() // flush before blocking for user input to ensure all output is visible
-		userPrompt, ok := getUserPrompt()
-		if !ok {
+		userPrompt, ok := getUserPrompt(ctx)
+		if !ok || ctx.Err() != nil {
 			return
 		}
 		readline.AddHistory(userPrompt)
@@ -111,6 +131,9 @@ func runInteractive(ctx context.Context, p *printer.Printer, eventPrinter *rende
 				log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 }
 
@@ -122,9 +145,15 @@ func loadSessions(path string) (map[string]string, error) {
 		}
 		return nil, err
 	}
+	if len(data) == 0 {
+		return map[string]string{}, nil
+	}
 	sessions := map[string]string{}
 	if err := json.Unmarshal(data, &sessions); err != nil {
 		return nil, err
+	}
+	if sessions == nil {
+		sessions = map[string]string{}
 	}
 	return sessions, nil
 }
@@ -177,11 +206,18 @@ func processPrompt(
 	return nextCtxId
 }
 
-func getUserPrompt() (string, bool) {
+func getUserPrompt(ctx context.Context) (string, bool) {
 	var sb strings.Builder
 	for {
+		if ctx.Err() != nil {
+			return "", false
+		}
 		line, err := readline.ReadLine("> ")
 		if err != nil {
+			if errors.Is(err, readline.ErrInterrupt) {
+				sb.Reset()
+				continue
+			}
 			if !errors.Is(err, io.EOF) {
 				log.Errorf("readline error: %v", err)
 			}

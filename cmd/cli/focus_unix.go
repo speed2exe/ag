@@ -24,6 +24,7 @@ const (
 // to readline so focus reporting and terminal settings are restored.
 type focusTracker struct {
 	fd         int
+	isTTY      bool
 	wakeR      *os.File
 	wakeW      *os.File
 	wg         sync.WaitGroup
@@ -58,7 +59,7 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 
 	newState := *termios
 	newState.Lflag &^= unix.ICANON | unix.ECHO
-	newState.Cc[unix.VMIN] = 1
+	newState.Cc[unix.VMIN] = 0
 	newState.Cc[unix.VTIME] = 0
 	if err := unix.IoctlSetTermios(stdinFd, ioctlWriteTermios, &newState); err != nil {
 		_ = wakeR.Close()
@@ -80,7 +81,7 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 	p.Print(enableFocusReporting)
 	p.Flush()
 
-	return launchFocusWatcher(stdinFd, wakeR, wakeW, beforeStop, afterStop)
+	return launchFocusWatcher(stdinFd, true, wakeR, wakeW, beforeStop, afterStop)
 }
 
 func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, error) {
@@ -88,12 +89,13 @@ func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, err
 	if err != nil {
 		return nil, err
 	}
-	return launchFocusWatcher(fd, wakeR, wakeW, beforeStop, afterStop), nil
+	return launchFocusWatcher(fd, false, wakeR, wakeW, beforeStop, afterStop), nil
 }
 
-func launchFocusWatcher(fd int, wakeR, wakeW *os.File, beforeStop, afterStop func()) *focusTracker {
+func launchFocusWatcher(fd int, isTTY bool, wakeR, wakeW *os.File, beforeStop, afterStop func()) *focusTracker {
 	ft := &focusTracker{
 		fd:         fd,
+		isTTY:      isTTY,
 		wakeR:      wakeR,
 		wakeW:      wakeW,
 		beforeStop: beforeStop,
@@ -121,17 +123,20 @@ func (ft *focusTracker) watch() {
 		{Fd: int32(ft.wakeR.Fd()), Events: unix.POLLIN},
 	}
 
-	readAndFeed := func() bool {
+	readAndFeed := func(revents int16) (int, bool) {
 		nr, err := unix.Read(ft.fd, buf)
 		if err != nil {
-			return errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN)
+			return 0, errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN)
 		}
 		if nr <= 0 {
-			return false
+			// With VMIN=0, VTIME=0 on a TTY, a 0-byte read means no bytes were
+			// ready (spurious POLLIN), not EOF; only treat it as EOF for non-TTY
+			// fds or when POLLHUP/POLLERR/POLLNVAL is reported.
+			return 0, ft.isTTY && revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) == 0
 		}
 		parser.feed(buf[:nr])
 		ft.focused.Store(parser.focused)
-		return true
+		return nr, true
 	}
 
 	drain := func() {
@@ -141,7 +146,7 @@ func (ft *focusTracker) watch() {
 			if err != nil || n <= 0 || stdinOnly[0].Revents&unix.POLLIN == 0 {
 				return
 			}
-			if !readAndFeed() {
+			if nr, ok := readAndFeed(stdinOnly[0].Revents); !ok || nr == 0 {
 				return
 			}
 		}
@@ -151,8 +156,10 @@ func (ft *focusTracker) watch() {
 		if _, err := pollRetry(pollFds, -1); err != nil {
 			return
 		}
-		if pollFds[0].Revents&unix.POLLIN != 0 && !readAndFeed() {
-			return
+		if pollFds[0].Revents&unix.POLLIN != 0 {
+			if _, ok := readAndFeed(pollFds[0].Revents); !ok {
+				return
+			}
 		}
 		if pollFds[1].Revents != 0 {
 			drain()

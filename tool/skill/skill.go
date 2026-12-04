@@ -52,12 +52,22 @@ func (s *Skills) Subset(paths []string) (*Skills, error) {
 		sub.PreloadSkillByFilePath = s.PreloadSkillByFilePath
 		parent = s.SkillByFilePath
 	}
+	var byNorm map[string]*Skill
 	for _, path := range paths {
 		sk, ok := parent[path]
+		if !ok && len(parent) > 0 {
+			if byNorm == nil {
+				byNorm = make(map[string]*Skill, len(parent))
+				for k, v := range parent {
+					byNorm[normalizePath(k)] = v
+				}
+			}
+			sk, ok = byNorm[normalizePath(path)]
+		}
 		if !ok {
 			return nil, fmt.Errorf("skill %s not found", path)
 		}
-		sub.SkillByFilePath[path] = sk
+		sub.SkillByFilePath[sk.FilePath] = sk
 	}
 	return sub, nil
 }

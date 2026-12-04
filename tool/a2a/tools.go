@@ -195,11 +195,19 @@ func newTool[In interface{ agentURL() string }, Out any](
 	})
 }
 
+const maxStreamEvents = 10000
+
 func collectStream(seq iter.Seq2[a2acore.Event, error]) (*streamEventsOutput, error) {
 	events := []a2acore.StreamResponse{}
 	for ev, err := range seq {
 		if err != nil {
+			if len(events) > 0 {
+				return nil, fmt.Errorf("stream interrupted after %d events: %w", len(events), err)
+			}
 			return nil, err
+		}
+		if len(events) >= maxStreamEvents {
+			return nil, fmt.Errorf("stream exceeded maximum event limit (%d)", maxStreamEvents)
 		}
 		events = append(events, a2acore.StreamResponse{Event: ev})
 	}

@@ -39,8 +39,7 @@ func renderCodeBlock(lang string, termWidth int, code string) (string, error) {
 }
 
 // renderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
-// wrapped to termWidth columns. Text already starting with an ANSI escape
-// sequence is returned as-is.
+// wrapped to termWidth columns.
 func renderText(termWidth int, s string) (string, error) {
 	width := max(0, termWidth)
 	for depth := 0; ; depth++ {
@@ -71,8 +70,6 @@ func renderText(termWidth int, s string) (string, error) {
 				s = md
 				continue
 			}
-		case '\033':
-			return s, nil // already contains ANSI escape codes
 		}
 		break
 	}
@@ -94,21 +91,22 @@ func fencedCodeBlock(lang, body string) string {
 }
 
 func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	rendererMu.Lock()
-	if cachedGlamour == nil || cachedWidth != termWidth {
-		r, err := glamour.NewTermRenderer(
-			glamour.WithStyles(glamourStyle()),
-			glamour.WithWordWrap(termWidth),
-		)
-		if err != nil {
-			rendererMu.Unlock()
-			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
+	rendered, err := func() (string, error) {
+		rendererMu.Lock()
+		defer rendererMu.Unlock()
+		if cachedGlamour == nil || cachedWidth != termWidth {
+			r, err := glamour.NewTermRenderer(
+				glamour.WithStyles(glamourStyle()),
+				glamour.WithWordWrap(termWidth),
+			)
+			if err != nil {
+				return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
+			}
+			cachedGlamour = r
+			cachedWidth = termWidth
 		}
-		cachedGlamour = r
-		cachedWidth = termWidth
-	}
-	rendered, err := cachedGlamour.Render(s)
-	rendererMu.Unlock()
+		return cachedGlamour.Render(s)
+	}()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}

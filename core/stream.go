@@ -22,6 +22,7 @@ type stepCollector struct {
 	currentArgs     strings.Builder
 	toolCalls       models.ToolCalls
 	inputTokens     int
+	hasErr          bool
 }
 
 func (c *stepCollector) collect(event models.Event) {
@@ -43,15 +44,14 @@ func (c *stepCollector) collect(event models.Event) {
 		c.flushReasoning()
 		c.text.WriteString(e.Text)
 	case *models.OutputErr:
-		c.finalize()
+		c.flushOutput()
+		c.discardToolCall()
 		c.recorded = append(c.recorded, e)
+		c.hasErr = true
 	case *models.TokenUsage:
-		c.finalize()
 		if e.InputTokens > 0 {
 			c.inputTokens = e.InputTokens
 		}
-	default:
-		c.finalize()
 	}
 }
 
@@ -98,6 +98,10 @@ func (c *stepCollector) flushToolCall() {
 			Args:   args,
 		})
 	}
+	c.discardToolCall()
+}
+
+func (c *stepCollector) discardToolCall() {
 	c.currentCallId = ""
 	c.currentToolName = ""
 	c.currentArgs.Reset()

@@ -24,6 +24,9 @@ func TestCountTextLines(t *testing.T) {
 		{name: "one past width wraps", text: "123456789", termWidth: 10, leftOffset: 0, initialCol: 2, want: 1},
 		{name: "exact width then newline", text: "12345678\nab", termWidth: 10, leftOffset: 0, initialCol: 2, want: 1},
 		{name: "wide CJK wrap preserves rune width", text: "你好世界", termWidth: 5, leftOffset: 0, initialCol: 0, want: 1},
+		{name: "ANSI escapes have zero display width", text: "\x1b[31m12345678\x1b[0m", termWidth: 10, leftOffset: 0, initialCol: 2, want: 0},
+		{name: "carriage return resets column", text: "12345678\r12345678", termWidth: 10, leftOffset: 0, initialCol: 0, want: 0},
+		{name: "tab advances to next 8-column stop", text: "a\t123", termWidth: 10, leftOffset: 0, initialCol: 0, want: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,4 +114,45 @@ func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 	if !strings.Contains(plain, "tool foo not found") {
 		t.Fatalf("expected non-JSON agent error to be printed, got %q", plain)
 	}
+}
+
+func TestEventPrinterSanitizesTerminalEscapes(t *testing.T) {
+	var buf syncBuf
+	p := printer.New(&buf)
+	ep := NewEventPrinter(p)
+	ep.Print(&models.OutputText{Text: "hello \x1b]52;c;Zm9v\x07\x1b[2Jworld"})
+	ep.Print(&models.Log{Text: "warn \x1b]52;c;YmFy\x07msg", Kind: models.LogWarn})
+	ep.FinishCurrentOutput()
+	p.Flush()
+
+	out := buf.String()
+	if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x1b[2J") {
+		t.Fatalf("untrusted terminal escape leaked into output: %q", out)
+	}
+	plain := xansi.Strip(out)
+	if !strings.Contains(plain, "hello") || !strings.Contains(plain, "world") || !strings.Contains(plain, "warn msg") {
+		t.Fatalf("expected sanitized text content, got %q", plain)
+	}
+}
+
+func TestEventPrinterConcurrentPrintAndFinish(t *testing.T) {
+	var buf syncBuf
+	p := printer.New(&buf)
+	ep := NewEventPrinter(p)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 50 {
+			ep.Print(&models.OutputFnCall{Name: "agent"})
+			ep.Print(&models.OutputFnArgs{Args: `{"prompt":"hi"}`})
+		}
+	})
+	wg.Go(func() {
+		for range 50 {
+			ep.FinishCurrentOutput()
+		}
+	})
+	wg.Wait()
+	ep.FinishCurrentOutput()
+	p.Flush()
 }

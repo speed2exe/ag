@@ -417,3 +417,73 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		}
 	})
 }
+
+func TestRunToolLoopAbortsOnOutputErr(t *testing.T) {
+	toolCalled := false
+	dummyTool := &tool.Tool{
+		Name: "dummy",
+		Call: func(context.Context, []byte) ([]byte, error) {
+			toolCalled = true
+			return []byte(`{"ok":true}`), nil
+		},
+	}
+	const streamErr = "upstream stream aborted"
+	model := &fakeModel{
+		callEvents: [][]models.Event{
+			{
+				&models.OutputFnCall{CallId: "c1", Name: "dummy"},
+				&models.OutputFnArgs{Args: `{}`},
+				&models.OutputErr{Err: streamErr},
+			},
+		},
+	}
+
+	agent := &Agent{
+		Model: model,
+		Tools: []*tool.Tool{dummyTool},
+	}
+	_, ch := agent.Run(t.Context(), "ctx-err", "hi")
+	var gotErr string
+	for ev := range ch {
+		if oe, ok := ev.(*models.OutputErr); ok {
+			gotErr = oe.Err
+		}
+	}
+	if toolCalled {
+		t.Fatalf("expected tool NOT to be executed after OutputErr")
+	}
+	if gotErr != streamErr {
+		t.Fatalf("gotErr = %q, want %q", gotErr, streamErr)
+	}
+}
+
+func TestMaybeSummarizeBeforeUserPromptPreservesAnchor(t *testing.T) {
+	model := &fakeModel{
+		events: []models.Event{&models.OutputErr{Err: "summarize failed"}},
+	}
+	events := make(chan models.Event, 16)
+	runner := &turnRunner{
+		agent: &Agent{
+			Model:                       model,
+			MaxMessagesBeforeUserPrompt: 2,
+		},
+		events: events,
+		messages: []models.Message{
+			&models.UserPrompt{Text: "initial request"},
+			&models.AgentResponse{Text: "step 1"},
+			&models.AgentResponse{Text: "step 2"},
+			&models.AgentResponse{Text: "step 3"},
+		},
+	}
+	ok := runner.maybeSummarizeBeforeUserPrompt(t.Context())
+	if !ok {
+		t.Fatalf("expected fallback trim to succeed on non-cancel error")
+	}
+	if len(runner.messages) != 3 {
+		t.Fatalf("len(runner.messages) = %d, want 3 (anchor + 2 tail messages)", len(runner.messages))
+	}
+	up, isUser := runner.messages[0].(*models.UserPrompt)
+	if !isUser || up.Text != "initial request" {
+		t.Fatalf("messages[0] = %#v, want initial UserPrompt anchor", runner.messages[0])
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
@@ -16,9 +17,34 @@ import (
 )
 
 const (
-	spinnerInterval = 177 * time.Millisecond
-	badgeWidth      = 2 // visual columns of leading badge ("  " or "$ ")
+	spinnerInterval    = 177 * time.Millisecond
+	badgeWidth         = 2          // visual columns of leading badge ("  " or "$ ")
+	maxRewriteBufBytes = 256 * 1024 // skip in-place rewrite above 256 KiB
 )
+
+// sanitizeTerminal strips ANSI/OSC/CSI/DCS escape sequences and dangerous C0/C1
+// control characters from untrusted LLM/tool text while preserving newlines,
+// tabs, and printable runes.
+func sanitizeTerminal(s string) string {
+	s = xansi.Strip(s)
+	var b strings.Builder
+	for i, r := range s {
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() > 0 {
+		return b.String()
+	}
+	return s
+}
 
 type outputKind int
 
@@ -37,15 +63,18 @@ const (
 //
 // Callers must invoke FinishCurrentOutput once an event stream ends so any
 // buffered output is finalized and the spinner goroutine is stopped.
-// EventPrinter is not safe for concurrent Print calls from multiple goroutines.
+// EventPrinter is safe for concurrent use.
 type EventPrinter struct {
+	mu      sync.Mutex
 	printer *printer.Printer
 
 	currentOutput outputKind
 
-	textBuf         strings.Builder
-	toolCallName    string
-	toolCallArgsBuf strings.Builder
+	textBuf              strings.Builder
+	textBufOverflow      bool
+	toolCallName         string
+	toolCallArgsBuf      strings.Builder
+	toolCallArgsOverflow bool
 
 	totalTokens models.TokenUsage
 
@@ -59,7 +88,7 @@ func NewEventPrinter(p *printer.Printer) *EventPrinter {
 }
 
 func (ep *EventPrinter) spin() {
-	if ep.stopSpin != nil {
+	if !ep.printer.IsTTY() || ep.stopSpin != nil {
 		return
 	}
 
@@ -114,6 +143,9 @@ func (ep *EventPrinter) enterOutput(next outputKind) bool {
 
 // Print renders a single streaming event to the underlying printer.
 func (ep *EventPrinter) Print(event models.Event) {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+
 	if _, isSpin := event.(*models.Spin); !isSpin {
 		ep.stopSpinner()
 	}
@@ -123,39 +155,54 @@ func (ep *EventPrinter) Print(event models.Event) {
 		if ep.enterOutput(outputText) {
 			ep.printBadge(printer.BgWhite)
 		}
-		ep.textBuf.WriteString(e.Text)
-		ep.printer.Print(e.Text)
+		safe := sanitizeTerminal(e.Text)
+		if ep.printer.IsTTY() && !ep.textBufOverflow {
+			if ep.textBuf.Len()+len(safe) <= maxRewriteBufBytes {
+				ep.textBuf.WriteString(safe)
+			} else {
+				ep.textBuf.Reset()
+				ep.textBufOverflow = true
+			}
+		}
+		ep.printer.Print(safe)
 	case *models.OutputReasoning:
 		if ep.enterOutput(outputReasoning) {
 			ep.printBadge(printer.BgBrightBlack, printer.ColorBrightBlack)
 		}
-		ep.printer.Print(e.Reasoning)
+		ep.printer.Print(sanitizeTerminal(e.Reasoning))
 	case *models.OutputFnCall:
 		ep.enterOutput(outputFnCall)
 		ep.toolCallName = e.Name
-		ep.printer.Print(printer.ColorBlue, "$ ", printer.ColorGreen, e.Name)
+		ep.printer.Print(printer.ColorBlue, "$ ", printer.ColorGreen, sanitizeTerminal(e.Name))
 	case *models.OutputFnArgs:
 		if ep.enterOutput(outputFnArgs) {
 			ep.printer.Print(printer.ColorCyan)
 		}
-		if ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName {
-			ep.toolCallArgsBuf.WriteString(e.Args)
+		safe := sanitizeTerminal(e.Args)
+		if ep.printer.IsTTY() && !ep.toolCallArgsOverflow && (ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName) {
+			if ep.toolCallArgsBuf.Len()+len(e.Args) <= maxRewriteBufBytes {
+				ep.toolCallArgsBuf.WriteString(e.Args)
+			} else {
+				ep.toolCallArgsBuf.Reset()
+				ep.toolCallArgsOverflow = true
+			}
 		}
-		ep.printer.Print(e.Args)
+		ep.printer.Print(safe)
 	case *models.OutputErr:
 		if ep.enterOutput(outputErr) {
 			ep.printBadge(printer.BgRed, printer.ColorRed)
 		}
-		ep.printer.Print(e.Err)
+		ep.printer.Print(sanitizeTerminal(e.Err))
 	case *models.Spin:
 		ep.enterOutput(outputNone)
 		ep.spin()
 	case *models.Log:
 		ep.enterOutput(outputNone)
+		safe := sanitizeTerminal(e.Text)
 		if e.Kind == models.LogWarn {
-			ep.printBadge(printer.BgRed, printer.ColorRed, e.Text, printer.Reset, "\n")
+			ep.printBadge(printer.BgRed, printer.ColorRed, safe, printer.Reset, "\n")
 		} else {
-			ep.printBadge(printer.BgYellow, printer.ColorYellow, e.Text, printer.Reset, "\n")
+			ep.printBadge(printer.BgYellow, printer.ColorYellow, safe, printer.Reset, "\n")
 		}
 	case *models.TokenUsage:
 		ep.enterOutput(outputNone)
@@ -184,6 +231,9 @@ func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
 // FinishCurrentOutput stops any active spinner and finalizes any in-progress
 // output block (such as re-rendering buffered Markdown or closing ANSI styles).
 func (ep *EventPrinter) FinishCurrentOutput() {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+
 	ep.stopSpinner()
 	ep.enterOutput(outputNone)
 }
@@ -207,9 +257,9 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 		fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, exitCode, printer.Reset)
 	}
 	if stderr != "" {
-		fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, stderr, printer.Reset)
+		fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(stderr), printer.Reset)
 	}
-	sb.WriteString(stdout)
+	sb.WriteString(sanitizeTerminal(stdout))
 	if result != nil {
 		if stdout != "" {
 			sb.WriteByte('\n')
@@ -217,7 +267,7 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 		if encoded, err := json.Marshal(result); err != nil {
 			log.Errorf("failed to marshal Lua result: %v", err)
 		} else {
-			sb.Write(encoded)
+			sb.WriteString(sanitizeTerminal(string(encoded)))
 		}
 	}
 	return sb.String()
@@ -248,7 +298,7 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 			return
 		}
 	}
-	ep.printToolResult(toolCall.Result)
+	ep.printToolResult(sanitizeTerminal(toolCall.Result))
 }
 
 func (ep *EventPrinter) finishOutput(prev, next outputKind) {
@@ -261,14 +311,20 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 		}
 	case outputText:
 		text := ep.textBuf.String()
+		overflow := ep.textBufOverflow
 		ep.textBuf.Reset()
+		ep.textBufOverflow = false
+		if !ep.printer.IsTTY() || overflow {
+			ep.printer.Print("\n")
+			return
+		}
 		termWidth, leftOffset := terminalWidth(), ep.printer.IndentWidth()
 		if rendered, err := renderText(termWidth-leftOffset, text); err != nil {
 			log.Errorf("failed to render markdown: %v", err)
 			ep.printer.Print("\n")
 		} else {
 			ep.replaceOutput(text, termWidth, leftOffset, badgeWidth+leftOffset,
-				printer.BgWhite, " ", printer.Reset, " ", rendered)
+				printer.BgWhite, " ", printer.Reset, " ", rendered, printer.Reset)
 		}
 	case outputFnArgs:
 		ep.finishFnArgs()
@@ -281,21 +337,29 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 
 func (ep *EventPrinter) finishFnArgs() {
 	rawArgs := ep.toolCallArgsBuf.String()
+	overflow := ep.toolCallArgsOverflow
 	ep.toolCallArgsBuf.Reset()
+	ep.toolCallArgsOverflow = false
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
 
+	if !ep.printer.IsTTY() || overflow {
+		ep.printer.Print(printer.Reset, "\n")
+		return
+	}
+
 	var rendered bool
+	printedArgs := sanitizeTerminal(rawArgs)
 	switch toolName {
 	case models.BashToolName:
 		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok {
-			rendered = ep.renderCodeArgs("bash", models.BashToolName, rawArgs, input.Command,
+			rendered = ep.renderCodeArgs("bash", models.BashToolName, printedArgs, sanitizeTerminal(input.Command),
 				printer.ColorBlue, "$ ", printer.Reset)
 		}
 	case models.LuaToolName:
 		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok {
-			rendered = ep.renderCodeArgs("lua", models.LuaToolName, rawArgs, input.Script,
-				printer.ColorPurple, "$ ", input.Name, printer.Reset, "\n")
+			rendered = ep.renderCodeArgs("lua", models.LuaToolName, printedArgs, sanitizeTerminal(input.Script),
+				printer.ColorPurple, "$ ", sanitizeTerminal(input.Name), printer.Reset, "\n")
 		}
 	}
 	if !rendered {
@@ -327,10 +391,22 @@ func clearLines(count int) string {
 func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 	lines := 0
 	col := initialCol
-	for _, r := range text {
-		if r == '\n' {
+	for _, r := range xansi.Strip(text) {
+		switch r {
+		case '\n':
 			lines++
 			col = leftOffset
+			continue
+		case '\r':
+			col = leftOffset
+			continue
+		case '\t':
+			nextStop := ((col / 8) + 1) * 8
+			if termWidth > 0 && nextStop > termWidth {
+				col = termWidth
+			} else {
+				col = nextStop
+			}
 			continue
 		}
 		w := runewidth.RuneWidth(r)

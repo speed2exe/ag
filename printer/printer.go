@@ -5,11 +5,13 @@ package printer
 import (
 	"bufio"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/speed2exe/ag/log"
+	"golang.org/x/term"
 )
 
 const flushInterval = 177 * time.Millisecond
@@ -23,6 +25,7 @@ type Printer struct {
 	mu         sync.Mutex
 	output     *bufio.Writer
 	autoFlush  bool
+	isTTY      bool
 	flushTimer *time.Timer
 	indent     int
 	indentStr  string
@@ -30,10 +33,20 @@ type Printer struct {
 
 // New creates a Printer writing to w.
 func New(w io.Writer) *Printer {
+	isTTY := false
+	if f, ok := w.(*os.File); ok {
+		isTTY = term.IsTerminal(int(f.Fd()))
+	}
 	return &Printer{
 		output:    bufio.NewWriter(w),
 		autoFlush: w != io.Discard,
+		isTTY:     isTTY,
 	}
+}
+
+// IsTTY reports whether the Printer's underlying writer is an interactive terminal.
+func (p *Printer) IsTTY() bool {
+	return p.isTTY
 }
 
 func (p *Printer) scheduleFlushLocked() {

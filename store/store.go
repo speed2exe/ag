@@ -10,6 +10,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
@@ -110,7 +111,22 @@ func buildDSN(dbPath string) (string, error) {
 		return "file::memory:?_foreign_keys=on&_busy_timeout=5000&_txlock=immediate", nil
 	}
 	if strings.HasPrefix(dbPath, "file:") {
-		return dbPath, nil
+		u, err := url.Parse(dbPath)
+		if err != nil {
+			return "", fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
+		}
+		q := u.Query()
+		if !q.Has("_foreign_keys") {
+			q.Set("_foreign_keys", "on")
+		}
+		if !q.Has("_busy_timeout") {
+			q.Set("_busy_timeout", "5000")
+		}
+		if !q.Has("_txlock") {
+			q.Set("_txlock", "immediate")
+		}
+		u.RawQuery = q.Encode()
+		return u.String(), nil
 	}
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
@@ -184,12 +200,27 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 }
 
 // LoadContext reads all messages stored for contextId in chronological order,
-// recursively expanding any parent *models.ContextId reference.
+// recursively expanding any parent *models.ContextId reference within a single
+// read-only transaction snapshot.
 func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
-	return s.loadContext(contextId, make(map[string]bool))
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire sqlite connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Use explicit BEGIN DEFERRED instead of sql.DB.BeginTx so reads acquire a
+	// shared snapshot rather than a write lock (go-sqlite3 applies _txlock=immediate
+	// even when TxOptions.ReadOnly is true).
+	if _, err := conn.ExecContext(ctx, `BEGIN DEFERRED`); err != nil {
+		return nil, fmt.Errorf("failed to begin read transaction: %w", err)
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }()
+	return loadContextConn(ctx, conn, contextId, make(map[string]bool))
 }
 
-func (s *Store) loadContext(contextId string, visited map[string]bool) ([]models.Message, error) {
+func loadContextConn(ctx context.Context, conn *sql.Conn, contextId string, visited map[string]bool) ([]models.Message, error) {
 	if contextId == "" {
 		return nil, fmt.Errorf("invalid context ID: %q", contextId)
 	}
@@ -199,7 +230,7 @@ func (s *Store) loadContext(contextId string, visited map[string]bool) ([]models
 	visited[contextId] = true
 
 	var exists int
-	if err := s.db.QueryRow(`SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("context %q not found: %w", contextId, os.ErrNotExist)
 		}
@@ -208,7 +239,7 @@ func (s *Store) loadContext(contextId string, visited map[string]bool) ([]models
 
 	// Materialize all rows and close the cursor before recursing into parent
 	// contexts so we never hold an open *sql.Rows across nested queries.
-	rawRows, err := s.readContextMessageRows(contextId)
+	rawRows, err := readContextMessageRowsConn(ctx, conn, contextId)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +254,7 @@ func (s *Store) loadContext(contextId string, visited map[string]bool) ([]models
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", row.kind, err)
 		}
 		if ctxMsg, ok := msg.(*models.ContextId); ok {
-			prevCtxMessages, err := s.loadContext(ctxMsg.Id, visited)
+			prevCtxMessages, err := loadContextConn(ctx, conn, ctxMsg.Id, visited)
 			if err != nil {
 				return nil, fmt.Errorf("failed to load previous context: %w", err)
 			}
@@ -235,8 +266,9 @@ func (s *Store) loadContext(contextId string, visited map[string]bool) ([]models
 	return messages, nil
 }
 
-func (s *Store) readContextMessageRows(contextId string) ([]encodedMessage, error) {
-	rows, err := s.db.Query(
+func readContextMessageRowsConn(ctx context.Context, conn *sql.Conn, contextId string) ([]encodedMessage, error) {
+	rows, err := conn.QueryContext(
+		ctx,
 		`SELECT kind, payload FROM context_messages WHERE context_id = ? ORDER BY seq ASC`,
 		contextId,
 	)
@@ -260,19 +292,38 @@ func (s *Store) readContextMessageRows(contextId string) ([]encodedMessage, erro
 }
 
 // RemoveOldContexts deletes contexts (and their messages via ON DELETE CASCADE)
-// created earlier than now - ttl. Returns the number of deleted contexts.
+// created earlier than now - ttl that are not referenced as ancestors by any
+// retained context. Returns the number of deleted contexts.
 func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 	if ttl <= 0 {
 		return 0, nil
 	}
 	cutoff := time.Now().Add(-ttl).UnixNano()
-	res, err := s.db.Exec(`DELETE FROM contexts WHERE created_at < ?`, cutoff)
+	var removed int64
+	err := s.withTx(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`
+			WITH RECURSIVE reachable(id) AS (
+				SELECT id FROM contexts WHERE created_at >= ?
+				UNION
+				SELECT json_extract(cm.payload, '$.Id')
+				FROM context_messages cm
+				JOIN reachable r ON cm.context_id = r.id
+				WHERE cm.kind = 'context' AND json_extract(cm.payload, '$.Id') IS NOT NULL
+			)
+			DELETE FROM contexts
+			WHERE created_at < ? AND id NOT IN (SELECT id FROM reachable)
+		`, cutoff, cutoff)
+		if err != nil {
+			return fmt.Errorf("failed to remove old contexts: %w", err)
+		}
+		removed, err = res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to check removed contexts count: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return 0, fmt.Errorf("failed to remove old contexts: %w", err)
-	}
-	removed, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to check removed contexts count: %w", err)
+		return 0, err
 	}
 	return removed, nil
 }

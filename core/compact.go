@@ -67,11 +67,21 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		r.warnf("failed to summarize messages: %v", err)
+		r.warnf(ctx, "failed to summarize messages: %v", err)
 		// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 		// aligned to a user turn so providers do not reject a leading tool/model turn.
-		// Recorded history and model messages mutate separately, so clone each.
-		trimmed := dropLeadingNonUserMessages(r.messages[len(r.messages)-maxMsgs:])
+		// If the tail contains no user/summary turn (e.g. a long multi-step tool run),
+		// keep the most recent user/summary message ahead of the tail rather than wiping
+		// the entire conversation history.
+		tail := r.messages[len(r.messages)-maxMsgs:]
+		trimmed := dropLeadingNonUserMessages(tail)
+		if len(trimmed) == 0 {
+			if idx := lastUserOrSummaryIndex(r.messages); idx != -1 {
+				trimmed = make([]models.Message, 0, 1+len(tail))
+				trimmed = append(trimmed, r.messages[idx])
+				trimmed = append(trimmed, tail...)
+			}
+		}
 		r.messages = slices.Clone(trimmed)
 		r.recorded = slices.Clone(trimmed)
 		return true
@@ -108,12 +118,14 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps in
 		if ctx.Err() != nil {
 			return false, false
 		}
-		r.warnf("failed to %s messages: %v", action, err)
+		r.warnf(ctx, "failed to %s messages: %v", action, err)
 		return false, true
 	}
 
 	r.messages = next
-	r.events <- &models.Spin{}
+	if !r.emit(ctx, &models.Spin{}) {
+		return false, false
+	}
 	return true, true
 }
 
@@ -180,13 +192,24 @@ func lastUserPromptIndex(messages []models.Message) int {
 	return -1
 }
 
+func lastUserOrSummaryIndex(messages []models.Message) int {
+	for i, msg := range slices.Backward(messages) {
+		switch msg.(type) {
+		case *models.UserPrompt, *models.Summary:
+			return i
+		}
+	}
+	return -1
+}
+
 func (r *turnRunner) summarizeMessagesWithPrompt(
 	ctx context.Context,
 	messages []models.Message,
 	summaryPrompt, startLog, endLog string,
 ) (summary *models.Summary, retErr error) {
-	r.events <- &models.Log{Text: startLog, Kind: models.LogSummaryStart}
-	r.events <- &models.Spin{}
+	if !r.emit(ctx, &models.Log{Text: startLog, Kind: models.LogSummaryStart}) {
+		return nil, ctx.Err()
+	}
 	defer func() {
 		endText := endLog
 		if retErr != nil {
@@ -196,8 +219,11 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 				endText = "Failed summarizing messages."
 			}
 		}
-		r.events <- &models.Log{Text: endText, Kind: models.LogSummaryEnd}
+		r.emitBestEffort(ctx, &models.Log{Text: endText, Kind: models.LogSummaryEnd})
 	}()
+	if !r.emit(ctx, &models.Spin{}) {
+		return nil, ctx.Err()
+	}
 
 	// Pass the active instructions and tools alongside the cloned history so
 	// provider prompt caches remain warm instead of re-prefilling from scratch.
@@ -215,10 +241,16 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		}
 		switch ev := e.(type) {
 		case *models.OutputText:
-			r.events <- ev
+			if !r.emit(ctx, ev) {
+				cancel()
+				return nil, ctx.Err()
+			}
 			sb.WriteString(ev.Text)
 		case *models.TokenUsage, *models.OutputReasoning:
-			r.events <- ev
+			if !r.emit(ctx, ev) {
+				cancel()
+				return nil, ctx.Err()
+			}
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
 			cancel()

@@ -34,6 +34,9 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			if err != nil {
 				return nil, err
 			}
+			if eventStream == nil {
+				return nil, errors.New("subagent runner returned nil event stream")
+			}
 
 			var (
 				onEvent func(models.Event)
@@ -47,27 +50,37 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			}
 
 			var (
-				tokens   models.TokenUsage
-				textBuf  strings.Builder
-				lastText string
-				lastErr  *models.OutputErr
+				tokens    models.TokenUsage
+				textBuf   strings.Builder
+				lastText  string
+				lastErr   *models.OutputErr
+				inSummary bool
 			)
 			for event := range eventStream {
 				if onEvent != nil {
 					onEvent(event)
 				}
-				if e, ok := event.(*models.OutputText); ok {
-					textBuf.WriteString(e.Text)
-					continue
-				}
-				if textBuf.Len() > 0 {
-					lastText = textBuf.String()
-					textBuf.Reset()
-				}
 				switch e := event.(type) {
+				case *models.Log:
+					switch e.Kind {
+					case models.LogSummaryStart:
+						inSummary = true
+					case models.LogSummaryEnd:
+						inSummary = false
+					}
+				case *models.OutputText:
+					if !inSummary {
+						textBuf.WriteString(e.Text)
+					}
 				case *models.TokenUsage:
 					tokens.Add(*e)
 				case *models.ToolCalls:
+					inSummary = false
+					if textBuf.Len() > 0 {
+						lastText = textBuf.String()
+						textBuf.Reset()
+					}
+					lastErr = nil
 					for _, tc := range e.Items {
 						if tc.Name != models.AgentToolName {
 							continue
@@ -85,6 +98,9 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 				case *models.OutputErr:
 					lastErr = e
 				}
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			if textBuf.Len() > 0 {
 				lastText = textBuf.String()

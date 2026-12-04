@@ -20,6 +20,7 @@ const (
 	defaultArtifactName   = "response"
 	defaultOutputMimeType = "text/plain"
 	jsonOutputMimeType    = "application/json"
+	maxJSONBufferBytes    = 16 << 20 // 16 MiB
 )
 
 const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent) protocol.
@@ -28,6 +29,7 @@ const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent
 
 type activeRun struct {
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // agentExecutor adapts a core.Agent to the a2asrv.AgentExecutor interface.
@@ -82,11 +84,12 @@ func (e *agentExecutor) executeTurn(
 	yield func(a2a.Event, error) bool,
 ) {
 	runCtx, cancel := context.WithCancel(ctx)
-	run := &activeRun{cancel: cancel}
+	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	e.registerRun(execCtx.TaskID, run)
 	defer func() {
 		cancel()
 		e.unregisterRun(execCtx.TaskID, run)
+		close(run.done)
 	}()
 
 	if execCtx.StoredTask == nil {
@@ -104,7 +107,8 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	unlock, err := e.ctxLocks.lock(runCtx, execCtx.ContextID)
+	contextKey := scopedContextKey(ctx, execCtx.ContextID)
+	unlock, err := e.ctxLocks.lock(runCtx, contextKey)
 	if err != nil {
 		return
 	}
@@ -113,10 +117,13 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	inputReq := &inputRequest{}
-	genCtx := withInputRequest(runCtx, inputReq)
+	streamCtx, cancelStream := context.WithCancel(runCtx)
+	defer cancelStream()
 
-	prevAgCtxID := e.contextMap.get(execCtx.ContextID)
+	inputReq := &inputRequest{}
+	genCtx := withInputRequest(streamCtx, inputReq)
+
+	prevAgCtxID := e.contextMap.get(contextKey)
 	nextAgCtxID, eventStream := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
 	sink := &artifactSink{
@@ -125,7 +132,7 @@ func (e *agentExecutor) executeTurn(
 		yield:           yield,
 	}
 
-	lastErr, stopped := consumeEventStream(runCtx, cancel, eventStream, sink)
+	lastErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink)
 	if stopped || runCtx.Err() != nil {
 		return
 	}
@@ -139,14 +146,20 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	if err := e.contextMap.set(execCtx.ContextID, nextAgCtxID); err != nil {
+	if runCtx.Err() != nil {
+		return
+	}
+	if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
 		log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
 	}
 
-	if !sink.finish(false) {
+	if runCtx.Err() != nil || !sink.finish(false) {
 		return
 	}
 
+	if runCtx.Err() != nil {
+		return
+	}
 	if requested, inputPrompt, inputMeta := inputReq.get(); requested {
 		yield(buildInputRequiredEvent(execCtx, outputMediaType, inputPrompt, inputMeta), nil)
 		return
@@ -157,15 +170,16 @@ func (e *agentExecutor) executeTurn(
 
 func consumeEventStream(
 	runCtx context.Context,
-	cancel context.CancelFunc,
+	cancelStream context.CancelFunc,
 	eventStream <-chan models.Event,
 	sink *artifactSink,
 ) (lastErr string, stopped bool) {
+	var abortStream bool
 	defer func() {
-		if !stopped {
+		if !abortStream {
 			return
 		}
-		cancel()
+		cancelStream()
 		// Drain synchronously so core.Agent.Run finishes persisting and
 		// exits before the per-context lock is released.
 		for range eventStream {
@@ -175,6 +189,7 @@ func consumeEventStream(
 	var inSummary bool
 	for rawEv := range eventStream {
 		if runCtx.Err() != nil {
+			abortStream = true
 			return "", true
 		}
 		switch ev := rawEv.(type) {
@@ -190,6 +205,10 @@ func consumeEventStream(
 				continue
 			}
 			if !sink.writeText(ev.Text) {
+				abortStream = true
+				if sink.err != nil {
+					return sink.err.Error(), false
+				}
 				return "", true
 			}
 		case *models.ToolCalls:
@@ -197,6 +216,7 @@ func consumeEventStream(
 			// Emit a lightweight working heartbeat (nil message avoids polluting
 			// task.History) to keep long tool loops alive under inactivity timeouts.
 			if !sink.heartbeat() {
+				abortStream = true
 				return "", true
 			}
 		case *models.OutputErr:
@@ -216,6 +236,7 @@ type artifactSink struct {
 	fullText     strings.Builder
 	pendingChunk string
 	artifactID   a2a.ArtifactID
+	err          error
 }
 
 func (a *artifactSink) isJSON() bool {
@@ -228,6 +249,10 @@ func (a *artifactSink) heartbeat() bool {
 
 func (a *artifactSink) writeText(chunk string) bool {
 	if a.isJSON() {
+		if a.fullText.Len()+len(chunk) > maxJSONBufferBytes {
+			a.err = fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
+			return false
+		}
 		a.fullText.WriteString(chunk)
 		return true
 	}
@@ -290,13 +315,13 @@ func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
 }
 
 // Cancel stops any active execution for execCtx.TaskID and emits TaskStateCanceled.
-func (e *agentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		if execCtx.StoredTask == nil {
 			yield(nil, a2a.ErrTaskNotFound)
 			return
 		}
-		e.cancelRun(execCtx.TaskID)
+		e.cancelRun(ctx, execCtx.TaskID)
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
 	}
 }
@@ -315,13 +340,29 @@ func (e *agentExecutor) unregisterRun(taskID a2a.TaskID, run *activeRun) {
 	}
 }
 
-func (e *agentExecutor) cancelRun(taskID a2a.TaskID) {
+func (e *agentExecutor) cancelRun(ctx context.Context, taskID a2a.TaskID) {
 	e.mu.Lock()
 	run := e.active[taskID]
 	e.mu.Unlock()
-	if run != nil {
-		run.cancel()
+	if run == nil {
+		return
 	}
+	run.cancel()
+	select {
+	case <-run.done:
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+	}
+}
+
+// scopedContextKey isolates A2A context mappings and locks per authenticated
+// principal so distinct auth schemes/users cannot access or overwrite each
+// other's conversation history.
+func scopedContextKey(ctx context.Context, contextID string) string {
+	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok && callCtx.User != nil && callCtx.User.Authenticated && callCtx.User.Name != "" {
+		return callCtx.User.Name + "\x00" + contextID
+	}
+	return contextID
 }
 
 type lockEntry struct {

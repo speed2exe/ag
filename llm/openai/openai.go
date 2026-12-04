@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -58,12 +59,19 @@ func (c *Client) GenerateStream(
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 
+		var refusal strings.Builder
 		for stream.Next() {
 			ev := stream.Current()
 			var out models.Event
 			switch ev.Type {
 			case "response.output_text.delta":
 				out = &models.OutputText{Text: ev.Delta.OfString}
+			case "response.refusal.delta":
+				refusal.WriteString(ev.Delta.OfString)
+			case "response.refusal.done":
+				if refusal.Len() == 0 && ev.Refusal != "" {
+					refusal.WriteString(ev.Refusal)
+				}
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 				out = &models.OutputReasoning{Reasoning: ev.Delta.OfString}
 			case "response.output_item.added":
@@ -73,7 +81,12 @@ func (c *Client) GenerateStream(
 			case "response.function_call_arguments.delta":
 				out = &models.OutputFnArgs{Args: ev.Delta.OfString}
 			case "response.completed":
-				out = tokenUsageFromResponse(ev.Response.Usage)
+				if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
+					return nil
+				}
+				if refusal.Len() > 0 {
+					return fmt.Errorf("response refused: %s", refusal.String())
+				}
 			case "response.incomplete":
 				if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
 					return nil
@@ -92,6 +105,9 @@ func (c *Client) GenerateStream(
 
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
+		}
+		if refusal.Len() > 0 {
+			return fmt.Errorf("response refused: %s", refusal.String())
 		}
 		return nil
 	})
@@ -120,7 +136,7 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 		},
 		ToolCalls: func(items []*models.ToolCall) {
 			for _, tc := range items {
-				input = append(input, responses.ResponseInputItemParamOfFunctionCall(tc.Args, tc.CallId, tc.Name))
+				input = append(input, responses.ResponseInputItemParamOfFunctionCall(cmp.Or(tc.Args, "{}"), tc.CallId, tc.Name))
 			}
 			for _, tc := range items {
 				input = append(input, responses.ResponseInputItemParamOfFunctionCallOutput(tc.CallId, tc.Result))
@@ -136,6 +152,7 @@ func toResponsesTools(tools []*tool.Tool) []responses.ToolUnionParam {
 		fn := &responses.FunctionToolParam{
 			Name:       t.Name,
 			Parameters: provider.UnmarshalToolSchema[map[string]any](t),
+			Strict:     openai.Bool(false),
 		}
 		if t.Description != nil {
 			fn.Description = openai.String(*t.Description)

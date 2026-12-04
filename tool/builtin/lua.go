@@ -14,6 +14,8 @@ package builtin
 #include <lauxlib.h>
 #include <lualib.h>
 
+#define AG_LUA_MAX_OUTPUT_BYTES (10 * 1024 * 1024)
+
 typedef struct {
 	atomic_int canceled;
 } ag_cancel_flag;
@@ -32,14 +34,75 @@ static void ag_cancel_flag_set(ag_cancel_flag *flag) {
 	}
 }
 
-static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
-	(void)ar;
+static int ag_cancel_flag_is_set(lua_State *state) {
 	lua_getfield(state, LUA_REGISTRYINDEX, "ag_cancel_flag");
 	ag_cancel_flag *flag = (ag_cancel_flag *)lua_touserdata(state, -1);
 	lua_pop(state, 1);
-	if (flag != NULL && atomic_load_explicit(&flag->canceled, memory_order_acquire) != 0) {
+	return flag != NULL && atomic_load_explicit(&flag->canceled, memory_order_acquire) != 0;
+}
+
+static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
+	(void)ar;
+	if (ag_cancel_flag_is_set(state)) {
+		// Re-arm at count=1 so cancellation fires immediately even if caught.
+		lua_sethook(state, ag_cancel_hook, LUA_MASKCOUNT, 1);
 		luaL_error(state, "Lua execution cancelled");
 	}
+}
+
+static int ag_lua_is_cancelled(lua_State *state) {
+	lua_pushboolean(state, ag_cancel_flag_is_set(state));
+	return 1;
+}
+
+static int ag_lua_install_hook(lua_State *state) {
+	lua_State *co = lua_tothread(state, 1);
+	if (co != NULL) {
+		lua_sethook(co, ag_cancel_hook, LUA_MASKCOUNT, 10000);
+	}
+	return 0;
+}
+
+static void ag_open_safe_libs(lua_State *state) {
+	static const luaL_Reg safe_libs[] = {
+		{LUA_GNAME, luaopen_base},
+		{LUA_LOADLIBNAME, luaopen_package},
+		{LUA_COLIBNAME, luaopen_coroutine},
+		{LUA_TABLIBNAME, luaopen_table},
+		{LUA_IOLIBNAME, luaopen_io},
+		{LUA_OSLIBNAME, luaopen_os},
+		{LUA_STRLIBNAME, luaopen_string},
+		{LUA_MATHLIBNAME, luaopen_math},
+		{LUA_UTF8LIBNAME, luaopen_utf8},
+		{NULL, NULL}
+	};
+	for (const luaL_Reg *lib = safe_libs; lib->func != NULL; lib++) {
+		luaL_requiref(state, lib->name, lib->func, 1);
+		lua_pop(state, 1);
+	}
+	// Strip process-destructive, shell-spawning, or thread-unsafe functions.
+	lua_getglobal(state, "os");
+	if (lua_istable(state, -1)) {
+		lua_pushnil(state);
+		lua_setfield(state, -2, "exit");
+		lua_pushnil(state);
+		lua_setfield(state, -2, "setlocale");
+		lua_pushnil(state);
+		lua_setfield(state, -2, "execute");
+	}
+	lua_pop(state, 1);
+	lua_getglobal(state, "io");
+	if (lua_istable(state, -1)) {
+		lua_pushnil(state);
+		lua_setfield(state, -2, "popen");
+	}
+	lua_pop(state, 1);
+	lua_getglobal(state, "package");
+	if (lua_istable(state, -1)) {
+		lua_pushnil(state);
+		lua_setfield(state, -2, "loadlib");
+	}
+	lua_pop(state, 1);
 }
 
 static char *ag_read_file(FILE *file, size_t *size) {
@@ -53,15 +116,27 @@ static char *ag_read_file(FILE *file, size_t *size) {
 		return NULL;
 	}
 
-	char *buffer = malloc((size_t)length + 1);
+	const char *trunc_marker = "\n... (output truncated)";
+	size_t trunc_len = 0;
+	size_t read_len = (size_t)length;
+	if (read_len > AG_LUA_MAX_OUTPUT_BYTES) {
+		read_len = AG_LUA_MAX_OUTPUT_BYTES;
+		trunc_len = strlen(trunc_marker);
+	}
+
+	char *buffer = malloc(read_len + trunc_len + 1);
 	if (buffer == NULL) {
 		return NULL;
 	}
 
-	size_t bytes_read = fread(buffer, 1, (size_t)length, file);
-	if (bytes_read != (size_t)length || ferror(file)) {
+	size_t bytes_read = fread(buffer, 1, read_len, file);
+	if (bytes_read != read_len || ferror(file)) {
 		free(buffer);
 		return NULL;
+	}
+	if (trunc_len > 0) {
+		memcpy(buffer + bytes_read, trunc_marker, trunc_len);
+		bytes_read += trunc_len;
 	}
 	buffer[bytes_read] = '\0';
 	*size = bytes_read;
@@ -84,24 +159,71 @@ static int ag_set_io_stream(lua_State *state, const char *name, FILE *file) {
 	return stream != NULL;
 }
 
-static int ag_redirect_print(lua_State *state) {
-	return luaL_dostring(state,
-		"do "
-		"  local stdout, select = io.stdout, select "
-		"  function print(...) "
-		"    local n = select('#', ...) "
-		"    for i = 1, n do "
-		"      if i > 1 then stdout:write('\\t') end "
-		"      stdout:write(tostring(select(i, ...))) "
-		"    end "
-		"    stdout:write('\\n') "
+static int ag_configure_runtime(lua_State *state) {
+	lua_pushcfunction(state, ag_lua_is_cancelled);
+	lua_setfield(state, LUA_REGISTRYINDEX, "ag_is_cancelled");
+	lua_pushcfunction(state, ag_lua_install_hook);
+	lua_setfield(state, LUA_REGISTRYINDEX, "ag_install_hook");
+
+	const char *setup =
+		"local is_cancelled, install_hook = ... "
+		"local stdout, select, tostring, error = io.stdout, select, tostring, error "
+		"function print(...) "
+		"  local n = select('#', ...) "
+		"  for i = 1, n do "
+		"    if i > 1 then stdout:write('\\t') end "
+		"    stdout:write(tostring(select(i, ...))) "
 		"  end "
-		"end"
-	);
+		"  stdout:write('\\n') "
+		"end "
+		"if coroutine and coroutine.create then "
+		"  local orig_create = coroutine.create "
+		"  local resume = coroutine.resume "
+		"  function coroutine.create(fn) "
+		"    local co = orig_create(fn) "
+		"    install_hook(co) "
+		"    return co "
+		"  end "
+		"  function coroutine.wrap(fn) "
+		"    local co = coroutine.create(fn) "
+		"    local function check(ok, ...) "
+		"      if not ok then error((...), 2) end "
+		"      return ... "
+		"    end "
+		"    return function(...) "
+		"      return check(resume(co, ...)) "
+		"    end "
+		"  end "
+		"end "
+		"local orig_pcall = pcall "
+		"function pcall(fn, ...) "
+		"  local function check(ok, ...) "
+		"    if not ok and is_cancelled() then error('Lua execution cancelled') end "
+		"    return ok, ... "
+		"  end "
+		"  return check(orig_pcall(fn, ...)) "
+		"end "
+		"local orig_xpcall = xpcall "
+		"function xpcall(fn, msgh, ...) "
+		"  local function check(ok, ...) "
+		"    if not ok and is_cancelled() then error('Lua execution cancelled') end "
+		"    return ok, ... "
+		"  end "
+		"  return check(orig_xpcall(fn, msgh, ...)) "
+		"end";
+
+	int status = luaL_loadstring(state, setup);
+	if (status != LUA_OK) {
+		return status;
+	}
+	lua_getfield(state, LUA_REGISTRYINDEX, "ag_is_cancelled");
+	lua_getfield(state, LUA_REGISTRYINDEX, "ag_install_hook");
+	return lua_pcall(state, 2, 0, 0);
 }
 
 typedef struct {
 	lua_State *state;
+	FILE *stdin_file;
 	FILE *stdout_file;
 	FILE *stderr_file;
 } ag_lua_session;
@@ -110,6 +232,10 @@ static void ag_lua_close(ag_lua_session *sess) {
 	if (sess->state != NULL) {
 		lua_close(sess->state);
 		sess->state = NULL;
+	}
+	if (sess->stdin_file != NULL) {
+		fclose(sess->stdin_file);
+		sess->stdin_file = NULL;
 	}
 	if (sess->stdout_file != NULL) {
 		fclose(sess->stdout_file);
@@ -137,27 +263,33 @@ static int ag_lua_run(
 		return 1;
 	}
 
+	sess->stdin_file = tmpfile();
 	sess->stdout_file = tmpfile();
 	sess->stderr_file = tmpfile();
-	if (sess->stdout_file == NULL || sess->stderr_file == NULL) {
-		*error_message = strdup("failed to create Lua output buffers");
+	if (sess->stdin_file == NULL || sess->stdout_file == NULL || sess->stderr_file == NULL) {
+		*error_message = strdup("failed to create Lua IO buffers");
 		return 1;
 	}
 
-	luaL_openlibs(sess->state);
-	if (!ag_set_io_stream(sess->state, "stdout", sess->stdout_file) ||
+	ag_open_safe_libs(sess->state);
+	if (!ag_set_io_stream(sess->state, "stdin", sess->stdin_file) ||
+		!ag_set_io_stream(sess->state, "stdout", sess->stdout_file) ||
 		!ag_set_io_stream(sess->state, "stderr", sess->stderr_file)) {
-		*error_message = strdup("failed to redirect Lua output");
-		return 1;
-	}
-	if (ag_redirect_print(sess->state) != LUA_OK) {
-		*error_message = ag_lua_error_message(sess->state, "failed to redirect Lua output");
+		*error_message = strdup("failed to redirect Lua IO streams");
 		return 1;
 	}
 
 	if (cancel_flag != NULL) {
 		lua_pushlightuserdata(sess->state, cancel_flag);
 		lua_setfield(sess->state, LUA_REGISTRYINDEX, "ag_cancel_flag");
+	}
+
+	if (ag_configure_runtime(sess->state) != LUA_OK) {
+		*error_message = ag_lua_error_message(sess->state, "failed to configure Lua runtime");
+		return 1;
+	}
+
+	if (cancel_flag != NULL) {
 		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, 10000);
 	}
 
@@ -208,11 +340,19 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-// luaMaxTableDepth bounds recursive Lua-table-to-JSON conversion.
-const luaMaxTableDepth = 64
+const (
+	// luaMaxTableDepth bounds recursive Lua-table-to-JSON conversion.
+	luaMaxTableDepth = 64
+	// luaMaxResultNodes bounds total values visited while converting a Lua result
+	// (preventing exponential DAG blowup from shared subtables).
+	luaMaxResultNodes = 100000
+	// luaMaxStringBytes bounds any single Lua string converted to Go.
+	luaMaxStringBytes = 10 * 1024 * 1024
+)
 
 var (
 	errLuaMaxDepth       = errors.New("Lua return values exceed maximum nesting depth")
+	errLuaResultTooLarge = errors.New("Lua return values exceed maximum size")
 	errLuaNonFinite      = errors.New("Lua return values cannot contain non-finite numbers")
 	errLuaCyclicTable    = errors.New("Lua return values cannot contain cyclic tables")
 	errLuaInvalidKey     = errors.New("Lua return value table keys must be strings or positive integer indices")
@@ -292,8 +432,11 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 	if C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelFlag, &message) != 0 {
 		return nil, luaError(message)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	result, err := captureLuaResult(sess.state)
+	result, err := captureLuaResult(ctx, sess.state)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -324,22 +467,26 @@ func luaNumber(state *C.lua_State, index C.int) float64 {
 	return float64(C.lua_tonumberx(state, index, nil))
 }
 
-func luaString(state *C.lua_State, index C.int) string {
+func luaString(state *C.lua_State, index C.int) (string, error) {
 	var length C.size_t
 	text := C.lua_tolstring(state, index, &length)
-	return C.GoStringN(text, C.int(length))
+	if length > luaMaxStringBytes {
+		return "", errLuaResultTooLarge
+	}
+	return C.GoStringN(text, C.int(length)), nil
 }
 
-func captureLuaResult(state *C.lua_State) (any, error) {
+func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 	resultCount := int(C.lua_gettop(state))
 	if resultCount == 0 {
 		return nil, nil
 	}
 
 	seen := make(map[unsafe.Pointer]bool)
+	budget := luaMaxResultNodes
 	values := make([]any, resultCount)
 	for index := range values {
-		val, err := readLuaJSONValue(state, C.int(index-resultCount), seen, 0)
+		val, err := readLuaJSONValue(ctx, state, C.int(index-resultCount), seen, 0, &budget)
 		if err != nil {
 			return nil, err
 		}
@@ -352,11 +499,20 @@ func captureLuaResult(state *C.lua_State) (any, error) {
 }
 
 func readLuaJSONValue(
+	ctx context.Context,
 	state *C.lua_State,
 	index C.int,
 	seen map[unsafe.Pointer]bool,
 	depth int,
+	budget *int,
 ) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if *budget <= 0 {
+		return nil, errLuaResultTooLarge
+	}
+	*budget--
 	if depth > luaMaxTableDepth {
 		return nil, errLuaMaxDepth
 	}
@@ -366,11 +522,14 @@ func readLuaJSONValue(
 	case C.LUA_TBOOLEAN:
 		return C.lua_toboolean(state, index) != 0, nil
 	case C.LUA_TNUMBER:
+		if C.lua_isinteger(state, index) != 0 {
+			return int64(C.lua_tointegerx(state, index, nil)), nil
+		}
 		return validateLuaNumber(luaNumber(state, index))
 	case C.LUA_TSTRING:
-		return luaString(state, index), nil
+		return luaString(state, index)
 	case C.LUA_TTABLE:
-		return readLuaTable(state, index, seen, depth)
+		return readLuaTable(ctx, state, index, seen, depth, budget)
 	default:
 		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
 	}
@@ -379,8 +538,19 @@ func readLuaJSONValue(
 func readLuaTableKey(state *C.lua_State) (strKey string, idxKey int, isIndex bool, err error) {
 	switch C.lua_type(state, -2) {
 	case C.LUA_TSTRING:
-		return luaString(state, -2), 0, false, nil
+		s, err := luaString(state, -2)
+		if err != nil {
+			return "", 0, false, err
+		}
+		return s, 0, false, nil
 	case C.LUA_TNUMBER:
+		if C.lua_isinteger(state, -2) != 0 {
+			n := int64(C.lua_tointegerx(state, -2, nil))
+			if n < 1 || n > int64(math.MaxInt) {
+				return "", 0, false, errLuaInvalidKey
+			}
+			return "", int(n), true, nil
+		}
 		idx, ok := luaTableIndex(luaNumber(state, -2))
 		if !ok {
 			return "", 0, false, errLuaInvalidKey
@@ -392,10 +562,12 @@ func readLuaTableKey(state *C.lua_State) (strKey string, idxKey int, isIndex boo
 }
 
 func readLuaTable(
+	ctx context.Context,
 	state *C.lua_State,
 	index C.int,
 	seen map[unsafe.Pointer]bool,
 	depth int,
+	budget *int,
 ) (any, error) {
 	absoluteIndex := C.lua_absindex(state, index)
 	pointer := C.lua_topointer(state, absoluteIndex)
@@ -421,7 +593,7 @@ func readLuaTable(
 		}
 		var value any
 		if err == nil {
-			value, err = readLuaJSONValue(state, -1, seen, depth+1)
+			value, err = readLuaJSONValue(ctx, state, -1, seen, depth+1, budget)
 		}
 		if err != nil {
 			luaPop(state, 2) // pop both value and key

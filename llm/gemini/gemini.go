@@ -108,10 +108,16 @@ func (c *Client) GenerateStream(
 		}
 		defer stream.Close()
 
-		var pendingThoughts []interactions.Step
+		var (
+			pendingThoughts []interactions.Step
+			usage           *models.TokenUsage
+		)
 		for stream.Next() {
-			ok, err := c.handleSSEEvent(stream.Value(), emit, &pendingThoughts)
+			ok, err := c.handleSSEEvent(stream.Value(), emit, &pendingThoughts, &usage)
 			if err != nil {
+				if usage != nil {
+					_ = emit(usage)
+				}
 				return err
 			}
 			if !ok {
@@ -122,6 +128,9 @@ func (c *Client) GenerateStream(
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
 		}
+		if usage != nil {
+			_ = emit(usage)
+		}
 		return nil
 	})
 }
@@ -130,6 +139,7 @@ func (c *Client) handleSSEEvent(
 	ev *interactions.InteractionSSEStreamEvent,
 	emit func(models.Event) bool,
 	pendingThoughts *[]interactions.Step,
+	usage **models.TokenUsage,
 ) (bool, error) {
 	var out models.Event
 	switch ev.Data.Type {
@@ -155,12 +165,34 @@ func (c *Client) handleSSEEvent(
 	case interactions.InteractionSSEEventTypeStepDelta:
 		out = translateStepDelta(ev.GetDataStepDelta(), pendingThoughts)
 	case interactions.InteractionSSEEventTypeInteractionCompleted:
-		if u := ev.GetDataInteractionCompleted().GetInteraction().Usage; u != nil {
-			out = &models.TokenUsage{
-				InputTokens:           deref(u.TotalInputTokens),
-				InputTokensCached:     deref(u.TotalCachedTokens),
-				OutputTokens:          deref(u.TotalOutputTokens),
-				OutputTokensReasoning: deref(u.TotalThoughtTokens),
+		completed := ev.GetDataInteractionCompleted()
+		if completed != nil {
+			interaction := completed.GetInteraction()
+			if interaction.Usage != nil {
+				*usage = tokenUsageFromGemini(interaction.Usage)
+			}
+			switch interaction.Status {
+			case interactions.InteractionSseEventInteractionStatusRequiresContinuation:
+				// Continuation hop; keep streaming without emitting TokenUsage yet.
+			case interactions.InteractionSseEventInteractionStatusFailed,
+				interactions.InteractionSseEventInteractionStatusCancelled,
+				interactions.InteractionSseEventInteractionStatusIncomplete,
+				interactions.InteractionSseEventInteractionStatusBudgetExceeded:
+				return false, fmt.Errorf("interaction %s", interaction.Status)
+			}
+		}
+	case interactions.InteractionSSEEventTypeInteractionStatusUpdate:
+		upd := ev.GetDataInteractionStatusUpdate()
+		if upd != nil {
+			if upd.Usage != nil {
+				*usage = tokenUsageFromGemini(upd.Usage)
+			}
+			switch upd.Status {
+			case interactions.InteractionStatusUpdateStatusFailed,
+				interactions.InteractionStatusUpdateStatusCancelled,
+				interactions.InteractionStatusUpdateStatusIncomplete,
+				interactions.InteractionStatusUpdateStatusBudgetExceeded:
+				return false, fmt.Errorf("interaction %s", upd.Status)
 			}
 		}
 	case interactions.InteractionSSEEventTypeError:
@@ -172,6 +204,15 @@ func (c *Client) handleSSEEvent(
 		return false, nil
 	}
 	return true, nil
+}
+
+func tokenUsageFromGemini(u *interactions.Usage) *models.TokenUsage {
+	return &models.TokenUsage{
+		InputTokens:           deref(u.TotalInputTokens),
+		InputTokensCached:     deref(u.TotalCachedTokens),
+		OutputTokens:          deref(u.TotalOutputTokens),
+		OutputTokensReasoning: deref(u.TotalThoughtTokens),
+	}
 }
 
 func translateStepDelta(delta *interactions.StepDelta, pendingThoughts *[]interactions.Step) models.Event {

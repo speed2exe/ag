@@ -190,8 +190,9 @@ func validatePushConfig(cfg *a2a.PushConfig) error {
 	if cfg.URL == "" {
 		return errors.New("push config endpoint cannot be empty")
 	}
-	if _, err := url.ParseRequestURI(cfg.URL); err != nil {
-		return fmt.Errorf("invalid push config endpoint URL: %w", err)
+	u, err := url.Parse(cfg.URL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("invalid push config endpoint URL %q: must be an http or https URL with a host", cfg.URL)
 	}
 	return nil
 }

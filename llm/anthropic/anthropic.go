@@ -4,6 +4,8 @@ package anthropic
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -14,14 +16,52 @@ import (
 )
 
 const (
-	defaultMaxTokens            = int64(128 * 1024) // 128k tokens, per https://platform.claude.com/docs/en/models/overview
-	defaultThinkingBudgetTokens = int64(64 * 1024)  // must be strictly less than defaultMaxTokens
+	defaultMaxTokens            = int64(32000) // model-safe output limit across Claude 3.7/4/4.5/4.6
+	defaultThinkingBudgetTokens = int64(16000) // must be strictly less than defaultMaxTokens
+	maxCachedThoughts           = 4096
 )
+
+// thoughtCache stores a bounded FIFO cache of signed thinking and
+// redacted_thinking blocks keyed by tool call ID so multi-turn tool calls
+// replay the unmodified blocks required when extended thinking is enabled.
+type thoughtCache struct {
+	mu      sync.Mutex
+	entries map[string][]anthropic.ContentBlockParamUnion
+	ring    [maxCachedThoughts]string
+	next    int
+}
+
+func (c *thoughtCache) put(callID string, blocks []anthropic.ContentBlockParamUnion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string][]anthropic.ContentBlockParamUnion)
+	}
+	if _, exists := c.entries[callID]; !exists {
+		if len(c.entries) == maxCachedThoughts {
+			delete(c.entries, c.ring[c.next])
+		}
+		c.ring[c.next] = callID
+		c.next = (c.next + 1) % maxCachedThoughts
+	}
+	c.entries[callID] = blocks
+}
+
+func (c *thoughtCache) get(callID string) ([]anthropic.ContentBlockParamUnion, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	blocks, ok := c.entries[callID]
+	return blocks, ok
+}
 
 // Client implements llm.Model backed by the Anthropic Messages streaming API.
 type Client struct {
-	client anthropic.Client
-	model  string
+	client   anthropic.Client
+	model    string
+	thoughts thoughtCache
 }
 
 // New creates a new Anthropic Client from s.
@@ -41,6 +81,7 @@ func New(s *setting.Settings) *Client {
 // TokenUsage.InputTokens reports total input tokens consistently with OpenAI
 // and Gemini.
 type usageAccumulator struct {
+	seen                  bool
 	inputTokens           int
 	cacheCreationTokens   int
 	cacheReadTokens       int
@@ -51,12 +92,15 @@ type usageAccumulator struct {
 func (u *usageAccumulator) updateInput(input, cacheCreate, cacheRead int64) {
 	if input > 0 {
 		u.inputTokens = int(input)
+		u.seen = true
 	}
 	if cacheCreate > 0 {
 		u.cacheCreationTokens = int(cacheCreate)
+		u.seen = true
 	}
 	if cacheRead > 0 {
 		u.cacheReadTokens = int(cacheRead)
+		u.seen = true
 	}
 }
 
@@ -77,19 +121,27 @@ func (c *Client) GenerateStream(
 	messages []models.Message,
 ) <-chan models.Event {
 	params := anthropic.MessageNewParams{
-		System:    toSystemPrompt(instructions),
-		Messages:  toAnthropicMessages(messages),
-		Model:     c.model,
-		Tools:     toAnthropicTools(tools),
-		MaxTokens: defaultMaxTokens,
-		Thinking:  anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens),
+		System:       toSystemPrompt(instructions),
+		Messages:     toAnthropicMessagesWithThoughts(messages, &c.thoughts),
+		Model:        c.model,
+		Tools:        toAnthropicTools(tools),
+		MaxTokens:    defaultMaxTokens,
+		CacheControl: anthropic.NewCacheControlEphemeralParam(),
+		Thinking:     anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens),
 	}
 
 	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		var usage usageAccumulator
+		var (
+			usage           usageAccumulator
+			stopReason      anthropic.StopReason
+			inThinkingBlock bool
+			thinkingBuf     strings.Builder
+			signatureBuf    strings.Builder
+			pendingThoughts []anthropic.ContentBlockParamUnion
+		)
 		for stream.Next() {
 			anEvent := stream.Current()
 			var out models.Event
@@ -98,7 +150,22 @@ func (c *Client) GenerateStream(
 				u := anEvent.Message.Usage
 				usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
 			case "content_block_start":
-				if anEvent.ContentBlock.Type == "tool_use" {
+				switch anEvent.ContentBlock.Type {
+				case "thinking":
+					inThinkingBlock = true
+					thinkingBuf.Reset()
+					signatureBuf.Reset()
+					thinkingBuf.WriteString(anEvent.ContentBlock.Thinking)
+					signatureBuf.WriteString(anEvent.ContentBlock.Signature)
+				case "redacted_thinking":
+					if anEvent.ContentBlock.Data != "" {
+						pendingThoughts = append(pendingThoughts, anthropic.NewRedactedThinkingBlock(anEvent.ContentBlock.Data))
+					}
+				case "tool_use":
+					if len(pendingThoughts) > 0 {
+						c.thoughts.put(anEvent.ContentBlock.ID, pendingThoughts)
+						pendingThoughts = nil
+					}
 					out = &models.OutputFnCall{
 						CallId: anEvent.ContentBlock.ID,
 						Name:   anEvent.ContentBlock.Name,
@@ -108,19 +175,41 @@ func (c *Client) GenerateStream(
 				delta := anEvent.Delta
 				switch delta.Type {
 				case "thinking_delta":
+					if inThinkingBlock {
+						thinkingBuf.WriteString(delta.Thinking)
+					}
 					out = &models.OutputReasoning{Reasoning: delta.Thinking}
+				case "signature_delta":
+					if inThinkingBlock {
+						signatureBuf.WriteString(delta.Signature)
+					}
 				case "text_delta":
 					out = &models.OutputText{Text: delta.Text}
 				case "input_json_delta":
 					out = &models.OutputFnArgs{Args: delta.PartialJSON}
 				}
+			case "content_block_stop":
+				if inThinkingBlock {
+					if signatureBuf.Len() > 0 {
+						pendingThoughts = append(pendingThoughts, anthropic.NewThinkingBlock(signatureBuf.String(), thinkingBuf.String()))
+					}
+					inThinkingBlock = false
+					thinkingBuf.Reset()
+					signatureBuf.Reset()
+				}
 			case "message_delta":
 				u := anEvent.Usage
 				usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
-				usage.outputTokens = int(u.OutputTokens)
-				usage.outputTokensReasoning = int(u.OutputTokensDetails.ThinkingTokens)
+				if u.OutputTokens > 0 {
+					usage.outputTokens = int(u.OutputTokens)
+					usage.seen = true
+				}
+				if u.OutputTokensDetails.ThinkingTokens > 0 {
+					usage.outputTokensReasoning = int(u.OutputTokensDetails.ThinkingTokens)
+					usage.seen = true
+				}
 				if anEvent.Delta.StopReason != "" {
-					out = usage.toModel()
+					stopReason = anEvent.Delta.StopReason
 				}
 			}
 			if out != nil && !emit(out) {
@@ -130,6 +219,17 @@ func (c *Client) GenerateStream(
 
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
+		}
+		if usage.seen {
+			if !emit(usage.toModel()) {
+				return nil
+			}
+		}
+		switch stopReason {
+		case anthropic.StopReasonMaxTokens,
+			anthropic.StopReasonRefusal,
+			anthropic.StopReasonModelContextWindowExceeded:
+			return fmt.Errorf("response stopped: %s", stopReason)
 		}
 		return nil
 	})
@@ -150,21 +250,47 @@ func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamR
 }
 
 func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
+	return toAnthropicMessagesWithThoughts(messages, nil)
+}
+
+func toAnthropicMessagesWithThoughts(messages []models.Message, thoughts *thoughtCache) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
+			if text == "" {
+				return
+			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))
 		},
 		Assistant: func(text string) {
+			if text == "" || len(res) == 0 {
+				return
+			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
+			if len(res) == 0 {
+				return
+			}
 			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+			var thoughtBlocks []anthropic.ContentBlockParamUnion
 			for _, tc := range items {
+				if cached, ok := thoughts.get(tc.CallId); ok {
+					thoughtBlocks = append(thoughtBlocks, cached...)
+				}
 				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
 				resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
+			}
+			// Anthropic requires thinking/redacted_thinking blocks to appear at the
+			// beginning of the assistant turn preceding tool_use blocks.
+			if len(thoughtBlocks) > 0 {
+				if n := len(res); n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant {
+					res[n-1].Content = append(thoughtBlocks, res[n-1].Content...)
+				} else {
+					useBlocks = append(thoughtBlocks, useBlocks...)
+				}
 			}
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
@@ -176,8 +302,12 @@ func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
 func toAnthropicTools(tools []*tool.Tool) []anthropic.ToolUnionParam {
 	toolParams := make([]anthropic.ToolUnionParam, len(tools))
 	for i, t := range tools {
+		schema := provider.UnmarshalToolSchema[anthropic.ToolInputSchemaParam](t)
+		// Drop non-functional JSON Schema metadata like $schema to keep
+		// ExtraFields deterministic for prompt caching.
+		delete(schema.ExtraFields, "$schema")
 		tp := &anthropic.ToolParam{
-			InputSchema: provider.UnmarshalToolSchema[anthropic.ToolInputSchemaParam](t),
+			InputSchema: schema,
 			Name:        t.Name,
 		}
 		if t.Description != nil {
@@ -189,9 +319,12 @@ func toAnthropicTools(tools []*tool.Tool) []anthropic.ToolUnionParam {
 }
 
 func toSystemPrompt(instructions []string) []anthropic.TextBlockParam {
-	blocks := make([]anthropic.TextBlockParam, len(instructions))
-	for i, instruction := range instructions {
-		blocks[i] = anthropic.TextBlockParam{Text: instruction}
+	blocks := make([]anthropic.TextBlockParam, 0, len(instructions))
+	for _, instruction := range instructions {
+		if instruction == "" {
+			continue
+		}
+		blocks = append(blocks, anthropic.TextBlockParam{Text: instruction})
 	}
 	return blocks
 }

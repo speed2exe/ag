@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -68,35 +69,47 @@ func (c *Clients) Close() {
 // New parses MCP JSON config files in configPaths, connects to each configured
 // server concurrently, and returns a Clients handle owning all open sessions.
 func New(ctx context.Context, log func(string), configPaths []string) *Clients {
+	var logMu sync.Mutex
 	logf := func(format string, args ...any) {
-		if log != nil {
-			log(fmt.Sprintf(format, args...))
+		if log == nil {
+			return
 		}
+		logMu.Lock()
+		log(fmt.Sprintf(format, args...))
+		logMu.Unlock()
 	}
 	servers := loadMcpConfig(logf, configPaths)
+	serverNames := slices.Sorted(maps.Keys(servers))
 
-	var (
-		mu       sync.Mutex
-		sessions []*mcp.ClientSession
-		allTools []*tool.Tool
-		wg       sync.WaitGroup
-	)
-	for serverName, cfg := range servers {
+	type serverResult struct {
+		session *mcp.ClientSession
+		tools   []*tool.Tool
+	}
+	results := make([]serverResult, len(serverNames))
+	var wg sync.WaitGroup
+	for i, serverName := range serverNames {
+		cfg := servers[serverName]
 		wg.Go(func() {
 			session, tools, err := connectServer(ctx, logf, cfg)
 			if err != nil {
 				logf("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
 				return
 			}
-			mu.Lock()
-			if session != nil {
-				sessions = append(sessions, session)
-			}
-			allTools = append(allTools, tools...)
-			mu.Unlock()
+			results[i] = serverResult{session: session, tools: tools}
 		})
 	}
 	wg.Wait()
+
+	var (
+		sessions []*mcp.ClientSession
+		allTools []*tool.Tool
+	)
+	for _, r := range results {
+		if r.session != nil {
+			sessions = append(sessions, r.session)
+		}
+		allTools = append(allTools, r.tools...)
+	}
 	return &Clients{sessions: sessions, tools: allTools}
 }
 
@@ -106,14 +119,23 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 		return nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
 		httpClient := httpClientWithHeaders(cfg.Headers)
-		if strings.EqualFold(cfg.Type, "sse") {
+		switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
+		case "sse":
 			return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
+		case "", "http", "streamable_http", "streamable-http":
+			return &mcp.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
+		default:
+			return nil, fmt.Errorf("unsupported MCP transport type %q for url server", cfg.Type)
 		}
-		return &mcp.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
 	case cfg.Command != "":
-		cmd := exec.Command(cfg.Command, cfg.Args...)
-		cmd.Env = buildEnv(cfg.Env)
-		return &mcp.CommandTransport{Command: cmd}, nil
+		switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
+		case "", "stdio":
+			cmd := exec.Command(cfg.Command, cfg.Args...)
+			cmd.Env = buildEnv(cfg.Env)
+			return &mcp.CommandTransport{Command: cmd}, nil
+		default:
+			return nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
+		}
 	default:
 		return nil, errors.New(`one of "url" or "command" must be set`)
 	}
@@ -217,7 +239,9 @@ func formatCallToolResult(result *mcp.CallToolResult) string {
 	var parts []string
 	for _, c := range result.Content {
 		if tc, ok := c.(*mcp.TextContent); ok {
-			parts = append(parts, tc.Text)
+			if tc.Text != "" {
+				parts = append(parts, tc.Text)
+			}
 			continue
 		}
 		if bs, err := json.Marshal(c); err == nil {

@@ -53,16 +53,18 @@ type Runtime struct {
 	Store        *store.Store
 	Instructions []string
 
-	logFn func(string)
-	bgWg  sync.WaitGroup
+	logFn   func(string)
+	ownsLog bool
+	bgWg    sync.WaitGroup
 }
 
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
 // MCP clients, and system instructions, returning a ready Runtime.
 func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runtime, error) {
 	var (
-		ok bool
-		st *store.Store
+		ok      bool
+		ownsLog bool
+		st      *store.Store
 	)
 	defer func() {
 		if ok {
@@ -71,13 +73,16 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		if st != nil {
 			_ = st.Close()
 		}
-		_ = log.Close()
+		if ownsLog {
+			_ = log.Close()
+		}
 	}()
 
 	if settings.LoggingEnabled {
 		if err := log.Init(settings.LogFilePath); err != nil {
 			return nil, fmt.Errorf("failed to initialize log: %w", err)
 		}
+		ownsLog = true
 	}
 
 	var err error
@@ -111,6 +116,7 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		Store:        st,
 		Instructions: buildInstructions(opts.Log, settings.InstructionPath, skills, a2aClients),
 		logFn:        opts.Log,
+		ownsLog:      ownsLog,
 	}
 	rt.bgWg.Go(func() {
 		removeOldContexts(st, settings.ContextTtl)
@@ -145,6 +151,9 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	addTools(r.McpClients.Tools())
 	addTools(r.A2aClients.Tools())
 	addTools(opts.ExtraTools)
+	if _, exists := toolsByName[models.AgentToolName]; exists {
+		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
+	}
 	toolsByName[models.AgentToolName] = r.newAgentTool(toolsByName, r.Skills, opts.SubagentObserver)
 
 	instructions := slices.Clone(r.Instructions)
@@ -240,7 +249,9 @@ func (r *Runtime) Close() {
 			log.Warnf("failed to close sqlite store: %v", err)
 		}
 	}
-	_ = log.Close()
+	if r.ownsLog {
+		_ = log.Close()
+	}
 }
 
 // buildInstructions assembles the ordered system prompt sections from the user

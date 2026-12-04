@@ -52,3 +52,14 @@ func TestUsageAccumulatorIncludesCacheTokens(t *testing.T) {
 		t.Fatalf("got %+v, want Input=600 Cached=300 Out=50 Reasoning=10", got)
 	}
 }
+
+func TestToAnthropicMessagesSkipsAssistantAfterEmptyLeadingUser(t *testing.T) {
+	msgs := toAnthropicMessages([]models.Message{
+		&models.UserPrompt{Text: ""},
+		&models.AgentResponse{Text: "orphan assistant"},
+		&models.UserPrompt{Text: "real prompt"},
+	})
+	if len(msgs) != 1 || msgs[0].Role != anthropic.MessageParamRoleUser {
+		t.Fatalf("msgs = %#v, want single user message", msgs)
+	}
+}

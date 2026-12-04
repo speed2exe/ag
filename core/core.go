@@ -63,28 +63,53 @@ type turnRunner struct {
 	compactReq compactRequest
 }
 
-func (r *turnRunner) warnf(format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
-	log.Warnf("%s", msg)
-	r.events <- &models.Log{Text: msg, Kind: models.LogWarn}
+func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
+	select {
+	case r.events <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
-func (r *turnRunner) loadHistory(ctxId string) {
+func (r *turnRunner) emitBestEffort(ctx context.Context, ev models.Event) {
+	if ctx.Err() != nil {
+		select {
+		case r.events <- ev:
+		default:
+		}
+		return
+	}
+	select {
+	case r.events <- ev:
+	case <-ctx.Done():
+	}
+}
+
+func (r *turnRunner) warnf(ctx context.Context, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Warnf("%s", msg)
+	r.emit(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
+}
+
+func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 	if r.agent.Store == nil || ctxId == "" {
 		return
 	}
 	messages, err := r.agent.Store.LoadContext(ctxId)
 	if err != nil {
-		r.warnf("failed to get context for id %s: %v", ctxId, err)
+		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
 		return
 	}
 	r.messages = dropLeadingNonUserMessages(messages)
 	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
 }
 
-func (r *turnRunner) saveHistory(newCtxId string) {
+func (r *turnRunner) saveHistory(ctx context.Context, newCtxId string) {
 	if err := r.agent.Store.SaveContext(newCtxId, r.recorded); err != nil {
-		log.Errorf("failed to save context for id %s: %v", newCtxId, err)
+		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
+		log.Errorf("%s", msg)
+		r.emitBestEffort(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
 	} else {
 		log.Infof("saved context for id %s", newCtxId)
 	}
@@ -104,9 +129,9 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 		defer close(events)
 
 		runner := &turnRunner{agent: a, events: events}
-		runner.loadHistory(ctxId)
+		runner.loadHistory(ctx, ctxId)
 		if a.Store != nil {
-			defer runner.saveHistory(newCtxId)
+			defer runner.saveHistory(ctx, newCtxId)
 		}
 
 		if !runner.maybeSummarizeBeforeUserPrompt(ctx) {
@@ -117,7 +142,9 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 		runner.recorded = append(runner.recorded, userPrompt)
 		runner.messages = append(runner.messages, userPrompt)
 
-		events <- &models.Spin{}
+		if !runner.emit(ctx, &models.Spin{}) {
+			return
+		}
 		runner.runToolLoop(ctx)
 	}()
 
@@ -156,7 +183,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		callMessages := appendStepReminder(r.messages, step, maxSteps, lastInputTokens, time.Now())
 		var collector stepCollector
 		for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
-			r.events <- ev
+			if !r.emit(ctx, ev) {
+				return
+			}
 			collector.collect(ev)
 		}
 		collector.finalize()
@@ -167,7 +196,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		r.recorded = append(r.recorded, collector.recorded...)
 		r.messages = append(r.messages, collector.model...)
 
-		if len(collector.toolCalls.Items) == 0 {
+		if collector.hasErr || len(collector.toolCalls.Items) == 0 {
 			return
 		}
 
@@ -182,7 +211,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 
 		toolCalls := &collector.toolCalls
-		r.events <- toolCalls
+		if !r.emit(ctx, toolCalls) {
+			return
+		}
 		r.recorded = append(r.recorded, toolCalls)
 		r.messages = append(r.messages, toolCalls)
 	}

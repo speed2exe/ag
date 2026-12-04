@@ -145,3 +145,140 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 		t.Fatalf("observer saw events=%d ctxID=%q, want 5, ctx-123", observedEvents, observedCtxID)
 	}
 }
+
+func TestLuaSandboxDAGInt64AndCoroutineCancel(t *testing.T) {
+	luaTool := Lua()
+
+	t.Run("sandbox disables dangerous globals", func(t *testing.T) {
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "sandbox.lua",
+			Script: `
+				return {
+					debug = debug == nil,
+					exec = os.execute == nil,
+					exit = os.exit == nil,
+					locale = os.setlocale == nil,
+					popen = io.popen == nil,
+					loadlib = package.loadlib == nil,
+				}
+			`,
+		})
+		raw, err := luaTool.Call(t.Context(), args)
+		if err != nil {
+			t.Fatalf("sandbox call failed: %v", err)
+		}
+		var out models.LuaOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		m, ok := out.Result.(map[string]any)
+		if !ok || m["debug"] != true || m["exec"] != true || m["exit"] != true || m["locale"] != true || m["popen"] != true || m["loadlib"] != true {
+			t.Fatalf("unexpected sandbox result: %#v", out.Result)
+		}
+	})
+
+	t.Run("preserves 64-bit integer precision", func(t *testing.T) {
+		args, _ := json.Marshal(models.LuaInput{
+			Name:   "int64.lua",
+			Script: `return 9007199254740993`,
+		})
+		raw, err := luaTool.Call(t.Context(), args)
+		if err != nil {
+			t.Fatalf("int64 call failed: %v", err)
+		}
+		if !containsSubstring(string(raw), "9007199254740993") {
+			t.Fatalf("expected exact 64-bit integer in JSON output, got %s", string(raw))
+		}
+	})
+
+	t.Run("rejects exponential DAG expansion", func(t *testing.T) {
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "dag.lua",
+			Script: `
+				local t = {1, 2}
+				for i = 1, 25 do
+					t = {t, t}
+				end
+				return t
+			`,
+		})
+		_, err := luaTool.Call(t.Context(), args)
+		if err == nil {
+			t.Fatalf("expected node budget error for DAG return, got nil")
+		}
+	})
+
+	t.Run("pcall and coroutine cannot bypass cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "coro_cancel.lua",
+			Script: `
+				local co = coroutine.create(function()
+					while true do
+						pcall(function()
+							for i = 1, 1000000 do end
+						end)
+					end
+				end)
+				coroutine.resume(co)
+			`,
+		})
+		_, err := luaTool.Call(ctx, args)
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context cancellation error", err)
+		}
+	})
+
+	t.Run("coroutine.wrap cannot bypass cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		args, _ := json.Marshal(models.LuaInput{
+			Name: "coro_wrap_cancel.lua",
+			Script: `
+				local f = coroutine.wrap(function()
+					while true do end
+				end)
+				f()
+			`,
+		})
+		_, err := luaTool.Call(ctx, args)
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context cancellation error", err)
+		}
+	})
+}
+
+func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
+	agentTool := Agent(func(ctx context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error) {
+		ch := make(chan models.Event, 8)
+		ch <- &models.Log{Text: "Compacting...", Kind: models.LogSummaryStart}
+		ch <- &models.OutputText{Text: "internal summary text"}
+		ch <- &models.Log{Text: "Done", Kind: models.LogSummaryEnd}
+		ch <- &models.OutputText{Text: "final answer"}
+		close(ch)
+		return "ctx-sum", ch, nil
+	}, nil)
+
+	args, _ := json.Marshal(models.AgentInput{Prompts: "work"})
+	raw, err := agentTool.Call(t.Context(), args)
+	if err != nil {
+		t.Fatalf("agent tool call failed: %v", err)
+	}
+	var out models.AgentOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.LastResponseText != "final answer" {
+		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
