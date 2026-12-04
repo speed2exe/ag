@@ -7,12 +7,12 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/speed2exe/ag/tool"
 )
 
-// RequestInputToolName is the tool name exposed to the LLM in A2A server mode
-// for requesting follow-up input from the caller.
-const RequestInputToolName = "a2a_request_input"
+const requestInputToolName = "a2a_request_input"
 
 type requestInputInput struct {
 	Prompt   string         `json:"prompt" jsonschema:"Clear question or instructions describing the additional input needed from the caller."`
@@ -60,12 +60,12 @@ func (r *inputRequest) get() (bool, string, map[string]any) {
 	return r.requested, r.prompt, maps.Clone(r.metadata)
 }
 
-// RequestInputTool returns the built-in A2A server tool that lets the agent
+// requestInputTool returns the built-in A2A server tool that lets the agent
 // explicitly transition the active A2A task into TASK_STATE_INPUT_REQUIRED
 // when additional user input or clarification is needed to continue.
-func RequestInputTool() *tool.Tool {
+func requestInputTool() *tool.Tool {
 	return tool.NewJSONTool(
-		RequestInputToolName,
+		requestInputToolName,
 		"Request follow-up input from the A2A client and pause the current task in TASK_STATE_INPUT_REQUIRED state. "+
 			"Use this when you cannot complete the request without clarification, confirmation, or missing information from the caller. "+
 			"After calling this tool, stop calling additional tools and present the question clearly.",
@@ -90,6 +90,31 @@ func RequestInputTool() *tool.Tool {
 	)
 }
 
-const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent) protocol.
-- Provide clear, self-contained responses to the caller's request.
-- If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + RequestInputToolName + ` tool with the exact question, then end your turn without calling further tools so the task transitions to input-required state and the caller can reply on the same task.`
+func buildInputRequiredEvent(
+	execCtx *a2asrv.ExecutorContext,
+	outputMediaType string,
+	inputPrompt string,
+	inputMeta map[string]any,
+) *a2a.TaskStatusUpdateEvent {
+	statusPart := &a2a.Part{
+		Content:   a2a.Text(inputPrompt),
+		MediaType: defaultOutputMimeType,
+	}
+	if outputMediaType == jsonOutputMimeType {
+		payload := map[string]any{"prompt": inputPrompt}
+		if len(inputMeta) > 0 {
+			payload["metadata"] = maps.Clone(inputMeta)
+		}
+		statusPart = &a2a.Part{
+			Content:   a2a.Data{Value: payload},
+			MediaType: jsonOutputMimeType,
+		}
+	}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)
+	statusEv := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, msg)
+	if len(inputMeta) > 0 {
+		msg.Metadata = maps.Clone(inputMeta)
+		statusEv.Metadata = inputMeta
+	}
+	return statusEv
+}

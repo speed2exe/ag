@@ -43,9 +43,8 @@ const (
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
 type Server struct {
-	publicCard   *a2a.AgentCard
-	extendedCard *a2a.AgentCard
-	httpBaseURL  string
+	publicCard  *a2a.AgentCard
+	httpBaseURL string
 
 	httpListener net.Listener
 	httpServer   *http.Server
@@ -92,21 +91,21 @@ func New(rt *app.Runtime) (*Server, error) {
 		grpcTarget = defaultGRPCURL(grpcLn.Addr().String())
 	}
 
-	authCfg := AuthConfig{
-		BearerToken:  s.A2aServerBearerToken,
-		APIKey:       s.A2aServerApiKey,
-		APIKeyHeader: s.A2aServerApiKeyHeader,
+	authCfg := authConfig{
+		bearerToken:  s.A2aServerBearerToken,
+		apiKey:       s.A2aServerApiKey,
+		apiKeyHeader: s.A2aServerApiKeyHeader,
 	}
 
 	agent := rt.NewAgent(app.AgentOptions{
-		ExtraTools:        []*tool.Tool{RequestInputTool()},
+		ExtraTools:        []*tool.Tool{requestInputTool()},
 		ExtraInstructions: []string{a2aSystemInstruction},
 	})
-	publicCard, extendedCard, err := BuildAgentCards(s, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
+	publicCard, extendedCard, err := buildAgentCards(s, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-	executor := NewAgentExecutor(agent, contextMap, publicCard.DefaultOutputModes)
+	executor := newAgentExecutor(agent, contextMap, publicCard.DefaultOutputModes)
 
 	reqHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
@@ -139,7 +138,6 @@ func New(rt *app.Runtime) (*Server, error) {
 	ok = true
 	return &Server{
 		publicCard:   publicCard,
-		extendedCard: extendedCard,
 		httpBaseURL:  httpBaseURL,
 		httpListener: httpLn,
 		httpServer:   httpSrv,
@@ -153,16 +151,16 @@ func recoverPanic(r any) error {
 	return a2a.ErrInternalError
 }
 
-func initStores(dataDir string) (*FileTaskStore, *FilePushConfigStore, *ContextMapStore, error) {
-	taskStore, err := NewFileTaskStore(filepath.Join(dataDir, "tasks"), nil)
+func initStores(dataDir string) (*fileTaskStore, *filePushConfigStore, *contextMapStore, error) {
+	taskStore, err := newFileTaskStore(filepath.Join(dataDir, "tasks"), nil)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
 	}
-	pushStore, err := NewFilePushConfigStore(filepath.Join(dataDir, "push_configs"))
+	pushStore, err := newFilePushConfigStore(filepath.Join(dataDir, "push_configs"))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize A2A push config store: %w", err)
 	}
-	contextMap, err := NewContextMapStore(filepath.Join(dataDir, "contexts.json"))
+	contextMap, err := newContextMapStore(filepath.Join(dataDir, "contexts.json"))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize A2A context store: %w", err)
 	}
@@ -184,14 +182,42 @@ func bindListeners(httpAddr, grpcAddr string) (httpLn, grpcLn net.Listener, err 
 	return httpLn, grpcLn, nil
 }
 
+func normalizeListenAddr(listenAddr string) (string, bool) {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", false
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func defaultHTTPURL(listenAddr string) string {
+	if addr, ok := normalizeListenAddr(listenAddr); ok {
+		return "http://" + addr
+	}
+	if strings.HasPrefix(listenAddr, "http://") || strings.HasPrefix(listenAddr, "https://") {
+		return strings.TrimRight(listenAddr, "/")
+	}
+	return "http://127.0.0.1:8080"
+}
+
+func defaultGRPCURL(listenAddr string) string {
+	if addr, ok := normalizeListenAddr(listenAddr); ok {
+		return addr
+	}
+	return strings.TrimSpace(listenAddr)
+}
+
 func buildRequestHandler(
 	s *setting.Settings,
-	executor *AgentExecutor,
+	executor *agentExecutor,
 	publicCard *a2a.AgentCard,
 	extendedCard *a2a.AgentCard,
-	authCfg AuthConfig,
-	taskStore *FileTaskStore,
-	pushStore *FilePushConfigStore,
+	authCfg authConfig,
+	taskStore *fileTaskStore,
+	pushStore *filePushConfigStore,
 ) (a2asrv.RequestHandler, error) {
 	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(publicCard)
 	if err != nil {
@@ -201,8 +227,8 @@ func buildRequestHandler(
 	interceptors := []a2asrv.CallInterceptor{
 		a2asrv.NewErrorSanitizer(),
 	}
-	if authCfg.Enabled() {
-		interceptors = append(interceptors, NewAuthInterceptor(authCfg))
+	if authCfg.enabled() {
+		interceptors = append(interceptors, newAuthInterceptor(authCfg))
 	}
 	interceptors = append(interceptors, cardEnforcer)
 
@@ -294,11 +320,6 @@ func (s *Server) GRPCAddr() string {
 // PublicCard returns the public AgentCard served at /.well-known/agent-card.json.
 func (s *Server) PublicCard() *a2a.AgentCard {
 	return s.publicCard
-}
-
-// ExtendedCard returns the authenticated extended AgentCard, or nil if disabled.
-func (s *Server) ExtendedCard() *a2a.AgentCard {
-	return s.extendedCard
 }
 
 // Serve runs the HTTP (and optional gRPC) servers until ctx is canceled or a

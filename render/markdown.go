@@ -21,10 +21,16 @@ import (
 
 const maxRenderDepth = 4
 
-// RenderCodeBlock syntax-highlights code as a fenced Markdown block in lang
+var (
+	rendererMu    sync.Mutex
+	cachedWidth   = -1
+	cachedGlamour *glamour.TermRenderer
+)
+
+// renderCodeBlock syntax-highlights code as a fenced Markdown block in lang
 // wrapped to termWidth columns, with surrounding whitespace trimmed while
 // keeping ANSI escape codes intact.
-func RenderCodeBlock(lang string, termWidth int, code string) (string, error) {
+func renderCodeBlock(lang string, termWidth int, code string) (string, error) {
 	rendered, err := renderMarkdown(max(0, termWidth), fencedCodeBlock(lang, code), true)
 	if err != nil {
 		return "", fmt.Errorf("failed to render code block: %w", err)
@@ -32,15 +38,18 @@ func RenderCodeBlock(lang string, termWidth int, code string) (string, error) {
 	return rendered, nil
 }
 
-// RenderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
+// renderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
 // wrapped to termWidth columns. Text already starting with an ANSI escape
 // sequence is returned as-is.
-func RenderText(termWidth int, s string) (string, error) {
+func renderText(termWidth int, s string) (string, error) {
 	width := max(0, termWidth)
-	for range maxRenderDepth {
+	for depth := 0; ; depth++ {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return "", nil
+		}
+		if depth == maxRenderDepth {
+			break
 		}
 		switch s[0] {
 		case '-':
@@ -67,10 +76,6 @@ func RenderText(termWidth int, s string) (string, error) {
 		}
 		break
 	}
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", nil
-	}
 	return renderMarkdown(width, s, false)
 }
 
@@ -89,14 +94,21 @@ func fencedCodeBlock(lang, body string) string {
 }
 
 func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	renderer, err := glamour.NewTermRenderer(
-		glamour.WithStyles(glamourStyle()),
-		glamour.WithWordWrap(termWidth),
-	)
-	if err != nil {
-		return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
+	rendererMu.Lock()
+	if cachedGlamour == nil || cachedWidth != termWidth {
+		r, err := glamour.NewTermRenderer(
+			glamour.WithStyles(glamourStyle()),
+			glamour.WithWordWrap(termWidth),
+		)
+		if err != nil {
+			rendererMu.Unlock()
+			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
+		}
+		cachedGlamour = r
+		cachedWidth = termWidth
 	}
-	rendered, err := renderer.Render(s)
+	rendered, err := cachedGlamour.Render(s)
+	rendererMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}
@@ -120,10 +132,10 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// GetTerminalWidth returns the detected terminal width in columns, checking
-// stdin/stdout/stderr TTYs and falling back to $COLUMNS (or 0 if unknown).
-func GetTerminalWidth() int {
-	for _, f := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
+// terminalWidth returns the detected terminal width in columns, checking
+// stdout/stderr/stdin TTYs and falling back to $COLUMNS (or 0 if unknown).
+func terminalWidth() int {
+	for _, f := range []*os.File{os.Stdout, os.Stderr, os.Stdin} {
 		fd := int(f.Fd())
 		if term.IsTerminal(fd) {
 			if w, _, err := term.GetSize(fd); err == nil && w > 0 {
@@ -174,11 +186,10 @@ func trimANSISpace(s string, left, right bool) string {
 	if firstStart == -1 {
 		return ""
 	}
-	start := 0
+	start, end := 0, len(s)
 	if left {
 		start = firstStart
 	}
-	end := len(s)
 	if right {
 		end = lastEnd
 	}

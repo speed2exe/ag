@@ -239,8 +239,6 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 	}
 
 	events := make(chan models.Event, 64)
-	var recorded []models.Message
-
 	runner := &turnRunner{
 		agent: &Agent{
 			Model:                   model,
@@ -248,13 +246,10 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 			Instructions:            []string{"inst"},
 			MaxStepsAfterUserPrompt: 10,
 		},
-		events: events,
+		events:   events,
+		messages: []models.Message{&models.UserPrompt{Text: "hello"}},
 	}
-	runner.runToolLoop(
-		t.Context(),
-		[]models.Message{&models.UserPrompt{Text: "hello"}},
-		&recorded,
-	)
+	runner.runToolLoop(t.Context())
 
 	if len(model.calls) != 4 {
 		t.Fatalf("expected 4 model calls, got %d", len(model.calls))
@@ -369,7 +364,6 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		model := &fakeModel{
 			events: []models.Event{&models.OutputText{Text: "# Compacted"}},
 		}
-		req := &compactRequest{requested: true}
 		events := make(chan models.Event, 16)
 
 		runner := &turnRunner{
@@ -380,14 +374,15 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				MaxStepsAfterUserPrompt: 5,
 			},
 			events:     events,
-			compactReq: req,
+			messages:   history,
+			compactReq: compactRequest{requested: true},
 		}
-		next, compacted, ok := runner.maybeCompactMessages(t.Context(), history, 1)
+		compacted, ok := runner.maybeCompactMessages(t.Context(), 1)
 		if !ok || !compacted {
 			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
 		}
-		if len(next) != 2 {
-			t.Fatalf("len(next) = %d, want 2", len(next))
+		if len(runner.messages) != 2 {
+			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
 		}
 		if !slices.Equal(model.calls[0].instructions, instructions) || !slices.Equal(model.calls[0].tools, tools) {
 			t.Fatalf("compact call did not preserve instructions/tools")
@@ -398,7 +393,6 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		model := &fakeModel{
 			events: []models.Event{&models.OutputText{Text: "# Progress checkpoint"}},
 		}
-		req := &compactRequest{}
 		events := make(chan models.Event, 16)
 
 		runner := &turnRunner{
@@ -408,15 +402,15 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
 			},
-			events:     events,
-			compactReq: req,
+			events:   events,
+			messages: history,
 		}
-		next, compacted, ok := runner.maybeCompactMessages(t.Context(), history, 5)
+		compacted, ok := runner.maybeCompactMessages(t.Context(), 5)
 		if !ok || !compacted {
 			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
 		}
-		if len(next) != 2 {
-			t.Fatalf("len(next) = %d, want 2", len(next))
+		if len(runner.messages) != 2 {
+			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
 		}
 		if !slices.Equal(model.calls[0].instructions, instructions) || !slices.Equal(model.calls[0].tools, tools) {
 			t.Fatalf("checkpoint call did not preserve instructions/tools")

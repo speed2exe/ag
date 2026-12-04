@@ -97,7 +97,7 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		mcpClients *mcp.Clients
 		initWg     sync.WaitGroup
 	)
-	initWg.Go(func() { skills = skill.New(settings, opts.Log) })
+	initWg.Go(func() { skills = skill.New(opts.Log, settings.SkillPaths, settings.PreloadSkillPaths) })
 	initWg.Go(func() { a2aClients = a2a.New(ctx, opts.Log, settings.A2aUrls) })
 	initWg.Go(func() { mcpClients = mcp.New(ctx, opts.Log, settings.McpConfPaths) })
 	initWg.Wait()
@@ -109,11 +109,11 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		A2aClients:   a2aClients,
 		McpClients:   mcpClients,
 		Store:        st,
-		Instructions: BuildInstructions(opts.Log, settings, skills, a2aClients),
+		Instructions: buildInstructions(opts.Log, settings.InstructionPath, skills, a2aClients),
 		logFn:        opts.Log,
 	}
 	rt.bgWg.Go(func() {
-		RemoveOldContexts(st, settings.ContextTtl)
+		removeOldContexts(st, settings.ContextTtl)
 	})
 
 	ok = true
@@ -243,11 +243,11 @@ func (r *Runtime) Close() {
 	_ = log.Close()
 }
 
-// BuildInstructions assembles the ordered system prompt sections from the user
+// buildInstructions assembles the ordered system prompt sections from the user
 // instruction file, discovered AGENTS.md files, skills, and A2A agent cards.
-func BuildInstructions(logFn func(string), settings *setting.Settings, skills *skill.Skills, a2aClients *a2a.Clients) []string {
+func buildInstructions(logFn func(string), instructionPath string, skills *skill.Skills, a2aClients *a2a.Clients) []string {
 	var instructions []string
-	if content := loadInstructionFile(logFn, settings.InstructionPath); content != "" {
+	if content := loadInstructionFile(logFn, instructionPath); content != "" {
 		instructions = append(instructions, content)
 	}
 	if s := agentsmd.Load(logFn, "."); s != "" {
@@ -281,8 +281,7 @@ func loadInstructionFile(logFn func(string), path string) string {
 	return content
 }
 
-// RemoveOldContexts deletes persisted contexts older than contextTtl from st.
-func RemoveOldContexts(st *store.Store, contextTtl time.Duration) {
+func removeOldContexts(st *store.Store, contextTtl time.Duration) {
 	if st == nil || contextTtl <= 0 {
 		return
 	}

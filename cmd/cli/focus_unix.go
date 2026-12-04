@@ -14,6 +14,11 @@ import (
 	"golang.org/x/term"
 )
 
+const (
+	enableFocusReporting  = "\033[?1004h"
+	disableFocusReporting = "\033[?1004l"
+)
+
 // focusTracker monitors terminal focus events (DECSET 1004) while an
 // interactive turn is executing. Stop must be called before returning control
 // to readline so focus reporting and terminal settings are restored.
@@ -45,17 +50,25 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 	}
 	oldState := *termios
 
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		log.Warnf("failed to create focus watcher pipe: %v", err)
+		return nil
+	}
+
 	newState := *termios
 	newState.Lflag &^= unix.ICANON | unix.ECHO
 	newState.Cc[unix.VMIN] = 1
 	newState.Cc[unix.VTIME] = 0
 	if err := unix.IoctlSetTermios(stdinFd, ioctlWriteTermios, &newState); err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
 		log.Warnf("failed to configure terminal for focus tracking: %v", err)
 		return nil
 	}
 
 	beforeStop := func() {
-		p.Print(printer.DisableFocusReporting)
+		p.Print(disableFocusReporting)
 		p.Flush()
 	}
 	afterStop := func() {
@@ -64,17 +77,10 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 		}
 	}
 
-	p.Print(printer.EnableFocusReporting)
+	p.Print(enableFocusReporting)
 	p.Flush()
 
-	ft, err := startFocusWatcher(stdinFd, beforeStop, afterStop)
-	if err != nil {
-		log.Warnf("failed to start focus watcher: %v", err)
-		beforeStop()
-		afterStop()
-		return nil
-	}
-	return ft
+	return launchFocusWatcher(stdinFd, wakeR, wakeW, beforeStop, afterStop)
 }
 
 func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, error) {
@@ -82,7 +88,10 @@ func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, err
 	if err != nil {
 		return nil, err
 	}
+	return launchFocusWatcher(fd, wakeR, wakeW, beforeStop, afterStop), nil
+}
 
+func launchFocusWatcher(fd int, wakeR, wakeW *os.File, beforeStop, afterStop func()) *focusTracker {
 	ft := &focusTracker{
 		fd:         fd,
 		wakeR:      wakeR,
@@ -91,9 +100,8 @@ func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, err
 		afterStop:  afterStop,
 	}
 	ft.focused.Store(true)
-
 	ft.wg.Go(ft.watch)
-	return ft, nil
+	return ft
 }
 
 func pollRetry(fds []unix.PollFd, timeout int) (int, error) {

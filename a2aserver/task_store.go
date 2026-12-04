@@ -24,13 +24,13 @@ const (
 	defaultListHistoryLength = 100
 )
 
-// FileTaskStore is a disk-backed implementation of taskstore.Store that persists
+// fileTaskStore is a disk-backed implementation of taskstore.Store that persists
 // tasks atomically as JSON files and survives server restarts.
 //
 // Concurrency invariant: stored *persistedTask values are immutable once
 // inserted into tasks (Update always replaces the pointer wholesale), so Get
 // and List may safely deep-copy stored.Task after releasing mu.RLock.
-type FileTaskStore struct {
+type fileTaskStore struct {
 	dir           string
 	requireAuth   bool
 	authenticator taskstore.Authenticator
@@ -52,33 +52,31 @@ type pageCursor struct {
 	id      a2a.TaskID
 }
 
-// FileTaskStoreConfig configures FileTaskStore.
-type FileTaskStoreConfig struct {
-	RequireAuth   bool                    // reject unauthenticated requests if true
-	Authenticator taskstore.Authenticator // extracts caller identity from ctx
-	TimeProvider  func() time.Time        // clock source for LastUpdated timestamps
+type fileTaskStoreConfig struct {
+	requireAuth   bool                    // reject unauthenticated requests if true
+	authenticator taskstore.Authenticator // extracts caller identity from ctx
+	timeProvider  func() time.Time        // clock source for LastUpdated timestamps
 }
 
-var _ taskstore.Store = (*FileTaskStore)(nil)
+var _ taskstore.Store = (*fileTaskStore)(nil)
 
-// NewFileTaskStore loads any existing tasks from dir and returns a persistent store.
-func NewFileTaskStore(dir string, cfg *FileTaskStoreConfig) (*FileTaskStore, error) {
+func newFileTaskStore(dir string, cfg *fileTaskStoreConfig) (*fileTaskStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create task store directory %s: %w", dir, err)
 	}
-	s := &FileTaskStore{
+	s := &fileTaskStore{
 		dir:           dir,
 		authenticator: a2asrv.NewTaskStoreAuthenticator(),
 		timeProvider:  func() time.Time { return time.Now().UTC() },
 		tasks:         make(map[a2a.TaskID]*persistedTask),
 	}
 	if cfg != nil {
-		s.requireAuth = cfg.RequireAuth
-		if cfg.Authenticator != nil {
-			s.authenticator = cfg.Authenticator
+		s.requireAuth = cfg.requireAuth
+		if cfg.authenticator != nil {
+			s.authenticator = cfg.authenticator
 		}
-		if cfg.TimeProvider != nil {
-			s.timeProvider = cfg.TimeProvider
+		if cfg.timeProvider != nil {
+			s.timeProvider = cfg.timeProvider
 		}
 	}
 
@@ -97,11 +95,11 @@ func NewFileTaskStore(dir string, cfg *FileTaskStoreConfig) (*FileTaskStore, err
 	return s, nil
 }
 
-func (s *FileTaskStore) taskFilePath(id a2a.TaskID) string {
+func (s *fileTaskStore) taskFilePath(id a2a.TaskID) string {
 	return jsonFilePath(s.dir, string(id))
 }
 
-func (s *FileTaskStore) resolveUser(ctx context.Context) (string, error) {
+func (s *fileTaskStore) resolveUser(ctx context.Context) (string, error) {
 	userName, err := s.authenticator(ctx)
 	if err != nil {
 		if !s.requireAuth && errors.Is(err, a2a.ErrUnauthenticated) {
@@ -115,7 +113,7 @@ func (s *FileTaskStore) resolveUser(ctx context.Context) (string, error) {
 	return userName, nil
 }
 
-func (s *FileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string, *a2a.Task, error) {
+func (s *fileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string, *a2a.Task, error) {
 	if task == nil || task.ID == "" {
 		return "", nil, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
 	}
@@ -130,7 +128,7 @@ func (s *FileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string
 	return userName, taskCopy, nil
 }
 
-func (s *FileTaskStore) persistTaskLocked(taskCopy *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
+func (s *fileTaskStore) persistTaskLocked(taskCopy *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
 	rec := &persistedTask{
 		Task:        taskCopy,
 		Version:     version,
@@ -145,7 +143,7 @@ func (s *FileTaskStore) persistTaskLocked(taskCopy *a2a.Task, version taskstore.
 }
 
 // Create implements taskstore.Store.
-func (s *FileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+func (s *fileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
 	userName, taskCopy, err := s.prepareTask(ctx, task)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
@@ -161,7 +159,7 @@ func (s *FileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.T
 }
 
 // Update implements taskstore.Store.
-func (s *FileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
 	var task *a2a.Task
 	if req != nil {
 		task = req.Task
@@ -186,7 +184,7 @@ func (s *FileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 }
 
 // Get implements taskstore.Store.
-func (s *FileTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+func (s *fileTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
 	userName, err := s.resolveUser(ctx)
 	if err != nil {
 		return nil, err
@@ -212,7 +210,7 @@ func (s *FileTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.
 }
 
 // List implements taskstore.Store.
-func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+func (s *fileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
 	if req == nil {
 		req = &a2a.ListTasksRequest{}
 	}
@@ -254,7 +252,7 @@ func (s *FileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 	}, nil
 }
 
-func (s *FileTaskStore) filterTasks(userName string, req *a2a.ListTasksRequest) []*persistedTask {
+func (s *fileTaskStore) filterTasks(userName string, req *a2a.ListTasksRequest) []*persistedTask {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -311,17 +309,24 @@ func projectTaskPage(page []*persistedTask, req *a2a.ListTasksRequest) ([]*a2a.T
 	}
 	result := make([]*a2a.Task, 0, len(page))
 	for _, rec := range page {
-		taskCopy, err := deepCopyA2A(rec.Task)
+		// Shallow-copy and prune before deep-copying so omitted artifacts and
+		// truncated history messages aren't serialized and discarded.
+		projected := *rec.Task
+		if historyLen <= 0 {
+			projected.History = nil
+		} else if len(projected.History) > historyLen {
+			projected.History = projected.History[len(projected.History)-historyLen:]
+		}
+		if !req.IncludeArtifacts {
+			projected.Artifacts = nil
+		}
+
+		taskCopy, err := deepCopyA2A(&projected)
 		if err != nil {
 			return nil, err
 		}
 		if historyLen <= 0 {
 			taskCopy.History = []*a2a.Message{}
-		} else if len(taskCopy.History) > historyLen {
-			taskCopy.History = taskCopy.History[len(taskCopy.History)-historyLen:]
-		}
-		if !req.IncludeArtifacts {
-			taskCopy.Artifacts = nil
 		}
 		result = append(result, taskCopy)
 	}

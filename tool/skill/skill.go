@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-
-	"github.com/speed2exe/ag/setting"
 )
 
 // Skills holds discovered on-demand skills (parsed frontmatter) and preloaded
@@ -19,11 +17,11 @@ type Skills struct {
 	PreloadSkillByFilePath map[string]string
 }
 
-// New loads skills from the configured skill paths and stores them in Skills.
-func New(settings *setting.Settings, log func(string)) *Skills {
+// New loads on-demand and preloaded skills from the configured paths.
+func New(log func(string), skillPaths, preloadSkillPaths []string) *Skills {
 	return &Skills{
-		SkillByFilePath:        loadSkills(log, settings.SkillPaths),
-		PreloadSkillByFilePath: preloadSkills(log, settings.PreloadSkillPaths),
+		SkillByFilePath:        loadSkills(log, skillPaths),
+		PreloadSkillByFilePath: preloadSkills(log, preloadSkillPaths),
 	}
 }
 

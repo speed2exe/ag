@@ -42,14 +42,6 @@ static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
 	}
 }
 
-static lua_Number ag_lua_tonumber(lua_State *state, int index) {
-	return lua_tonumber(state, index);
-}
-
-static void ag_lua_pop(lua_State *state, int count) {
-	lua_pop(state, count);
-}
-
 static char *ag_read_file(FILE *file, size_t *size) {
 	*size = 0;
 	if (fflush(file) != 0 || fseek(file, 0, SEEK_END) != 0) {
@@ -114,25 +106,19 @@ typedef struct {
 	FILE *stderr_file;
 } ag_lua_session;
 
-static void ag_close_file(FILE **file, const char *err_msg, int *result, char **error_message) {
-	if (*file == NULL) {
-		return;
-	}
-	FILE *f = *file;
-	*file = NULL;
-	if (fclose(f) != 0 && result != NULL && *result == 0) {
-		*error_message = strdup(err_msg);
-		*result = 1;
-	}
-}
-
 static void ag_lua_close(ag_lua_session *sess) {
 	if (sess->state != NULL) {
 		lua_close(sess->state);
 		sess->state = NULL;
 	}
-	ag_close_file(&sess->stdout_file, NULL, NULL, NULL);
-	ag_close_file(&sess->stderr_file, NULL, NULL, NULL);
+	if (sess->stdout_file != NULL) {
+		fclose(sess->stdout_file);
+		sess->stdout_file = NULL;
+	}
+	if (sess->stderr_file != NULL) {
+		fclose(sess->stderr_file);
+		sess->stderr_file = NULL;
+	}
 }
 
 static int ag_lua_run(
@@ -175,7 +161,7 @@ static int ag_lua_run(
 		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, 10000);
 	}
 
-	int status = luaL_loadbufferx(sess->state, script, script_size, name, NULL);
+	int status = luaL_loadbufferx(sess->state, script, script_size, name, "t");
 	if (status == LUA_OK) {
 		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
 	}
@@ -186,7 +172,7 @@ static int ag_lua_run(
 	return 0;
 }
 
-static int ag_lua_finish(
+static int ag_lua_read_outputs(
 	ag_lua_session *sess,
 	char **stdout_data,
 	size_t *stdout_size,
@@ -194,33 +180,18 @@ static int ag_lua_finish(
 	size_t *stderr_size,
 	char **error_message
 ) {
-	*stdout_data = NULL;
-	*stdout_size = 0;
-	*stderr_data = NULL;
-	*stderr_size = 0;
-	*error_message = NULL;
-
-	int result = 0;
 	*stdout_data = ag_read_file(sess->stdout_file, stdout_size);
 	*stderr_data = ag_read_file(sess->stderr_file, stderr_size);
 	if (*stdout_data == NULL || *stderr_data == NULL) {
-		*error_message = strdup("failed to read Lua output buffers");
-		result = 1;
-	}
-
-	if (sess->state != NULL) {
-		lua_close(sess->state);
-		sess->state = NULL;
-	}
-	ag_close_file(&sess->stdout_file, "failed to close Lua stdout buffer", &result, error_message);
-	ag_close_file(&sess->stderr_file, "failed to close Lua stderr buffer", &result, error_message);
-	if (result != 0) {
 		free(*stdout_data);
 		free(*stderr_data);
 		*stdout_data = NULL;
 		*stderr_data = NULL;
+		*error_message = strdup("failed to read Lua output buffers");
+		return 1;
 	}
-	return result;
+	*error_message = NULL;
+	return 0;
 }
 */
 import "C"
@@ -332,7 +303,7 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 
 	var stdout, stderr *C.char
 	var stdoutSize, stderrSize C.size_t
-	if C.ag_lua_finish(&sess, &stdout, &stdoutSize, &stderr, &stderrSize, &message) != 0 {
+	if C.ag_lua_read_outputs(&sess, &stdout, &stdoutSize, &stderr, &stderrSize, &message) != 0 {
 		return nil, luaError(message)
 	}
 	defer C.free(unsafe.Pointer(stdout))
@@ -343,6 +314,20 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		Stderr: C.GoStringN(stderr, C.int(stderrSize)),
 		Result: result,
 	}, nil
+}
+
+func luaPop(state *C.lua_State, count C.int) {
+	C.lua_settop(state, -count-1)
+}
+
+func luaNumber(state *C.lua_State, index C.int) float64 {
+	return float64(C.lua_tonumberx(state, index, nil))
+}
+
+func luaString(state *C.lua_State, index C.int) string {
+	var length C.size_t
+	text := C.lua_tolstring(state, index, &length)
+	return C.GoStringN(text, C.int(length))
 }
 
 func captureLuaResult(state *C.lua_State) (any, error) {
@@ -381,15 +366,28 @@ func readLuaJSONValue(
 	case C.LUA_TBOOLEAN:
 		return C.lua_toboolean(state, index) != 0, nil
 	case C.LUA_TNUMBER:
-		return validateLuaNumber(float64(C.ag_lua_tonumber(state, index)))
+		return validateLuaNumber(luaNumber(state, index))
 	case C.LUA_TSTRING:
-		var length C.size_t
-		text := C.lua_tolstring(state, index, &length)
-		return C.GoStringN(text, C.int(length)), nil
+		return luaString(state, index), nil
 	case C.LUA_TTABLE:
 		return readLuaTable(state, index, seen, depth)
 	default:
 		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
+	}
+}
+
+func readLuaTableKey(state *C.lua_State) (strKey string, idxKey int, isIndex bool, err error) {
+	switch C.lua_type(state, -2) {
+	case C.LUA_TSTRING:
+		return luaString(state, -2), 0, false, nil
+	case C.LUA_TNUMBER:
+		idx, ok := luaTableIndex(luaNumber(state, -2))
+		if !ok {
+			return "", 0, false, errLuaInvalidKey
+		}
+		return "", idx, true, nil
+	default:
+		return "", 0, false, errLuaInvalidKey
 	}
 }
 
@@ -417,31 +415,16 @@ func readLuaTable(
 	)
 	C.lua_pushnil(state)
 	for C.lua_next(state, absoluteIndex) != 0 {
-		var (
-			strKey  string
-			idxKey  int
-			isIndex bool
-		)
-		switch C.lua_type(state, -2) {
-		case C.LUA_TSTRING:
-			var length C.size_t
-			key := C.lua_tolstring(state, -2, &length)
-			strKey = C.GoStringN(key, C.int(length))
-		case C.LUA_TNUMBER:
-			idx, ok := luaTableIndex(float64(C.ag_lua_tonumber(state, -2)))
-			if !ok {
-				C.ag_lua_pop(state, 2)
-				return nil, errLuaInvalidKey
-			}
-			idxKey, isIndex = idx, true
-		default:
-			C.ag_lua_pop(state, 2)
-			return nil, errLuaInvalidKey
+		strKey, idxKey, isIndex, err := readLuaTableKey(state)
+		if err == nil && ((isIndex && obj != nil) || (!isIndex && arr != nil)) {
+			err = errLuaMixedTable
 		}
-
-		value, err := readLuaJSONValue(state, -1, seen, depth+1)
+		var value any
+		if err == nil {
+			value, err = readLuaJSONValue(state, -1, seen, depth+1)
+		}
 		if err != nil {
-			C.ag_lua_pop(state, 2)
+			luaPop(state, 2) // pop both value and key
 			return nil, err
 		}
 		if isIndex {
@@ -455,12 +438,9 @@ func readLuaTable(
 			}
 			obj[strKey] = value
 		}
-		C.ag_lua_pop(state, 1)
+		luaPop(state, 1) // pop value; leave key for next lua_next
 	}
 
-	if len(obj) > 0 && len(arr) > 0 {
-		return nil, errLuaMixedTable
-	}
 	if len(arr) == 0 {
 		if obj == nil {
 			return map[string]any{}, nil

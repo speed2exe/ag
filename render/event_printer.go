@@ -17,7 +17,6 @@ import (
 
 const (
 	spinnerInterval = 177 * time.Millisecond
-	indentSpaces    = 2 // visual columns per printer.Printer indent level
 	badgeWidth      = 2 // visual columns of leading badge ("  " or "$ ")
 )
 
@@ -31,23 +30,6 @@ const (
 	outputFnArgs
 	outputErr
 )
-
-func classifyOutput(event models.Event) outputKind {
-	switch event.(type) {
-	case *models.OutputText:
-		return outputText
-	case *models.OutputReasoning:
-		return outputReasoning
-	case *models.OutputFnCall:
-		return outputFnCall
-	case *models.OutputFnArgs:
-		return outputFnArgs
-	case *models.OutputErr:
-		return outputErr
-	default:
-		return outputNone
-	}
-}
 
 // EventPrinter renders a stream of models.Event items to a terminal Printer,
 // re-rendering completed Markdown and bash/lua code blocks in place, managing
@@ -120,39 +102,40 @@ func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
 	ep.printer.Print(slices.Concat([]string{bgColor, " ", printer.Reset, " "}, trailing)...)
 }
 
-func (ep *EventPrinter) renderWidth() (termWidth, leftOffset int) {
-	return GetTerminalWidth(), ep.printer.GetIndent() * indentSpaces
+func (ep *EventPrinter) enterOutput(next outputKind) bool {
+	prev := ep.currentOutput
+	isNew := prev != next || next == outputFnCall
+	ep.currentOutput = next
+	if isNew {
+		ep.finishOutput(prev, next)
+	}
+	return isNew
 }
 
 // Print renders a single streaming event to the underlying printer.
 func (ep *EventPrinter) Print(event models.Event) {
-	ep.stopSpinner()
-
-	prev := ep.currentOutput
-	ep.currentOutput = classifyOutput(event)
-
-	isNew := prev != ep.currentOutput || ep.currentOutput == outputFnCall
-	if isNew {
-		ep.finishOutput(prev, ep.currentOutput)
+	if _, isSpin := event.(*models.Spin); !isSpin {
+		ep.stopSpinner()
 	}
 
 	switch e := event.(type) {
 	case *models.OutputText:
-		if isNew {
+		if ep.enterOutput(outputText) {
 			ep.printBadge(printer.BgWhite)
 		}
 		ep.textBuf.WriteString(e.Text)
 		ep.printer.Print(e.Text)
 	case *models.OutputReasoning:
-		if isNew {
+		if ep.enterOutput(outputReasoning) {
 			ep.printBadge(printer.BgBrightBlack, printer.ColorBrightBlack)
 		}
 		ep.printer.Print(e.Reasoning)
 	case *models.OutputFnCall:
+		ep.enterOutput(outputFnCall)
 		ep.toolCallName = e.Name
 		ep.printer.Print(printer.ColorBlue, "$ ", printer.ColorGreen, e.Name)
 	case *models.OutputFnArgs:
-		if isNew {
+		if ep.enterOutput(outputFnArgs) {
 			ep.printer.Print(printer.ColorCyan)
 		}
 		if ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName {
@@ -160,25 +143,31 @@ func (ep *EventPrinter) Print(event models.Event) {
 		}
 		ep.printer.Print(e.Args)
 	case *models.OutputErr:
-		if isNew {
+		if ep.enterOutput(outputErr) {
 			ep.printBadge(printer.BgRed, printer.ColorRed)
 		}
 		ep.printer.Print(e.Err)
 	case *models.Spin:
+		ep.enterOutput(outputNone)
 		ep.spin()
 	case *models.Log:
+		ep.enterOutput(outputNone)
 		if e.Kind == models.LogWarn {
 			ep.printBadge(printer.BgRed, printer.ColorRed, e.Text, printer.Reset, "\n")
 		} else {
 			ep.printBadge(printer.BgYellow, printer.ColorYellow, e.Text, printer.Reset, "\n")
 		}
 	case *models.TokenUsage:
+		ep.enterOutput(outputNone)
 		ep.accumulatePrint(e)
 	case *models.ToolCalls:
+		ep.enterOutput(outputNone)
 		for _, toolCall := range e.Items {
-			ep.printToolCallResult(toolCall)
+			ep.handleToolCallResult(toolCall)
 		}
 		ep.spin()
+	default:
+		ep.enterOutput(outputNone)
 	}
 }
 
@@ -196,9 +185,7 @@ func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
 // output block (such as re-rendering buffered Markdown or closing ANSI styles).
 func (ep *EventPrinter) FinishCurrentOutput() {
 	ep.stopSpinner()
-	prev := ep.currentOutput
-	ep.currentOutput = outputNone
-	ep.finishOutput(prev, outputNone)
+	ep.enterOutput(outputNone)
 }
 
 func unmarshalJSON[T any](raw, label string) (T, bool) {
@@ -236,7 +223,7 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 	return sb.String()
 }
 
-func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
+func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 	switch toolCall.Name {
 	case models.LuaToolName:
 		if out, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); ok {
@@ -250,6 +237,8 @@ func (ep *EventPrinter) printToolCallResult(toolCall *models.ToolCall) {
 		}
 	case models.AgentToolName:
 		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
+			// Subagent output was already streamed interactively via SubagentObserver;
+			// only roll its token usage into the parent total.
 			ep.totalTokens.Add(models.TokenUsage{
 				InputTokens:           out.TotalInputTokens,
 				InputTokensCached:     out.TotalInputTokensCached,
@@ -273,14 +262,14 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 	case outputText:
 		text := ep.textBuf.String()
 		ep.textBuf.Reset()
-		termWidth, leftOffset := ep.renderWidth()
-		if rendered, err := RenderText(termWidth-leftOffset, text); err != nil {
+		termWidth, leftOffset := terminalWidth(), ep.printer.IndentWidth()
+		if rendered, err := renderText(termWidth-leftOffset, text); err != nil {
 			log.Errorf("failed to render markdown: %v", err)
+			ep.printer.Print("\n")
 		} else {
-			ep.printer.Print(clearLines(countTextLines(text, termWidth, leftOffset, badgeWidth+leftOffset)))
-			ep.printBadge(printer.BgWhite, rendered)
+			ep.replaceOutput(text, termWidth, leftOffset, badgeWidth+leftOffset,
+				printer.BgWhite, " ", printer.Reset, " ", rendered)
 		}
-		ep.printer.Print("\n")
 	case outputFnArgs:
 		ep.finishFnArgs()
 	case outputReasoning, outputErr:
@@ -315,15 +304,20 @@ func (ep *EventPrinter) finishFnArgs() {
 }
 
 func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, header ...string) bool {
-	termWidth, leftOffset := ep.renderWidth()
-	rendered, err := RenderCodeBlock(lang, termWidth-leftOffset, code)
+	termWidth, leftOffset := terminalWidth(), ep.printer.IndentWidth()
+	rendered, err := renderCodeBlock(lang, termWidth-leftOffset, code)
 	if err != nil {
 		log.Errorf("failed to render %s code block: %v", lang, err)
 		return false
 	}
-	lines := countTextLines(rawArgs, termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName))
-	ep.printer.Print(slices.Concat([]string{clearLines(lines)}, header, []string{rendered, "\n"})...)
+	ep.replaceOutput(rawArgs, termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName),
+		slices.Concat(header, []string{rendered})...)
 	return true
+}
+
+func (ep *EventPrinter) replaceOutput(rawText string, termWidth, leftOffset, initialCol int, parts ...string) {
+	lines := countTextLines(rawText, termWidth, leftOffset, initialCol)
+	ep.printer.Print(slices.Concat([]string{clearLines(lines)}, parts, []string{"\n"})...)
 }
 
 func clearLines(count int) string {

@@ -31,9 +31,9 @@ func parseOutputModes(outputModes []string) []string {
 	return parsed
 }
 
-func (e *AgentExecutor) negotiateOutputMode(accepted []string) (string, error) {
+func negotiateOutputMode(supported, accepted []string) (string, error) {
 	if len(accepted) == 0 {
-		return e.outputModes[0], nil
+		return supported[0], nil
 	}
 
 	parsedAccepted := make([]string, 0, len(accepted))
@@ -47,13 +47,13 @@ func (e *AgentExecutor) negotiateOutputMode(accepted []string) (string, error) {
 
 	// Prefer the client's order when matching against our supported modes.
 	for _, want := range parsedAccepted {
-		for _, sup := range e.outputModes {
+		for _, sup := range supported {
 			if mediaTypeMatches(want, sup) {
 				return sup, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("none of the accepted output modes %v are supported (supported: %v): %w", accepted, e.outputModes, a2a.ErrUnsupportedContentType)
+	return "", fmt.Errorf("none of the accepted output modes %v are supported (supported: %v): %w", accepted, supported, a2a.ErrUnsupportedContentType)
 }
 
 func mediaTypeMatches(pattern, candidate string) bool {
@@ -108,7 +108,9 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 		}
 		switch content := p.Content.(type) {
 		case a2a.Text:
-			chunks = append(chunks, string(content))
+			if text := string(content); text != "" {
+				chunks = append(chunks, text)
+			}
 		case a2a.Data:
 			bs, err := json.Marshal(content.Value, jsontext.WithIndent("  "))
 			if err != nil {

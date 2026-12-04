@@ -1,10 +1,9 @@
 // Package printer provides thread-safe, buffered ANSI terminal output with
-// automatic periodic flushing and nested indentation support.
+// lazy periodic flushing and nested indentation support.
 package printer
 
 import (
 	"bufio"
-	"context"
 	"io"
 	"strings"
 	"sync"
@@ -16,37 +15,32 @@ import (
 const flushInterval = 177 * time.Millisecond
 
 // Printer wraps an io.Writer in a buffered, mutex-protected writer with
-// optional left indentation. New starts a background goroutine that flushes
-// periodically until ctx is cancelled (unless w is io.Discard). Callers should
-// still call Flush before blocking for interactive input. All methods are safe
-// for concurrent use.
+// optional left indentation. Writes to non-discard writers arm a one-shot
+// flush timer so streaming chunks flush promptly without keeping an idle
+// background goroutine running. Callers should still call Flush before
+// blocking for interactive input. All methods are safe for concurrent use.
 type Printer struct {
-	mu        sync.Mutex
-	output    *bufio.Writer
-	indent    int
-	indentStr string
+	mu         sync.Mutex
+	output     *bufio.Writer
+	autoFlush  bool
+	flushTimer *time.Timer
+	indent     int
+	indentStr  string
 }
 
-// New creates a Printer writing to w and starts a background flush goroutine
-// that runs until ctx is cancelled (performing one final flush on exit).
-func New(ctx context.Context, w io.Writer) *Printer {
-	p := &Printer{output: bufio.NewWriter(w)}
-	if w != io.Discard {
-		go func() {
-			ticker := time.NewTicker(flushInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					p.Flush()
-					return
-				case <-ticker.C:
-					p.Flush()
-				}
-			}
-		}()
+// New creates a Printer writing to w.
+func New(w io.Writer) *Printer {
+	return &Printer{
+		output:    bufio.NewWriter(w),
+		autoFlush: w != io.Discard,
 	}
-	return p
+}
+
+func (p *Printer) scheduleFlushLocked() {
+	if !p.autoFlush || p.flushTimer != nil || p.output.Buffered() == 0 {
+		return
+	}
+	p.flushTimer = time.AfterFunc(flushInterval, p.Flush)
 }
 
 // Write implements io.Writer, inserting two spaces per indentation level after
@@ -54,7 +48,9 @@ func New(ctx context.Context, w io.Writer) *Printer {
 func (p *Printer) Write(data []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.writeStringLocked(string(data))
+	n, err := p.writeStringLocked(string(data))
+	p.scheduleFlushLocked()
+	return n, err
 }
 
 func (p *Printer) writeStringLocked(s string) (int, error) {
@@ -103,17 +99,24 @@ func (p *Printer) UnIndent() {
 	}
 }
 
-// GetIndent returns the current indentation level.
-func (p *Printer) GetIndent() int {
+// IndentWidth returns the current left indentation width in columns.
+func (p *Printer) IndentWidth() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.indent
+	return len(p.indentStr)
 }
 
 // Flush writes any buffered bytes to the underlying io.Writer.
 func (p *Printer) Flush() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.flushTimer != nil {
+		p.flushTimer.Stop()
+		p.flushTimer = nil
+	}
+	if p.output.Buffered() == 0 {
+		return
+	}
 	if err := p.output.Flush(); err != nil {
 		log.Errorf("failed to flush output stream: %v", err)
 	}
@@ -130,9 +133,10 @@ func (p *Printer) Print(strs ...string) {
 	defer p.mu.Unlock()
 	for _, s := range strs {
 		if _, err := p.writeStringLocked(s); err != nil {
-			return
+			break
 		}
 	}
+	p.scheduleFlushLocked()
 }
 
 // ANSI escape sequences for terminal colors, backgrounds, and cursor control.
@@ -155,7 +159,5 @@ const (
 	ClearLine = "\033[2K"
 	Up1Line   = "\033[1A"
 
-	Bell                  = "\a"
-	EnableFocusReporting  = "\033[?1004h"
-	DisableFocusReporting = "\033[?1004l"
+	Bell = "\a"
 )

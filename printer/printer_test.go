@@ -32,8 +32,11 @@ func (b *lockedBuffer) Reset() {
 
 func TestPrinterIndentAndCRLF(t *testing.T) {
 	var buf lockedBuffer
-	p := New(t.Context(), &buf)
+	p := New(&buf)
 	p.Indent()
+	if got := p.IndentWidth(); got != 2 {
+		t.Fatalf("IndentWidth() = %d, want 2", got)
+	}
 	p.Print("a\r\nb\nc")
 	p.Flush()
 
@@ -43,6 +46,9 @@ func TestPrinterIndentAndCRLF(t *testing.T) {
 	}
 
 	p.UnIndent()
+	if got := p.IndentWidth(); got != 0 {
+		t.Fatalf("IndentWidth() = %d, want 0", got)
+	}
 	buf.Reset()
 	n, err := p.Write([]byte("x\r\ny"))
 	if err != nil || n != 4 {
@@ -55,7 +61,7 @@ func TestPrinterIndentAndCRLF(t *testing.T) {
 }
 
 func TestPrinterDiscardNoPanic(t *testing.T) {
-	p := New(t.Context(), io.Discard)
+	p := New(io.Discard)
 	p.Print("hello", " ", "world")
 	p.Flush()
 }

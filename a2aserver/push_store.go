@@ -17,26 +17,25 @@ import (
 
 const maxPushConfigsPerTask = 50
 
-// FilePushConfigStore is a disk-backed implementation of push.ConfigStore.
+// filePushConfigStore is a disk-backed implementation of push.ConfigStore.
 //
 // Concurrency invariant: per-task config maps and stored *a2a.PushConfig values
 // are immutable once published into configs (Save/Delete always copy-on-write
 // and replace the inner map wholesale), so Get and List may safely deep-copy
 // after releasing mu.RLock.
-type FilePushConfigStore struct {
+type filePushConfigStore struct {
 	dir     string
 	mu      sync.RWMutex
 	configs map[a2a.TaskID]map[string]*a2a.PushConfig
 }
 
-var _ push.ConfigStore = (*FilePushConfigStore)(nil)
+var _ push.ConfigStore = (*filePushConfigStore)(nil)
 
-// NewFilePushConfigStore loads persisted push notification configs from dir.
-func NewFilePushConfigStore(dir string) (*FilePushConfigStore, error) {
+func newFilePushConfigStore(dir string) (*filePushConfigStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create push config store directory %s: %w", dir, err)
 	}
-	s := &FilePushConfigStore{
+	s := &filePushConfigStore{
 		dir:     dir,
 		configs: make(map[a2a.TaskID]map[string]*a2a.PushConfig),
 	}
@@ -66,12 +65,12 @@ func NewFilePushConfigStore(dir string) (*FilePushConfigStore, error) {
 	return s, nil
 }
 
-func (s *FilePushConfigStore) filePath(taskID a2a.TaskID) string {
+func (s *filePushConfigStore) filePath(taskID a2a.TaskID) string {
 	return jsonFilePath(s.dir, string(taskID))
 }
 
 // Save implements push.ConfigStore.
-func (s *FilePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config *a2a.PushConfig) (*a2a.PushConfig, error) {
+func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config *a2a.PushConfig) (*a2a.PushConfig, error) {
 	if err := validatePushConfig(config); err != nil {
 		return nil, fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
 	}
@@ -91,7 +90,7 @@ func (s *FilePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	return deepCopyA2A(toSave)
 }
 
-func (s *FilePushConfigStore) saveLocked(taskID a2a.TaskID, toSave *a2a.PushConfig) error {
+func (s *filePushConfigStore) saveLocked(taskID a2a.TaskID, toSave *a2a.PushConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -114,7 +113,7 @@ func (s *FilePushConfigStore) saveLocked(taskID a2a.TaskID, toSave *a2a.PushConf
 }
 
 // Get implements push.ConfigStore.
-func (s *FilePushConfigStore) Get(_ context.Context, taskID a2a.TaskID, configID string) (*a2a.PushConfig, error) {
+func (s *filePushConfigStore) Get(_ context.Context, taskID a2a.TaskID, configID string) (*a2a.PushConfig, error) {
 	s.mu.RLock()
 	cfg := s.configs[taskID][configID]
 	s.mu.RUnlock()
@@ -126,7 +125,7 @@ func (s *FilePushConfigStore) Get(_ context.Context, taskID a2a.TaskID, configID
 }
 
 // List implements push.ConfigStore.
-func (s *FilePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a.PushConfig, error) {
+func (s *filePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a.PushConfig, error) {
 	s.mu.RLock()
 	configs := s.configs[taskID]
 	s.mu.RUnlock()
@@ -148,7 +147,7 @@ func (s *FilePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a
 }
 
 // Delete implements push.ConfigStore.
-func (s *FilePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, configID string) error {
+func (s *filePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, configID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -170,13 +169,13 @@ func (s *FilePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, confi
 }
 
 // DeleteAll implements push.ConfigStore.
-func (s *FilePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) error {
+func (s *filePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.deleteAllLocked(taskID)
 }
 
-func (s *FilePushConfigStore) deleteAllLocked(taskID a2a.TaskID) error {
+func (s *filePushConfigStore) deleteAllLocked(taskID a2a.TaskID) error {
 	if err := os.Remove(s.filePath(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

@@ -5,7 +5,6 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"iter"
-	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/tool"
 )
 
 const (
@@ -24,42 +22,45 @@ const (
 	jsonOutputMimeType    = "application/json"
 )
 
-// AgentExecutor adapts a core.Agent to the a2asrv.AgentExecutor interface.
-type AgentExecutor struct {
-	agent       *core.Agent
-	outputModes []string
-	contextMap  *ContextMapStore
+const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent) protocol.
+- Provide clear, self-contained responses to the caller's request.
+- If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + requestInputToolName + ` tool with the exact question, then end your turn without calling further tools so the task transitions to input-required state and the caller can reply on the same task.`
 
-	mu     sync.Mutex
-	active map[a2a.TaskID]*context.CancelFunc
+type activeRun struct {
+	cancel context.CancelFunc
 }
 
-var _ a2asrv.AgentExecutor = (*AgentExecutor)(nil)
+// agentExecutor adapts a core.Agent to the a2asrv.AgentExecutor interface.
+type agentExecutor struct {
+	agent       *core.Agent
+	outputModes []string
+	contextMap  *contextMapStore
+	ctxLocks    keyedLock
 
-// NewAgentExecutor constructs an AgentExecutor backed by agent and contextMap.
-func NewAgentExecutor(agent *core.Agent, contextMap *ContextMapStore, outputModes []string) *AgentExecutor {
-	return &AgentExecutor{
+	mu     sync.Mutex
+	active map[a2a.TaskID]*activeRun
+}
+
+var _ a2asrv.AgentExecutor = (*agentExecutor)(nil)
+
+func newAgentExecutor(agent *core.Agent, contextMap *contextMapStore, outputModes []string) *agentExecutor {
+	return &agentExecutor{
 		agent:       agent,
 		outputModes: parseOutputModes(outputModes),
 		contextMap:  contextMap,
-		active:      make(map[a2a.TaskID]*context.CancelFunc),
+		active:      make(map[a2a.TaskID]*activeRun),
 	}
-}
-
-// Tools returns the sorted tool list exposed to the LLM (including a2a_request_input).
-func (e *AgentExecutor) Tools() []*tool.Tool {
-	return e.agent.Tools
 }
 
 // Execute runs one agent turn for execCtx and emits A2A lifecycle, artifact,
 // and status update events.
-func (e *AgentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		if execCtx.Message == nil {
 			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
 			return
 		}
-		outputMediaType, err := e.negotiateOutputMode(execCtx.AcceptedOutputModes)
+		outputMediaType, err := negotiateOutputMode(e.outputModes, execCtx.AcceptedOutputModes)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -73,7 +74,7 @@ func (e *AgentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	}
 }
 
-func (e *AgentExecutor) executeTurn(
+func (e *agentExecutor) executeTurn(
 	ctx context.Context,
 	execCtx *a2asrv.ExecutorContext,
 	outputMediaType string,
@@ -81,7 +82,7 @@ func (e *AgentExecutor) executeTurn(
 	yield func(a2a.Event, error) bool,
 ) {
 	runCtx, cancel := context.WithCancel(ctx)
-	run := new(cancel)
+	run := &activeRun{cancel: cancel}
 	e.registerRun(execCtx.TaskID, run)
 	defer func() {
 		cancel()
@@ -103,7 +104,7 @@ func (e *AgentExecutor) executeTurn(
 		return
 	}
 
-	unlock, err := e.contextMap.LockContext(runCtx, execCtx.ContextID)
+	unlock, err := e.ctxLocks.lock(runCtx, execCtx.ContextID)
 	if err != nil {
 		return
 	}
@@ -115,13 +116,12 @@ func (e *AgentExecutor) executeTurn(
 	inputReq := &inputRequest{}
 	genCtx := withInputRequest(runCtx, inputReq)
 
-	prevAgCtxID := e.contextMap.Get(execCtx.ContextID)
+	prevAgCtxID := e.contextMap.get(execCtx.ContextID)
 	nextAgCtxID, eventStream := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
 	sink := &artifactSink{
 		execCtx:         execCtx,
 		outputMediaType: outputMediaType,
-		streamText:      outputMediaType != jsonOutputMimeType,
 		yield:           yield,
 	}
 
@@ -131,7 +131,7 @@ func (e *AgentExecutor) executeTurn(
 	}
 
 	if lastErr != "" {
-		if sink.streamText && !sink.flushFinal() {
+		if !sink.finish(true) {
 			return
 		}
 		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(lastErr))
@@ -139,11 +139,11 @@ func (e *AgentExecutor) executeTurn(
 		return
 	}
 
-	if err := e.contextMap.Set(execCtx.ContextID, nextAgCtxID); err != nil {
+	if err := e.contextMap.set(execCtx.ContextID, nextAgCtxID); err != nil {
 		log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
 	}
 
-	if !sink.flushFinal() {
+	if !sink.finish(false) {
 		return
 	}
 
@@ -196,7 +196,7 @@ func consumeEventStream(
 			inSummary = false
 			// Emit a lightweight working heartbeat (nil message avoids polluting
 			// task.History) to keep long tool loops alive under inactivity timeouts.
-			if !sink.yield(a2a.NewStatusUpdateEvent(sink.execCtx, a2a.TaskStateWorking, nil), nil) {
+			if !sink.heartbeat() {
 				return "", true
 			}
 		case *models.OutputErr:
@@ -211,7 +211,6 @@ func consumeEventStream(
 type artifactSink struct {
 	execCtx         *a2asrv.ExecutorContext
 	outputMediaType string
-	streamText      bool
 	yield           func(a2a.Event, error) bool
 
 	fullText     strings.Builder
@@ -219,8 +218,16 @@ type artifactSink struct {
 	artifactID   a2a.ArtifactID
 }
 
+func (a *artifactSink) isJSON() bool {
+	return a.outputMediaType == jsonOutputMimeType
+}
+
+func (a *artifactSink) heartbeat() bool {
+	return a.yield(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil), nil)
+}
+
 func (a *artifactSink) writeText(chunk string) bool {
-	if !a.streamText {
+	if a.isJSON() {
 		a.fullText.WriteString(chunk)
 		return true
 	}
@@ -233,19 +240,19 @@ func (a *artifactSink) writeText(chunk string) bool {
 	return true
 }
 
-func (a *artifactSink) flushFinal() bool {
-	if a.streamText {
-		if a.pendingChunk == "" {
+func (a *artifactSink) finish(failed bool) bool {
+	if a.isJSON() {
+		if failed || a.fullText.Len() == 0 {
 			return true
 		}
-		chunk := a.pendingChunk
-		a.pendingChunk = ""
-		return a.emitTextChunk(chunk, true)
+		return a.emitJSON()
 	}
-	if a.fullText.Len() == 0 {
+	if a.pendingChunk == "" {
 		return true
 	}
-	return a.emitJSON()
+	chunk := a.pendingChunk
+	a.pendingChunk = ""
+	return a.emitTextChunk(chunk, true)
 }
 
 func (a *artifactSink) emitTextChunk(chunk string, last bool) bool {
@@ -282,39 +289,8 @@ func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
 	return a.yield(ev, nil)
 }
 
-func buildInputRequiredEvent(
-	execCtx *a2asrv.ExecutorContext,
-	outputMediaType string,
-	inputPrompt string,
-	inputMeta map[string]any,
-) *a2a.TaskStatusUpdateEvent {
-	statusPart := &a2a.Part{
-		Content:   a2a.Text(inputPrompt),
-		MediaType: defaultOutputMimeType,
-	}
-	if outputMediaType == jsonOutputMimeType {
-		payload := map[string]any{"prompt": inputPrompt}
-		if len(inputMeta) > 0 {
-			payload["metadata"] = maps.Clone(inputMeta)
-		}
-		statusPart = &a2a.Part{
-			Content:   a2a.Data{Value: payload},
-			MediaType: jsonOutputMimeType,
-		}
-	}
-	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)
-	if len(inputMeta) > 0 {
-		msg.Metadata = maps.Clone(inputMeta)
-	}
-	statusEv := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, msg)
-	if len(inputMeta) > 0 {
-		statusEv.Metadata = maps.Clone(inputMeta)
-	}
-	return statusEv
-}
-
 // Cancel stops any active execution for execCtx.TaskID and emits TaskStateCanceled.
-func (e *AgentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+func (e *agentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		if execCtx.StoredTask == nil {
 			yield(nil, a2a.ErrTaskNotFound)
@@ -325,13 +301,13 @@ func (e *AgentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContex
 	}
 }
 
-func (e *AgentExecutor) registerRun(taskID a2a.TaskID, run *context.CancelFunc) {
+func (e *agentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.active[taskID] = run
 }
 
-func (e *AgentExecutor) unregisterRun(taskID a2a.TaskID, run *context.CancelFunc) {
+func (e *agentExecutor) unregisterRun(taskID a2a.TaskID, run *activeRun) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.active[taskID] == run {
@@ -339,11 +315,61 @@ func (e *AgentExecutor) unregisterRun(taskID a2a.TaskID, run *context.CancelFunc
 	}
 }
 
-func (e *AgentExecutor) cancelRun(taskID a2a.TaskID) {
+func (e *agentExecutor) cancelRun(taskID a2a.TaskID) {
 	e.mu.Lock()
 	run := e.active[taskID]
 	e.mu.Unlock()
 	if run != nil {
-		(*run)()
+		run.cancel()
 	}
+}
+
+type lockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+// keyedLock provides per-key context-aware mutual exclusion so multi-turn
+// conversations in the same A2A contextId are serialized without blocking
+// unrelated contexts. Zero value is ready for use.
+type keyedLock struct {
+	mu      sync.Mutex
+	entries map[string]*lockEntry
+}
+
+func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	k.mu.Lock()
+	if k.entries == nil {
+		k.entries = make(map[string]*lockEntry)
+	}
+	entry := k.entries[key]
+	if entry == nil {
+		entry = &lockEntry{sem: make(chan struct{}, 1)}
+		k.entries[key] = entry
+	}
+	entry.refs++
+	k.mu.Unlock()
+
+	select {
+	case entry.sem <- struct{}{}:
+		return sync.OnceFunc(func() {
+			<-entry.sem
+			k.release(key, entry)
+		}), nil
+	case <-ctx.Done():
+		k.release(key, entry)
+		return nil, ctx.Err()
+	}
+}
+
+func (k *keyedLock) release(key string, entry *lockEntry) {
+	k.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && k.entries[key] == entry {
+		delete(k.entries, key)
+	}
+	k.mu.Unlock()
 }

@@ -51,16 +51,43 @@ func appendMessage(messages []models.Message, msg models.Message) []models.Messa
 	return out
 }
 
+// turnRunner holds all mutable state for a single Agent.Run invocation:
+// messages is the active context sent to the LLM, recorded is the delta (or
+// post-compaction snapshot) persisted to ContextStore, and compactReq captures
+// on-demand compaction requests from the compact tool.
 type turnRunner struct {
 	agent      *Agent
 	events     chan<- models.Event
-	compactReq *compactRequest
+	messages   []models.Message
+	recorded   []models.Message
+	compactReq compactRequest
 }
 
 func (r *turnRunner) warnf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	log.Warnf("%s", msg)
 	r.events <- &models.Log{Text: msg, Kind: models.LogWarn}
+}
+
+func (r *turnRunner) loadHistory(ctxId string) {
+	if r.agent.Store == nil || ctxId == "" {
+		return
+	}
+	messages, err := r.agent.Store.LoadContext(ctxId)
+	if err != nil {
+		r.warnf("failed to get context for id %s: %v", ctxId, err)
+		return
+	}
+	r.messages = dropLeadingNonUserMessages(messages)
+	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
+}
+
+func (r *turnRunner) saveHistory(newCtxId string) {
+	if err := r.agent.Store.SaveContext(newCtxId, r.recorded); err != nil {
+		log.Errorf("failed to save context for id %s: %v", newCtxId, err)
+	} else {
+		log.Infof("saved context for id %s", newCtxId)
+	}
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
@@ -76,47 +103,22 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 	go func() {
 		defer close(events)
 
-		runner := &turnRunner{
-			agent:      a,
-			events:     events,
-			compactReq: &compactRequest{},
-		}
-
-		var messages []models.Message
-		if a.Store != nil && ctxId != "" {
-			var err error
-			if messages, err = a.Store.LoadContext(ctxId); err != nil {
-				runner.warnf("failed to get context for id %s: %v", ctxId, err)
-				ctxId = ""
-			}
-			messages = dropLeadingNonUserMessages(messages)
-		}
-
-		var recorded []models.Message
-		if ctxId != "" {
-			recorded = []models.Message{&models.ContextId{Id: ctxId}}
-		}
+		runner := &turnRunner{agent: a, events: events}
+		runner.loadHistory(ctxId)
 		if a.Store != nil {
-			defer func() {
-				if err := a.Store.SaveContext(newCtxId, recorded); err != nil {
-					log.Errorf("failed to save context for id %s: %v", newCtxId, err)
-				} else {
-					log.Infof("saved context for id %s", newCtxId)
-				}
-			}()
+			defer runner.saveHistory(newCtxId)
 		}
 
-		var ok bool
-		if messages, recorded, ok = runner.maybeSummarizeBeforeUserPrompt(ctx, messages, recorded); !ok {
+		if !runner.maybeSummarizeBeforeUserPrompt(ctx) {
 			return
 		}
 
 		userPrompt := &models.UserPrompt{Text: prompt}
-		recorded = append(recorded, userPrompt)
-		messages = append(messages, userPrompt)
+		runner.recorded = append(runner.recorded, userPrompt)
+		runner.messages = append(runner.messages, userPrompt)
 
 		events <- &models.Spin{}
-		runner.runToolLoop(ctx, messages, &recorded)
+		runner.runToolLoop(ctx)
 	}()
 
 	return newCtxId, events
@@ -124,11 +126,8 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 
 // runToolLoop executes repeated LLM calls and tool invocations until the model
 // produces a turn with no tool calls or ctx is cancelled.
-func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message, recorded *[]models.Message) {
-	if r.compactReq == nil {
-		r.compactReq = &compactRequest{}
-	}
-	ctx = context.WithValue(ctx, compactRequestKey{}, r.compactReq)
+func (r *turnRunner) runToolLoop(ctx context.Context) {
+	ctx = context.WithValue(ctx, compactRequestKey{}, &r.compactReq)
 
 	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
 	for _, t := range r.agent.Tools {
@@ -143,18 +142,18 @@ func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message,
 			return
 		}
 
-		var compacted, ok bool
-		if messages, compacted, ok = r.maybeCompactMessages(ctx, messages, step); !ok {
+		compacted, ok := r.maybeCompactMessages(ctx, step)
+		if !ok {
 			return
 		}
 		if compacted {
-			*recorded = slices.Clone(messages)
+			r.recorded = slices.Clone(r.messages)
 			step = 0
 			lastInputTokens = 0
 		}
 
 		step++
-		callMessages := appendStepReminder(messages, step, maxSteps, lastInputTokens, time.Now())
+		callMessages := appendStepReminder(r.messages, step, maxSteps, lastInputTokens, time.Now())
 		var collector stepCollector
 		for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
 			r.events <- ev
@@ -165,8 +164,8 @@ func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message,
 		if collector.inputTokens > 0 {
 			lastInputTokens = collector.inputTokens
 		}
-		*recorded = append(*recorded, collector.recorded...)
-		messages = append(messages, collector.model...)
+		r.recorded = append(r.recorded, collector.recorded...)
+		r.messages = append(r.messages, collector.model...)
 
 		if len(collector.toolCalls.Items) == 0 {
 			return
@@ -184,8 +183,8 @@ func (r *turnRunner) runToolLoop(ctx context.Context, messages []models.Message,
 
 		toolCalls := &collector.toolCalls
 		r.events <- toolCalls
-		*recorded = append(*recorded, toolCalls)
-		messages = append(messages, toolCalls)
+		r.recorded = append(r.recorded, toolCalls)
+		r.messages = append(r.messages, toolCalls)
 	}
 }
 

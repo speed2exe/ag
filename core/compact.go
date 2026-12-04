@@ -52,46 +52,43 @@ func (r *compactRequest) take() (bool, string) {
 
 // maybeSummarizeBeforeUserPrompt summarizes prior conversation history when it
 // exceeds MaxMessagesBeforeUserPrompt, falling back to a tail trim on non-cancel
-// errors. Returns ok=false only if ctx was cancelled.
-func (r *turnRunner) maybeSummarizeBeforeUserPrompt(
-	ctx context.Context,
-	messages, recorded []models.Message,
-) ([]models.Message, []models.Message, bool) {
+// errors. Returns false only if ctx was cancelled.
+func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 	maxMsgs := r.agent.MaxMessagesBeforeUserPrompt
-	if maxMsgs <= 0 || len(messages) <= maxMsgs {
-		return messages, recorded, true
+	if maxMsgs <= 0 || len(r.messages) <= maxMsgs {
+		return true
 	}
 
-	summary, err := r.summarizeMessagesWithPrompt(ctx, messages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
 		promptBeforeLastUserPrompt,
 		"Summarizing messages before last user prompt to reduce context length...",
 		"Finished summarizing messages.")
 	if err != nil {
 		if ctx.Err() != nil {
-			return messages, recorded, false
+			return false
 		}
 		r.warnf("failed to summarize messages: %v", err)
 		// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 		// aligned to a user turn so providers do not reject a leading tool/model turn.
 		// Recorded history and model messages mutate separately, so clone each.
-		trimmed := dropLeadingNonUserMessages(messages[len(messages)-maxMsgs:])
-		return slices.Clone(trimmed), slices.Clone(trimmed), true
+		trimmed := dropLeadingNonUserMessages(r.messages[len(r.messages)-maxMsgs:])
+		r.messages = slices.Clone(trimmed)
+		r.recorded = slices.Clone(trimmed)
+		return true
 	}
 
 	// Keep the last message after the summary for the model so a pending
 	// assistant question is not lost, while recorded history starts from summary.
-	return []models.Message{summary, messages[len(messages)-1]}, []models.Message{summary}, true
+	r.messages = []models.Message{summary, r.messages[len(r.messages)-1]}
+	r.recorded = []models.Message{summary}
+	return true
 }
 
-// maybeCompactMessages compacts or checkpoints messages when requested by the
+// maybeCompactMessages compacts or checkpoints r.messages when requested by the
 // compact tool or when completed loop steps reach MaxStepsAfterUserPrompt.
-// It returns compacted=true if messages were replaced, and ok=false only if
+// It returns compacted=true if r.messages was replaced, and ok=false only if
 // ctx was cancelled.
-func (r *turnRunner) maybeCompactMessages(
-	ctx context.Context,
-	messages []models.Message,
-	completedSteps int,
-) ([]models.Message, bool, bool) {
+func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps int) (compacted, ok bool) {
 	var (
 		next   []models.Message
 		err    error
@@ -99,24 +96,25 @@ func (r *turnRunner) maybeCompactMessages(
 	)
 	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
-		next, err = r.compactMessages(ctx, messages, compactInstructions)
+		next, err = r.compactMessages(ctx, r.messages, compactInstructions)
 	} else if maxSteps := r.agent.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
 		action = "summarize"
-		next, err = r.summarizeMessagesAfterUserPrompt(ctx, messages)
+		next, err = r.summarizeMessagesAfterUserPrompt(ctx, r.messages)
 	} else {
-		return messages, false, true
+		return false, true
 	}
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return messages, false, false
+			return false, false
 		}
 		r.warnf("failed to %s messages: %v", action, err)
-		return messages, false, true
+		return false, true
 	}
 
+	r.messages = next
 	r.events <- &models.Spin{}
-	return next, true, true
+	return true, true
 }
 
 func (r *turnRunner) summarizeMessagesAfterUserPrompt(

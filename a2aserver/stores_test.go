@@ -12,57 +12,61 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-func TestContextMapStoreLockCancelCleanupAndNullFile(t *testing.T) {
+func TestContextMapStoreNullFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "contexts.json")
 	if err := os.WriteFile(path, []byte("null"), 0o644); err != nil {
 		t.Fatalf("write null file: %v", err)
 	}
-	store, err := NewContextMapStore(path)
+	store, err := newContextMapStore(path)
 	if err != nil {
-		t.Fatalf("NewContextMapStore: %v", err)
+		t.Fatalf("newContextMapStore: %v", err)
 	}
-	if err := store.Set("ctx1", "ag1"); err != nil {
-		t.Fatalf("Set after null file: %v", err)
+	if err := store.set("ctx1", "ag1"); err != nil {
+		t.Fatalf("set after null file: %v", err)
 	}
-	if got := store.Get("ctx1"); got != "ag1" {
-		t.Fatalf("Get = %q, want ag1", got)
+	if got := store.get("ctx1"); got != "ag1" {
+		t.Fatalf("get = %q, want ag1", got)
 	}
+}
 
-	unlock, err := store.LockContext(t.Context(), "ctx1")
+func TestKeyedLockCancelAndEviction(t *testing.T) {
+	var locks keyedLock
+
+	unlock, err := locks.lock(t.Context(), "ctx1")
 	if err != nil {
-		t.Fatalf("LockContext: %v", err)
+		t.Fatalf("lock: %v", err)
 	}
 
 	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := store.LockContext(waitCtx, "ctx1"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := locks.lock(waitCtx, "ctx1"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded waiting for locked context, got %v", err)
 	}
 
 	unlock()
-	store.lockMu.Lock()
-	remaining := len(store.ctxLocks)
-	store.lockMu.Unlock()
+	locks.mu.Lock()
+	remaining := len(locks.entries)
+	locks.mu.Unlock()
 	if remaining != 0 {
-		t.Fatalf("expected ctxLocks to be evicted after unlock, got %d entries", remaining)
+		t.Fatalf("expected entries to be evicted after unlock, got %d entries", remaining)
 	}
 }
 
 func TestFileTaskStoreRequireAuthAndPagination(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	store, err := NewFileTaskStore(t.TempDir(), &FileTaskStoreConfig{
-		RequireAuth: true,
-		Authenticator: func(ctx context.Context) (string, error) {
+	store, err := newFileTaskStore(t.TempDir(), &fileTaskStoreConfig{
+		requireAuth: true,
+		authenticator: func(ctx context.Context) (string, error) {
 			u, _ := ctx.Value(struct{}{}).(string)
 			return u, nil
 		},
-		TimeProvider: func() time.Time {
+		timeProvider: func() time.Time {
 			now = now.Add(time.Second)
 			return now
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewFileTaskStore: %v", err)
+		t.Fatalf("newFileTaskStore: %v", err)
 	}
 
 	unauthCtx := t.Context()

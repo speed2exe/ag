@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,23 +16,17 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-// BuildAgentCards constructs the public and optional authenticated extended
+// buildAgentCards constructs the public and optional authenticated extended
 // AgentCard from server settings, loaded SKILL.md definitions, tools, active
 // transport endpoints, and optional JSON override files.
-func BuildAgentCards(
+func buildAgentCards(
 	s *setting.Settings,
 	skills *skill.Skills,
 	tools []*tool.Tool,
 	httpBaseURL string,
 	grpcTarget string,
-	auth AuthConfig,
+	auth authConfig,
 ) (publicCard *a2a.AgentCard, extendedCard *a2a.AgentCard, err error) {
-	httpBaseURL = strings.TrimRight(strings.TrimSpace(httpBaseURL), "/")
-	if httpBaseURL == "" {
-		httpBaseURL = defaultHTTPURL(s.A2aServerAddr)
-	}
-	grpcTarget = strings.TrimSpace(grpcTarget)
-
 	interfaces := buildInterfaces(httpBaseURL, grpcTarget, s.A2aServerCompatV0)
 	cardSkills := skillsFromLoaded(skills)
 	if len(cardSkills) == 0 {
@@ -53,7 +46,7 @@ func BuildAgentCards(
 		}
 	}
 
-	hasExtended := auth.Enabled() || s.A2aServerExtendedCardPath != ""
+	hasExtended := auth.enabled() || s.A2aServerExtendedCardPath != ""
 
 	publicCard = &a2a.AgentCard{
 		Name:                 s.A2aServerName,
@@ -66,8 +59,8 @@ func BuildAgentCards(
 		DefaultInputModes:    slices.Clone(s.A2aServerInputModes),
 		DefaultOutputModes:   slices.Clone(s.A2aServerOutputModes),
 		Skills:               cardSkills,
-		SecuritySchemes:      auth.SecuritySchemes(),
-		SecurityRequirements: auth.SecurityRequirements(),
+		SecuritySchemes:      auth.securitySchemes(),
+		SecurityRequirements: auth.securityRequirements(),
 		Capabilities: a2a.AgentCapabilities{
 			Streaming:         true,
 			PushNotifications: true,
@@ -75,12 +68,8 @@ func BuildAgentCards(
 		},
 	}
 
-	if s.A2aServerCardPath != "" {
-		override, err := loadCardFile(s.A2aServerCardPath)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to load agent card from %s: %w", s.A2aServerCardPath, err)
-		}
-		mergeCard(publicCard, override)
+	if err := applyCardOverride(publicCard, s.A2aServerCardPath, "agent card"); err != nil {
+		return nil, nil, err
 	}
 
 	if hasExtended {
@@ -89,11 +78,9 @@ func BuildAgentCards(
 			return nil, nil, fmt.Errorf("failed to clone public agent card: %w", err)
 		}
 		if s.A2aServerExtendedCardPath != "" {
-			extOverride, err := loadCardFile(s.A2aServerExtendedCardPath)
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to load extended agent card from %s: %w", s.A2aServerExtendedCardPath, err)
+			if err := applyCardOverride(extCopy, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
+				return nil, nil, err
 			}
-			mergeCard(extCopy, extOverride)
 		} else if len(tools) > 0 {
 			toolNames := make([]string, 0, len(tools))
 			for _, t := range tools {
@@ -113,6 +100,18 @@ func BuildAgentCards(
 	return publicCard, extendedCard, nil
 }
 
+func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
+	if path == "" {
+		return nil
+	}
+	override, err := loadCardFile(path)
+	if err != nil {
+		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
+	}
+	mergeCard(dst, override)
+	return nil
+}
+
 func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.AgentInterface {
 	var ifaces []*a2a.AgentInterface
 	appendSet := func(jsonRPCPath string, version a2a.ProtocolVersion) {
@@ -129,34 +128,6 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 		appendSet(PathV0JSONRPC, a2av0.Version)
 	}
 	return ifaces
-}
-
-func normalizeListenAddr(listenAddr string) (string, bool) {
-	host, port, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		return "", false
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port), true
-}
-
-func defaultHTTPURL(listenAddr string) string {
-	if addr, ok := normalizeListenAddr(listenAddr); ok {
-		return "http://" + addr
-	}
-	if strings.HasPrefix(listenAddr, "http://") || strings.HasPrefix(listenAddr, "https://") {
-		return strings.TrimRight(listenAddr, "/")
-	}
-	return "http://127.0.0.1:8080"
-}
-
-func defaultGRPCURL(listenAddr string) string {
-	if addr, ok := normalizeListenAddr(listenAddr); ok {
-		return addr
-	}
-	return strings.TrimSpace(listenAddr)
 }
 
 func loadCardFile(path string) (*a2a.AgentCard, error) {

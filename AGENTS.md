@@ -45,15 +45,14 @@ go build ./... && go vet ./... && go test -race ./...
   history persistence, and terminal focus tracking (`focus*.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
-- `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
-  `BuildInstructions`, `RemoveOldContexts`) and recursive subagent scoping used
-  by both `cmd/cli` and `cmd/a2a`.
+- `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`)
+  and recursive subagent scoping used by both `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
   - `server.go` — HTTP/gRPC server setup and route constants
-  - `executor.go`, `prompt.go` — `AgentExecutor` bridging A2A tasks to
-    `core.Agent.Run`, plus A2A message formatting
+  - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
+    `core.Agent.Run` (with per-context locking), plus A2A message formatting
   - `task_store.go`, `push_store.go`, `context_store.go`, `store_io.go` —
-    disk-backed stores (`FileTaskStore`, `FilePushConfigStore`, `ContextMapStore`)
+    disk-backed stores (`fileTaskStore`, `filePushConfigStore`, `contextMapStore`)
   - `auth.go`, `card.go`, `input_required.go` — Bearer/API-key auth, Agent Card
     builder, and `a2a_request_input` tool
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),

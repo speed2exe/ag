@@ -42,7 +42,7 @@ func TestFencedCodeBlockEscapesBackticks(t *testing.T) {
 }
 
 func TestRenderTextBulletListNotWrappedAsYAML(t *testing.T) {
-	out, err := RenderText(80, "- first item\n- second item")
+	out, err := renderText(80, "- first item\n- second item")
 	if err != nil {
 		t.Fatalf("RenderText error: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestTrimANSISpace(t *testing.T) {
 
 func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 	var buf syncBuf
-	p := printer.New(t.Context(), &buf)
+	p := printer.New(&buf)
 	ep := NewEventPrinter(p)
 	ep.Print(&models.OutputFnCall{CallId: "1", Name: "compact"})
 	ep.Print(&models.OutputFnCall{CallId: "2", Name: "bash"})

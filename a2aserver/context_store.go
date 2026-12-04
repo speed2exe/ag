@@ -1,7 +1,6 @@
 package a2aserver
 
 import (
-	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -13,33 +12,22 @@ import (
 	"github.com/speed2exe/ag/internal/fileutil"
 )
 
-type contextLock struct {
-	sem  chan struct{}
-	refs int
-}
-
-// ContextMapStore persists the mapping between A2A contextIds and ag store.Store
-// context IDs on disk and provides per-context serialization locks so multi-turn
-// conversations in the same contextId stay consistent across concurrent requests.
-type ContextMapStore struct {
+// contextMapStore persists the mapping between A2A contextIds and ag
+// store.Store context IDs atomically on disk.
+type contextMapStore struct {
 	path string
 
-	mapMu   sync.RWMutex
+	mu      sync.RWMutex
 	mapping map[string]string
-
-	lockMu   sync.Mutex
-	ctxLocks map[string]*contextLock
 }
 
-// NewContextMapStore loads the A2A-to-ag context mapping from path.
-func NewContextMapStore(path string) (*ContextMapStore, error) {
+func newContextMapStore(path string) (*contextMapStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create context map directory: %w", err)
 	}
-	s := &ContextMapStore{
-		path:     path,
-		mapping:  make(map[string]string),
-		ctxLocks: make(map[string]*contextLock),
+	s := &contextMapStore{
+		path:    path,
+		mapping: make(map[string]string),
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -59,54 +47,17 @@ func NewContextMapStore(path string) (*ContextMapStore, error) {
 	return s, nil
 }
 
-// LockContext acquires a per-contextId lock and returns an unlock function.
-// If ctx is cancelled while waiting for the lock, it returns ctx.Err().
-func (s *ContextMapStore) LockContext(ctx context.Context, contextID string) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s.lockMu.Lock()
-	entry := s.ctxLocks[contextID]
-	if entry == nil {
-		entry = &contextLock{sem: make(chan struct{}, 1)}
-		s.ctxLocks[contextID] = entry
-	}
-	entry.refs++
-	s.lockMu.Unlock()
-
-	select {
-	case entry.sem <- struct{}{}:
-		return sync.OnceFunc(func() {
-			<-entry.sem
-			s.releaseContextLock(contextID, entry)
-		}), nil
-	case <-ctx.Done():
-		s.releaseContextLock(contextID, entry)
-		return nil, ctx.Err()
-	}
-}
-
-func (s *ContextMapStore) releaseContextLock(contextID string, entry *contextLock) {
-	s.lockMu.Lock()
-	entry.refs--
-	if entry.refs == 0 && s.ctxLocks[contextID] == entry {
-		delete(s.ctxLocks, contextID)
-	}
-	s.lockMu.Unlock()
-}
-
-// Get returns the latest ag store.Store context ID for the given A2A contextId, or "".
-func (s *ContextMapStore) Get(contextID string) string {
-	s.mapMu.RLock()
-	defer s.mapMu.RUnlock()
+func (s *contextMapStore) get(contextID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.mapping[contextID]
 }
 
-// Set updates and atomically persists the latest ag store.Store context ID for an A2A
+// set updates and atomically persists the latest ag store.Store context ID for an A2A
 // contextId. In-memory state is only updated once disk persistence succeeds.
-func (s *ContextMapStore) Set(contextID, agCtxID string) error {
-	s.mapMu.Lock()
-	defer s.mapMu.Unlock()
+func (s *contextMapStore) set(contextID, agCtxID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	next := maps.Clone(s.mapping)
 	next[contextID] = agCtxID

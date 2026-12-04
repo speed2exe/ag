@@ -3,12 +3,12 @@
 // compatibility endpoints.
 //
 // Files are organized by concern:
-//   - server.go: Server lifecycle, HTTP/gRPC wiring, and route path constants.
-//   - executor.go: AgentExecutor bridging A2A tasks to core.Agent.Run.
+//   - server.go: Server lifecycle, HTTP/gRPC wiring, listener URLs, and route constants.
+//   - executor.go: agentExecutor bridging A2A tasks to core.Agent.Run, plus per-context locking.
 //   - prompt.go: MIME output negotiation and A2A message/part prompt formatting.
 //   - card.go: Public and extended AgentCard construction and merging.
 //   - auth.go: Optional Bearer token and API key authentication interceptor.
-//   - input_required.go: a2a_request_input tool for TASK_STATE_INPUT_REQUIRED.
+//   - input_required.go: a2a_request_input tool and input-required status event builder.
 //   - task_store.go, push_store.go, context_store.go, store_io.go: Disk-backed
 //     atomic JSON stores for tasks, push configs, and A2A-to-ag context maps.
 //

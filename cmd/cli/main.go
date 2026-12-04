@@ -25,7 +25,7 @@ import (
 
 func main() {
 	ctx := context.Background()
-	p := printer.New(ctx, os.Stdout)
+	p := printer.New(os.Stdout)
 	defer p.Flush()
 	if err := mainErr(ctx, p); err != nil {
 		p.Print(printer.ColorRed, err.Error(), "\n", printer.Reset)
