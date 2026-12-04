@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/speed2exe/ag/agentsmd"
@@ -44,6 +45,12 @@ type AgentOptions struct {
 	// SubagentExcludedTools lists tool names available to the parent agent that
 	// must not be delegated to subagents.
 	SubagentExcludedTools []string
+	// RestrictSubagentContexts limits the agent tool's context_id parameter to
+	// contexts in the active turn's lineage (its loaded prior context, subagent
+	// contexts referenced in its loaded history, and subagent contexts created
+	// during the turn) instead of any context in Runtime.Store. Nested subagents
+	// are always restricted regardless of this setting.
+	RestrictSubagentContexts bool
 }
 
 // Runtime bundles initialized agent dependencies shared by CLI and server binaries.
@@ -182,7 +189,7 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 			}
 		}
 	}
-	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver)
+	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
 	if !excluded[models.AgentToolName] {
 		subagentAllowed[models.AgentToolName] = agentTool
 	}
@@ -214,18 +221,63 @@ func (r *Runtime) buildCoreAgent(tools []*tool.Tool, instructions []string) *cor
 	}
 }
 
+type subagentContextStore struct {
+	base       core.ContextStore
+	preloadID  string
+	preloadMsg []models.Message
+	parentCtx  context.Context
+	saved      atomic.Bool
+}
+
+func (s *subagentContextStore) LoadContext(contextId string) ([]models.Message, error) {
+	if s.preloadID != "" && contextId == s.preloadID {
+		return s.preloadMsg, nil
+	}
+	return s.base.LoadContext(contextId)
+}
+
+func (s *subagentContextStore) SaveContext(contextId string, messages []models.Message) error {
+	if err := s.base.SaveContext(contextId, messages); err != nil {
+		return err
+	}
+	s.saved.Store(true)
+	core.AllowTurnContext(s.parentCtx, contextId)
+	return nil
+}
+
 func (r *Runtime) newAgentTool(
 	allowedTools map[string]*tool.Tool,
 	allowedSkills *skill.Skills,
 	observer builtin.TurnObserver,
+	restrictContexts bool,
 ) *tool.Tool {
-	return builtin.Agent(func(ctx context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error) {
+	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*builtin.SubagentTurn, error) {
+		var preloaded []models.Message
+		if contextId != "" {
+			if r.Store == nil {
+				return nil, errors.New("context store is not configured")
+			}
+			// Check session/lineage scope before querying the store so
+			// unauthorized callers cannot probe arbitrary context IDs.
+			if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
+				return nil, fmt.Errorf("context %q not found or not accessible", contextId)
+			}
+			msgs, err := r.Store.LoadContext(contextId)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "previous context") {
+					return nil, fmt.Errorf("context %q not found", contextId)
+				}
+				return nil, fmt.Errorf("failed to load context %q: %w", contextId, err)
+			}
+			preloaded = msgs
+		}
+
 		subTools := make(map[string]*tool.Tool, len(toolNames))
 		hasA2a := false
 		for _, name := range toolNames {
 			subTool, ok := allowedTools[name]
 			if !ok {
-				return "", nil, fmt.Errorf("tool %s not found", name)
+				return nil, fmt.Errorf("tool %s not found", name)
 			}
 			subTools[name] = subTool
 			if strings.HasPrefix(name, a2a.ToolPrefix) {
@@ -235,13 +287,14 @@ func (r *Runtime) newAgentTool(
 
 		subSkills, err := allowedSkills.Subset(skillPaths)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 
 		// Re-scope the agent tool when delegated so nested subagents cannot
-		// escalate beyond their parent's allow-listed tools and skills.
+		// escalate beyond their parent's allow-listed tools, skills, or
+		// conversation lineage.
 		if _, ok := subTools[models.AgentToolName]; ok {
-			subTools[models.AgentToolName] = r.newAgentTool(subTools, subSkills, observer)
+			subTools[models.AgentToolName] = r.newAgentTool(subTools, subSkills, observer, true)
 		}
 
 		instructions := subSkills.BuildInstructions()
@@ -252,8 +305,26 @@ func (r *Runtime) newAgentTool(
 		}
 
 		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
-		ctxID, stream := subAgent.Run(ctx, "", prompt)
-		return ctxID, stream, nil
+		var subStore *subagentContextStore
+		if r.Store != nil {
+			subStore = &subagentContextStore{
+				base:       r.Store,
+				preloadID:  contextId,
+				preloadMsg: preloaded,
+				parentCtx:  ctx,
+			}
+			subAgent.Store = subStore
+		}
+		ctxID, stream := subAgent.Run(ctx, contextId, prompt)
+		return &builtin.SubagentTurn{
+			Events: stream,
+			ContextId: func() string {
+				if subStore != nil && subStore.saved.Load() {
+					return ctxID
+				}
+				return ""
+			},
+		}, nil
 	}, observer)
 }
 

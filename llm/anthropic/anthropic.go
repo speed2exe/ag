@@ -132,7 +132,7 @@ func (c *Client) GenerateStream(
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
-	anthropicMsgs := toAnthropicMessagesWithThoughts(messages, &c.thoughts)
+	anthropicMsgs := toAnthropicMessagesWithOptions(messages, &c.thoughts, len(tools) > 0)
 	if len(anthropicMsgs) == 0 {
 		return provider.ErrorStream(errors.New("no non-empty messages to send to Anthropic API"))
 	}
@@ -352,10 +352,14 @@ func newToolResultBlock(callID, result string) anthropic.ContentBlockParamUnion 
 }
 
 func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
-	return toAnthropicMessagesWithThoughts(messages, nil)
+	return toAnthropicMessagesWithOptions(messages, nil, true)
 }
 
 func toAnthropicMessagesWithThoughts(messages []models.Message, thoughts *thoughtCache) []anthropic.MessageParam {
+	return toAnthropicMessagesWithOptions(messages, thoughts, true)
+}
+
+func toAnthropicMessagesWithOptions(messages []models.Message, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
 		RequireLeadingUser: true,
@@ -373,6 +377,30 @@ func toAnthropicMessagesWithThoughts(messages []models.Message, thoughts *though
 		},
 		ToolCalls: func(items []*models.ToolCall) {
 			if len(res) == 0 {
+				return
+			}
+			if !allowToolBlocks {
+				// Anthropic rejects tool_use/tool_result blocks when no tools
+				// are declared on the request (e.g. a tool-less subagent
+				// continuing a history that previously called tools). Flatten
+				// prior tool turns into plain text blocks while preserving role
+				// alternation.
+				useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+				resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+				for _, tc := range items {
+					useBlocks = append(useBlocks, anthropic.NewTextBlock(
+						fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
+					))
+					resultText := tc.Result
+					if resultText == "" {
+						resultText = "(empty)"
+					}
+					resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
+						fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, resultText),
+					))
+				}
+				res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
+				res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
 				return
 			}
 			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))

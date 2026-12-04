@@ -145,7 +145,9 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 			return
 		}
 		ep.FinishCurrentOutput()
-		o.p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
+		if ctxID != "" {
+			o.p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s\n", ctxID), printer.Reset)
+		}
 		o.p.UnIndent()
 		if idx := slices.Index(o.stack[1:], ep); idx >= 0 {
 			o.stack = slices.Delete(o.stack, idx+1, idx+2)

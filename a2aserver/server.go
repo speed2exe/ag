@@ -101,9 +101,10 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 
 	agent := rt.NewAgent(app.AgentOptions{
-		ExtraTools:            []*tool.Tool{requestInputTool()},
-		SubagentExcludedTools: []string{requestInputToolName},
-		ExtraInstructions:     []string{a2aSystemInstruction},
+		ExtraTools:               []*tool.Tool{requestInputTool()},
+		SubagentExcludedTools:    []string{requestInputToolName},
+		ExtraInstructions:        []string{a2aSystemInstruction},
+		RestrictSubagentContexts: true,
 	})
 	publicCard, extendedCard, err := buildAgentCards(s, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {

@@ -6,9 +6,11 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json/v2"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/speed2exe/ag/llm"
@@ -55,9 +57,82 @@ func appendMessage(messages []models.Message, msg models.Message) []models.Messa
 // messages is the active context sent to the LLM, recorded is the delta (or
 // post-compaction snapshot) persisted to ContextStore, and compactReq captures
 // on-demand compaction requests from the compact tool.
+type turnContextScopeKey struct{}
+
+type turnContextScope struct {
+	mu      sync.RWMutex
+	allowed map[string]struct{}
+}
+
+func newTurnContextScope() *turnContextScope {
+	return &turnContextScope{allowed: make(map[string]struct{})}
+}
+
+func (s *turnContextScope) allow(contextId string) {
+	if s == nil || contextId == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowed[contextId] = struct{}{}
+}
+
+func (s *turnContextScope) isAllowed(contextId string) bool {
+	if s == nil || contextId == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.allowed[contextId]
+	return ok
+}
+
+// AllowTurnContext authorizes contextId for continuation within the active
+// Agent.Run turn bound to ctx (for example, after a subagent persists a new
+// context). It is a no-op if ctx is not associated with an active turn.
+func AllowTurnContext(ctx context.Context, contextId string) {
+	scope, ok := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
+	if !ok || scope == nil {
+		return
+	}
+	scope.allow(contextId)
+}
+
+// IsTurnContextAllowed reports whether contextId is authorized within the
+// active Agent.Run turn bound to ctx (its loaded prior context, subagent
+// contexts referenced in its loaded history, or contexts added via
+// AllowTurnContext).
+func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
+	scope, ok := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
+	if !ok || scope == nil {
+		return false
+	}
+	return scope.isAllowed(contextId)
+}
+
+func allowSubagentContextsFromMessages(scope *turnContextScope, messages []models.Message) {
+	for _, msg := range messages {
+		tcs, ok := msg.(*models.ToolCalls)
+		if !ok || tcs == nil {
+			continue
+		}
+		for _, tc := range tcs.Items {
+			if tc == nil || tc.Name != models.AgentToolName {
+				continue
+			}
+			var out models.AgentOutput
+			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && out.ContextId != "" {
+				scope.allow(out.ContextId)
+			}
+		}
+	}
+}
+
 type turnRunner struct {
 	agent      *Agent
 	events     chan<- models.Event
+	priorCtxId string
+	ctxScope   *turnContextScope
 	messages   []models.Message
 	recorded   []models.Message
 	compactReq compactRequest
@@ -104,6 +179,9 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
 		return
 	}
+	r.priorCtxId = ctxId
+	r.ctxScope.allow(ctxId)
+	allowSubagentContextsFromMessages(r.ctxScope, messages)
 	r.messages = dropLeadingNonUserMessages(messages)
 	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
 }
@@ -131,7 +209,7 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 	go func() {
 		defer close(events)
 
-		runner := &turnRunner{agent: a, events: events}
+		runner := &turnRunner{agent: a, events: events, ctxScope: newTurnContextScope()}
 		runner.loadHistory(ctx, ctxId)
 		if a.Store != nil {
 			defer runner.saveHistory(ctx, newCtxId)
@@ -158,6 +236,7 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 // produces a turn with no tool calls or ctx is cancelled.
 func (r *turnRunner) runToolLoop(ctx context.Context) {
 	ctx = context.WithValue(ctx, compactRequestKey{}, &r.compactReq)
+	ctx = context.WithValue(ctx, turnContextScopeKey{}, r.ctxScope)
 
 	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
 	for _, t := range r.agent.Tools {
@@ -183,7 +262,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 
 		step++
-		callMessages := appendStepReminder(r.messages, step, maxSteps, lastInputTokens, time.Now())
+		callMessages := appendStepReminder(r.messages, r.priorCtxId, step, maxSteps, lastInputTokens, time.Now())
 		var collector stepCollector
 		for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
 			if !r.emit(ctx, ev) {
@@ -224,11 +303,12 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 
 // appendStepReminder returns a copy of messages with an ephemeral
 // SystemReminder appended at the tail so the agent knows the current date/time,
-// approximate context size, step, and checkpoint budget without mutating the
-// cached prompt prefix or persisted conversation history.
-func appendStepReminder(messages []models.Message, step, maxSteps, contextTokens int, now time.Time) []models.Message {
+// prior context ID (when continuing a stored conversation), approximate context
+// size, step, and checkpoint budget without mutating the cached prompt prefix
+// or persisted conversation history.
+func appendStepReminder(messages []models.Message, priorCtxId string, step, maxSteps, contextTokens int, now time.Time) []models.Message {
 	return appendMessage(messages, &models.SystemReminder{
-		Text: formatStepReminder(step, maxSteps, contextTokens, now),
+		Text: formatStepReminder(priorCtxId, step, maxSteps, contextTokens, now),
 	})
 }
 
@@ -245,10 +325,13 @@ func formatTokenCount(tokens int) string {
 	return fmt.Sprintf("%d", tokens)
 }
 
-func formatStepReminder(step, maxSteps, contextTokens int, now time.Time) string {
-	parts := make([]string, 0, 3)
+func formatStepReminder(priorCtxId string, step, maxSteps, contextTokens int, now time.Time) string {
+	parts := make([]string, 0, 4)
 	if !now.IsZero() {
 		parts = append(parts, "Now: "+now.Format(stepReminderTimeLayout))
+	}
+	if priorCtxId != "" {
+		parts = append(parts, "Prior context ID: "+priorCtxId)
 	}
 	if contextTokens > 0 {
 		parts = append(parts, fmt.Sprintf("Context: ~%s tokens", formatTokenCount(contextTokens)))

@@ -265,3 +265,51 @@ func TestGenerateStreamSSE(t *testing.T) {
 		t.Fatalf("expected cached thinking block for call_1, got ok=%v blocks=%+v", ok, cached)
 	}
 }
+
+func TestToAnthropicMessagesFlattensToolCallsWhenNoToolsDeclared(t *testing.T) {
+	history := []models.Message{
+		&models.UserPrompt{Text: "check repo"},
+		&models.AgentResponse{Text: "running bash"},
+		&models.ToolCalls{Items: []*models.ToolCall{
+			{CallId: "c1", Name: "bash", Args: `{"command":"ls"}`, Result: "main.go"},
+			{CallId: "c2", Name: "bash", Args: "", Result: ""},
+		}},
+		&models.AgentResponse{Text: "saw main.go"},
+		&models.UserPrompt{Text: "summarize without tools"},
+	}
+
+	msgs := toAnthropicMessagesWithOptions(history, nil, false)
+	// Expect alternating user / assistant / user / assistant / user with no tool_use or tool_result blocks.
+	if len(msgs) != 5 {
+		t.Fatalf("len(msgs) = %d, want 5", len(msgs))
+	}
+	for i, msg := range msgs {
+		wantRole := anthropic.MessageParamRoleUser
+		if i%2 == 1 {
+			wantRole = anthropic.MessageParamRoleAssistant
+		}
+		if msg.Role != wantRole {
+			t.Fatalf("msgs[%d].Role = %q, want %q", i, msg.Role, wantRole)
+		}
+		for j, blk := range msg.Content {
+			if blk.OfToolUse != nil || blk.OfToolResult != nil {
+				t.Fatalf("msgs[%d].Content[%d] unexpectedly contains tool block when tools are absent", i, j)
+			}
+			if blk.OfText == nil || blk.OfText.Text == "" {
+				t.Fatalf("msgs[%d].Content[%d] expected non-empty text block", i, j)
+			}
+		}
+	}
+	if !strings.Contains(msgs[1].Content[1].OfText.Text, `[Tool call: bash({"command":"ls"})]`) {
+		t.Fatalf("unexpected flattened tool call text: %q", msgs[1].Content[1].OfText.Text)
+	}
+	if !strings.Contains(msgs[2].Content[0].OfText.Text, "main.go") {
+		t.Fatalf("unexpected flattened tool result text: %q", msgs[2].Content[0].OfText.Text)
+	}
+	if !strings.Contains(msgs[2].Content[1].OfText.Text, "(empty)") {
+		t.Fatalf("expected (empty) placeholder for empty tool result, got %q", msgs[2].Content[1].OfText.Text)
+	}
+	if !canEnableThinking(msgs) {
+		t.Fatal("expected canEnableThinking=true when tool calls are flattened to text")
+	}
+}

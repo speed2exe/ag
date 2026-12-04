@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 	"strings"
@@ -76,6 +77,7 @@ func TestFormatStepReminder(t *testing.T) {
 	fixedNow := time.Date(2026, time.December, 3, 4, 55, 0, 0, time.UTC)
 	tests := []struct {
 		name           string
+		priorCtxId     string
 		step, maxSteps int
 		contextTokens  int
 		now            time.Time
@@ -97,6 +99,26 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 0,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Agent loop step 1/32.</system-reminder>",
+			wantCompact:   false,
+		},
+		{
+			name:          "with prior context ID and time",
+			priorCtxId:    "ctx-prior-1",
+			step:          1,
+			maxSteps:      32,
+			contextTokens: 0,
+			now:           fixedNow,
+			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Prior context ID: ctx-prior-1 | Agent loop step 1/32.</system-reminder>",
+			wantCompact:   false,
+		},
+		{
+			name:          "with prior context ID and token count",
+			priorCtxId:    "ctx-prior-2",
+			step:          2,
+			maxSteps:      32,
+			contextTokens: 1500,
+			now:           fixedNow,
+			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Prior context ID: ctx-prior-2 | Context: ~1.5k tokens | Agent loop step 2/32.</system-reminder>",
 			wantCompact:   false,
 		},
 		{
@@ -148,9 +170,9 @@ func TestFormatStepReminder(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatStepReminder(tc.step, tc.maxSteps, tc.contextTokens, tc.now)
+			got := formatStepReminder(tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now)
 			if got != tc.want {
-				t.Fatalf("formatStepReminder(%d, %d, %d, %v) = %q, want %q", tc.step, tc.maxSteps, tc.contextTokens, tc.now, got, tc.want)
+				t.Fatalf("formatStepReminder(%q, %d, %d, %d, %v) = %q, want %q", tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now, got, tc.want)
 			}
 			if strings.Contains(got, "%!(") {
 				t.Fatalf("unexpected fmt formatting error in %q", got)
@@ -159,6 +181,56 @@ func TestFormatStepReminder(t *testing.T) {
 				t.Fatalf("compact mention mismatch in %q (want %v)", got, tc.wantCompact)
 			}
 		})
+	}
+}
+
+func TestAgentRunStepReminderPriorContextID(t *testing.T) {
+	store := &memStore{}
+	model := &fakeModel{
+		callEvents: [][]models.Event{
+			{&models.OutputText{Text: "first"}},
+			{&models.OutputText{Text: "second"}},
+			{&models.OutputText{Text: "missing"}},
+		},
+	}
+	agent := &Agent{
+		Model: model,
+		Store: store,
+	}
+
+	drain := func(ch <-chan models.Event) {
+		for range ch {
+		}
+	}
+	lastReminder := func(callIdx int) string {
+		msgs := model.calls[callIdx].messages
+		rem, ok := msgs[len(msgs)-1].(*models.SystemReminder)
+		if !ok {
+			t.Fatalf("call %d last message = %T, want *models.SystemReminder", callIdx, msgs[len(msgs)-1])
+		}
+		return rem.Text
+	}
+
+	// 1. Fresh turn: no prior context ID.
+	firstCtxID, stream := agent.Run(t.Context(), "", "turn 1")
+	drain(stream)
+	if rem := lastReminder(0); strings.Contains(rem, "Prior context ID:") {
+		t.Fatalf("fresh turn reminder unexpectedly contained prior context ID: %q", rem)
+	}
+
+	// 2. Continuing from saved firstCtxID: reminder exposes Prior context ID.
+	_, stream = agent.Run(t.Context(), firstCtxID, "turn 2")
+	drain(stream)
+	wantPart := "Prior context ID: " + firstCtxID
+	if rem := lastReminder(1); !strings.Contains(rem, wantPart) {
+		t.Fatalf("continuing turn reminder = %q, want substring %q", rem, wantPart)
+	}
+
+	// 3. Continuing from unknown context ID: LoadContext fails, so reminder omits it.
+	_, stream = agent.Run(t.Context(), "does-not-exist", "turn 3")
+	drain(stream)
+	if rem := lastReminder(2); strings.Contains(rem, "Prior context ID:") {
+		t.Fatalf("failed-load turn reminder unexpectedly contained prior context ID: %q", rem)
 	}
 }
 
@@ -569,4 +641,65 @@ func TestMaybeSummarizeBeforeUserPromptTrailingMessageRetention(t *testing.T) {
 			t.Fatalf("len(runner.recorded) = %d, want 1 (summary only)", len(runner.recorded))
 		}
 	})
+}
+
+func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
+	subOut, err := json.Marshal(models.AgentOutput{ContextId: "sub-from-prev-turn", LastResponseText: "done"})
+	if err != nil {
+		t.Fatalf("marshal AgentOutput: %v", err)
+	}
+	store := &memStore{
+		contexts: map[string][]models.Message{
+			"prior-1": {
+				&models.UserPrompt{Text: "turn 1"},
+				&models.ToolCalls{Items: []*models.ToolCall{
+					{CallId: "c1", Name: models.AgentToolName, Args: `{"prompt":"sub"}`, Result: string(subOut)},
+				}},
+				&models.AgentResponse{Text: "ok"},
+			},
+			"unrelated": {
+				&models.UserPrompt{Text: "secret"},
+			},
+		},
+	}
+
+	var checks struct {
+		priorAllowed     bool
+		subPrevAllowed   bool
+		unrelatedAllowed bool
+		mintedAllowed    bool
+	}
+	probeTool := &tool.Tool{
+		Name: "probe",
+		Call: func(ctx context.Context, _ []byte) ([]byte, error) {
+			checks.priorAllowed = IsTurnContextAllowed(ctx, "prior-1")
+			checks.subPrevAllowed = IsTurnContextAllowed(ctx, "sub-from-prev-turn")
+			checks.unrelatedAllowed = IsTurnContextAllowed(ctx, "unrelated")
+			AllowTurnContext(ctx, "minted-this-turn")
+			checks.mintedAllowed = IsTurnContextAllowed(ctx, "minted-this-turn")
+			return []byte("ok"), nil
+		},
+	}
+
+	model := &fakeModel{
+		callEvents: [][]models.Event{
+			{&models.OutputFnCall{CallId: "p1", Name: "probe"}},
+			{&models.OutputText{Text: "done"}},
+		},
+	}
+	agent := &Agent{
+		Model: model,
+		Store: store,
+		Tools: []*tool.Tool{probeTool},
+	}
+	_, stream := agent.Run(t.Context(), "prior-1", "turn 2")
+	for range stream {
+	}
+
+	if !checks.priorAllowed || !checks.subPrevAllowed || !checks.mintedAllowed || checks.unrelatedAllowed {
+		t.Fatalf("unexpected scope checks: %+v", checks)
+	}
+	if IsTurnContextAllowed(t.Context(), "prior-1") {
+		t.Fatal("expected bare context without active turn not to allow any context")
+	}
 }

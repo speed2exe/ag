@@ -113,7 +113,7 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	var observedEvents int
 	var observedCtxID string
 	agentTool := Agent(
-		func(_ context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error) {
+		func(_ context.Context, _ string, toolNames, skillPaths []string, prompt string) (*SubagentTurn, error) {
 			ch := make(chan models.Event, 5)
 			ch <- &models.OutputText{Text: "first"}
 			ch <- &models.ToolCalls{Items: []*models.ToolCall{
@@ -123,7 +123,10 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 			ch <- &models.OutputText{Text: "final "}
 			ch <- &models.OutputText{Text: "answer"}
 			close(ch)
-			return "ctx-123", ch, nil
+			return &SubagentTurn{
+				Events:    ch,
+				ContextId: func() string { return "ctx-123" },
+			}, nil
 		},
 		func() (func(models.Event), func(string)) {
 			return func(models.Event) { observedEvents++ }, func(ctxID string) { observedCtxID = ctxID }
@@ -138,6 +141,9 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	var out models.AgentOutput
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("unmarshal output: %v", err)
+	}
+	if out.ContextId != "ctx-123" {
+		t.Fatalf("ContextId = %q, want %q", out.ContextId, "ctx-123")
 	}
 	if out.LastResponseText != "final answer" {
 		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
@@ -254,14 +260,17 @@ func TestLuaSandboxDAGInt64AndCoroutineCancel(t *testing.T) {
 }
 
 func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
-	agentTool := Agent(func(ctx context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error) {
+	agentTool := Agent(func(ctx context.Context, _ string, toolNames, skillPaths []string, prompt string) (*SubagentTurn, error) {
 		ch := make(chan models.Event, 8)
 		ch <- &models.Log{Text: "Compacting...", Kind: models.LogSummaryStart}
 		ch <- &models.OutputText{Text: "internal summary text"}
 		ch <- &models.Log{Text: "Done", Kind: models.LogSummaryEnd}
 		ch <- &models.OutputText{Text: "final answer"}
 		close(ch)
-		return "ctx-sum", ch, nil
+		return &SubagentTurn{
+			Events:    ch,
+			ContextId: func() string { return "ctx-sum" },
+		}, nil
 	}, nil)
 
 	args, _ := json.Marshal(models.AgentInput{Prompts: "work"})
@@ -454,4 +463,97 @@ func TestLuaSandboxHardeningAndCumulativeBytes(t *testing.T) {
 			t.Fatalf("unexpected error messages: %#v", m)
 		}
 	})
+}
+
+func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
+	var gotCtxIDs []string
+	agentTool := Agent(func(_ context.Context, contextId string, _, _ []string, _ string) (*SubagentTurn, error) {
+		gotCtxIDs = append(gotCtxIDs, contextId)
+		id := fmt.Sprintf("ctx-%d", len(gotCtxIDs))
+		ch := make(chan models.Event, 1)
+		ch <- &models.OutputText{Text: "ok"}
+		close(ch)
+		return &SubagentTurn{
+			Events:    ch,
+			ContextId: func() string { return id },
+		}, nil
+	}, nil)
+
+	// Verify context_id is present in schema properties and not required.
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+		Required   []string                  `json:"required"`
+	}
+	if err := json.Unmarshal(agentTool.InputSchema, &schema); err != nil {
+		t.Fatalf("unmarshal InputSchema: %v", err)
+	}
+	if _, ok := schema.Properties["context_id"]; !ok {
+		t.Fatalf("expected context_id property in schema: %s", string(agentTool.InputSchema))
+	}
+	for _, req := range schema.Required {
+		if req == "context_id" {
+			t.Fatalf("expected context_id to be optional, required = %v", schema.Required)
+		}
+	}
+
+	// Call without context_id.
+	args1, _ := json.Marshal(models.AgentInput{Prompts: "first"})
+	raw1, err := agentTool.Call(t.Context(), args1)
+	if err != nil {
+		t.Fatalf("first call failed: %v", err)
+	}
+	var out1 models.AgentOutput
+	if err := json.Unmarshal(raw1, &out1); err != nil {
+		t.Fatalf("unmarshal out1: %v", err)
+	}
+	if out1.ContextId != "ctx-1" {
+		t.Fatalf("out1.ContextId = %q, want %q", out1.ContextId, "ctx-1")
+	}
+
+	// Call with context_id (including surrounding whitespace).
+	args2, _ := json.Marshal(models.AgentInput{ContextId: "  ctx-1  ", Prompts: "follow up"})
+	raw2, err := agentTool.Call(t.Context(), args2)
+	if err != nil {
+		t.Fatalf("second call failed: %v", err)
+	}
+	var out2 models.AgentOutput
+	if err := json.Unmarshal(raw2, &out2); err != nil {
+		t.Fatalf("unmarshal out2: %v", err)
+	}
+	if out2.ContextId != "ctx-2" {
+		t.Fatalf("out2.ContextId = %q, want %q", out2.ContextId, "ctx-2")
+	}
+	if len(gotCtxIDs) != 2 || gotCtxIDs[0] != "" || gotCtxIDs[1] != "ctx-1" {
+		t.Fatalf("runner saw context IDs %q, want [\"\" \"ctx-1\"]", gotCtxIDs)
+	}
+}
+
+func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
+	var observedCtxID = "sentinel"
+	agentTool := Agent(
+		func(_ context.Context, _ string, _, _ []string, _ string) (*SubagentTurn, error) {
+			ch := make(chan models.Event, 1)
+			ch <- &models.OutputText{Text: "ok"}
+			close(ch)
+			return &SubagentTurn{
+				Events:    ch,
+				ContextId: func() string { return "" },
+			}, nil
+		},
+		func() (func(models.Event), func(string)) {
+			return func(models.Event) {}, func(ctxID string) { observedCtxID = ctxID }
+		},
+	)
+
+	args, _ := json.Marshal(models.AgentInput{Prompts: "hi"})
+	raw, err := agentTool.Call(t.Context(), args)
+	if err != nil {
+		t.Fatalf("agent call failed: %v", err)
+	}
+	if strings.Contains(string(raw), `"context_id"`) {
+		t.Fatalf("expected context_id to be omitted when unpersisted, got %s", string(raw))
+	}
+	if observedCtxID != "" {
+		t.Fatalf("observer ctxID = %q, want empty", observedCtxID)
+	}
 }

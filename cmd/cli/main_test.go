@@ -251,3 +251,20 @@ func TestResolveInitialContextId(t *testing.T) {
 		t.Fatalf("got %q, want empty string", got)
 	}
 }
+
+func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
+	var buf safeBuffer
+	p := printer.New(&buf)
+	rootEP := render.NewEventPrinter(p)
+	obs := newSubagentObserver(p, rootEP)
+
+	endTurn := obs.beginTurn()
+	_, onDone := obs.Observe()
+	onDone("")
+	endTurn()
+	p.Flush()
+
+	if strings.Contains(buf.String(), "--context-id") {
+		t.Fatalf("expected empty ctxID not to print --context-id banner, got %q", buf.String())
+	}
+}

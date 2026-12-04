@@ -13,9 +13,17 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
+// SubagentTurn represents an active subagent invocation. Events streams the
+// turn's events until completion, after which ContextId (when non-nil) returns
+// the persisted context ID (or "" if the context was not persisted).
+type SubagentTurn struct {
+	Events    <-chan models.Event
+	ContextId func() string
+}
+
 // SubagentRunner launches an isolated subagent turn scoped to the requested
-// tool names and skill paths, returning the new context ID and event stream.
-type SubagentRunner func(ctx context.Context, toolNames, skillPaths []string, prompt string) (string, <-chan models.Event, error)
+// tool names and skill paths, optionally continuing from contextId.
+type SubagentRunner func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*SubagentTurn, error)
 
 // TurnObserver optionally observes a subagent turn's streaming events
 // (for example, to render indented terminal output in CLI mode).
@@ -25,7 +33,7 @@ type TurnObserver func() (onEvent func(models.Event), onDone func(ctxID string))
 func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 	return tool.NewJSONTool(
 		models.AgentToolName,
-		"Delegate task to an subagent that DOES NOT have context of the parent agent, and can only use the tools and skills provided.",
+		"Delegate task to a subagent that DOES NOT have context of the parent agent, and can only use the tools and skills provided. Optionally pass context_id to continue an existing conversation (for example, from a previous agent call).",
 		func(ctx context.Context, input *models.AgentInput) (*models.AgentOutput, error) {
 			if run == nil {
 				return nil, errors.New("subagent runner is not configured")
@@ -33,11 +41,12 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			nextCtxId, eventStream, err := run(ctx, input.ToolNames, input.SkillPaths, input.Prompts)
+			contextId := strings.TrimSpace(input.ContextId)
+			turn, err := run(ctx, contextId, input.ToolNames, input.SkillPaths, input.Prompts)
 			if err != nil {
 				return nil, err
 			}
-			if eventStream == nil {
+			if turn == nil || turn.Events == nil {
 				return nil, errors.New("subagent runner returned nil event stream")
 			}
 			if err := ctx.Err(); err != nil {
@@ -45,14 +54,15 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			}
 
 			var (
-				onEvent func(models.Event)
-				onDone  func(string)
+				onEvent        func(models.Event)
+				onDone         func(string)
+				persistedCtxId string
 			)
 			if observe != nil {
 				onEvent, onDone = observe()
 			}
 			if onDone != nil {
-				defer onDone(nextCtxId)
+				defer func() { onDone(persistedCtxId) }()
 			}
 
 			var (
@@ -62,7 +72,7 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 				lastErr   *models.OutputErr
 				inSummary bool
 			)
-			for event := range eventStream {
+			for event := range turn.Events {
 				if onEvent != nil {
 					onEvent(event)
 				}
@@ -105,6 +115,9 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 					lastErr = e
 				}
 			}
+			if turn.ContextId != nil {
+				persistedCtxId = turn.ContextId()
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -113,6 +126,7 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			}
 
 			out := &models.AgentOutput{
+				ContextId:                  persistedCtxId,
 				TotalInputTokens:           tokens.InputTokens,
 				TotalInputTokensCached:     tokens.InputTokensCached,
 				TotalOutputTokens:          tokens.OutputTokens,
