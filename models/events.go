@@ -5,38 +5,49 @@ package models
 type Event interface{ isEvent() }
 
 // OutputText is an incremental chunk of assistant response text.
-type OutputText struct{ Text string }
+type OutputText struct {
+	Text string `json:"Text"`
+}
 
 func (*OutputText) isEvent() {}
 
 // OutputReasoning is an incremental chunk of model reasoning/thinking text.
-type OutputReasoning struct{ Reasoning string }
+type OutputReasoning struct {
+	Reasoning string `json:"Reasoning"`
+}
 
 func (*OutputReasoning) isEvent() {}
 
 // OutputFnCall announces the start of a tool call with its call ID and name.
-type OutputFnCall struct{ CallId, Name string }
+type OutputFnCall struct {
+	CallId string `json:"CallId"`
+	Name   string `json:"Name"`
+}
 
 func (*OutputFnCall) isEvent() {}
 
 // OutputFnArgs is an incremental JSON argument chunk for the active tool call.
-type OutputFnArgs struct{ Args string }
+type OutputFnArgs struct {
+	Args string `json:"Args"`
+}
 
 func (*OutputFnArgs) isEvent() {}
 
 // OutputErr reports an error from the LLM stream or runtime. It also implements
 // Message so stream errors are preserved in conversation history.
-type OutputErr struct{ Err string }
+type OutputErr struct {
+	Err string `json:"Err"`
+}
 
 func (*OutputErr) isEvent()   {}
 func (*OutputErr) isMessage() {}
 
 // TokenUsage reports token consumption for a single model generation call.
 type TokenUsage struct {
-	InputTokens           int
-	InputTokensCached     int
-	OutputTokens          int
-	OutputTokensReasoning int
+	InputTokens           int `json:"InputTokens"`
+	InputTokensCached     int `json:"InputTokensCached"`
+	OutputTokens          int `json:"OutputTokens"`
+	OutputTokensReasoning int `json:"OutputTokensReasoning"`
 }
 
 func (*TokenUsage) isEvent() {}
@@ -63,8 +74,8 @@ const (
 
 // Log carries a status, warning, or progress message (e.g. summarization start/finish).
 type Log struct {
-	Text string
-	Kind LogKind
+	Text string  `json:"Text"`
+	Kind LogKind `json:"Kind"`
 }
 
 func (*Log) isEvent() {}

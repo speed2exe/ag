@@ -170,7 +170,7 @@ func TestFormatStepReminder(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatStepReminder(tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now)
+			got := formatStepReminder(tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now, true)
 			if got != tc.want {
 				t.Fatalf("formatStepReminder(%q, %d, %d, %d, %v) = %q, want %q", tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now, got, tc.want)
 			}
@@ -449,7 +449,8 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 			messages:   history,
 			compactReq: compactRequest{requested: true},
 		}
-		compacted, ok := runner.maybeCompactMessages(t.Context(), 1)
+		outcome, ok := runner.maybeCompactMessages(t.Context(), 1, runner.agent.MaxStepsAfterUserPrompt)
+		compacted := outcome == compactSucceeded
 		if !ok || !compacted {
 			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
 		}
@@ -477,7 +478,8 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 			events:   events,
 			messages: history,
 		}
-		compacted, ok := runner.maybeCompactMessages(t.Context(), 5)
+		outcome, ok := runner.maybeCompactMessages(t.Context(), 5, runner.agent.MaxStepsAfterUserPrompt)
+		compacted := outcome == compactSucceeded
 		if !ok || !compacted {
 			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
 		}
@@ -701,5 +703,13 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 	}
 	if IsTurnContextAllowed(t.Context(), "prior-1") {
 		t.Fatal("expected bare context without active turn not to allow any context")
+	}
+}
+
+func TestFormatStepStatusOmitsCompactWithoutTool(t *testing.T) {
+	got := formatStepStatus(31, 32, false)
+	want := "Agent loop step 31/32."
+	if got != want {
+		t.Fatalf("formatStepStatus(31, 32, false) = %q, want %q", got, want)
 	}
 }

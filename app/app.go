@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/speed2exe/ag/agentsmd"
@@ -72,13 +71,21 @@ type Runtime struct {
 // MCP clients, and system instructions, returning a ready Runtime.
 func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runtime, error) {
 	var (
-		ok      bool
-		ownsLog bool
-		st      *store.Store
+		ok         bool
+		ownsLog    bool
+		st         *store.Store
+		a2aClients *a2a.Clients
+		mcpClients *mcp.Clients
 	)
 	defer func() {
 		if ok {
 			return
+		}
+		if a2aClients != nil {
+			a2aClients.Close()
+		}
+		if mcpClients != nil {
+			mcpClients.Close()
 		}
 		if st != nil {
 			_ = st.Close()
@@ -106,27 +113,20 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
-	var logFn func(string)
-	if opts.Log != nil {
-		var logMu sync.Mutex
-		origLog := opts.Log
-		logFn = func(msg string) {
-			logMu.Lock()
-			defer logMu.Unlock()
-			origLog(msg)
-		}
-	}
+	logFn := synchronizedLogger(opts.Log)
 
 	var (
-		skills     *skill.Skills
-		a2aClients *a2a.Clients
-		mcpClients *mcp.Clients
-		initWg     sync.WaitGroup
+		skills *skill.Skills
+		initWg sync.WaitGroup
 	)
 	initWg.Go(func() { skills = skill.New(logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
 	initWg.Go(func() { a2aClients = a2a.New(ctx, logFn, settings.A2aUrls) })
 	initWg.Go(func() { mcpClients = mcp.New(ctx, logFn, settings.McpConfPaths) })
 	initWg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	rt := &Runtime{
 		Settings:     settings,
@@ -145,6 +145,18 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 
 	ok = true
 	return rt, nil
+}
+
+func synchronizedLogger(fn func(string)) func(string) {
+	if fn == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	return func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn(msg)
+	}
 }
 
 // NewAgent builds a core.Agent wired with built-in, MCP, A2A, and any extra
@@ -167,7 +179,7 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	addTools([]*tool.Tool{
 		builtin.Bash(),
 		builtin.Lua(),
-		builtin.Compact(),
+		builtin.Compact(core.RequestCompact),
 	})
 	addTools(r.McpClients.Tools())
 	addTools(r.A2aClients.Tools())
@@ -175,22 +187,10 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	if _, exists := toolsByName[models.AgentToolName]; exists {
 		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
 	}
-	subagentAllowed := toolsByName
-	var excluded map[string]bool
-	if len(opts.SubagentExcludedTools) > 0 {
-		subagentAllowed = make(map[string]*tool.Tool, len(toolsByName))
-		excluded = make(map[string]bool, len(opts.SubagentExcludedTools))
-		for _, name := range opts.SubagentExcludedTools {
-			excluded[name] = true
-		}
-		for name, t := range toolsByName {
-			if !excluded[name] {
-				subagentAllowed[name] = t
-			}
-		}
-	}
+
+	subagentAllowed, agentExcluded := filterSubagentTools(toolsByName, opts.SubagentExcludedTools)
 	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
-	if !excluded[models.AgentToolName] {
+	if !agentExcluded {
 		subagentAllowed[models.AgentToolName] = agentTool
 	}
 	toolsByName[models.AgentToolName] = agentTool
@@ -219,113 +219,6 @@ func (r *Runtime) buildCoreAgent(tools []*tool.Tool, instructions []string) *cor
 		MaxMessagesBeforeUserPrompt: maxMsgs,
 		MaxStepsAfterUserPrompt:     maxSteps,
 	}
-}
-
-type subagentContextStore struct {
-	base       core.ContextStore
-	preloadID  string
-	preloadMsg []models.Message
-	parentCtx  context.Context
-	saved      atomic.Bool
-}
-
-func (s *subagentContextStore) LoadContext(contextId string) ([]models.Message, error) {
-	if s.preloadID != "" && contextId == s.preloadID {
-		return s.preloadMsg, nil
-	}
-	return s.base.LoadContext(contextId)
-}
-
-func (s *subagentContextStore) SaveContext(contextId string, messages []models.Message) error {
-	if err := s.base.SaveContext(contextId, messages); err != nil {
-		return err
-	}
-	s.saved.Store(true)
-	core.AllowTurnContext(s.parentCtx, contextId)
-	return nil
-}
-
-func (r *Runtime) newAgentTool(
-	allowedTools map[string]*tool.Tool,
-	allowedSkills *skill.Skills,
-	observer builtin.TurnObserver,
-	restrictContexts bool,
-) *tool.Tool {
-	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*builtin.SubagentTurn, error) {
-		var preloaded []models.Message
-		if contextId != "" {
-			if r.Store == nil {
-				return nil, errors.New("context store is not configured")
-			}
-			// Check session/lineage scope before querying the store so
-			// unauthorized callers cannot probe arbitrary context IDs.
-			if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
-				return nil, fmt.Errorf("context %q not found or not accessible", contextId)
-			}
-			msgs, err := r.Store.LoadContext(contextId)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "previous context") {
-					return nil, fmt.Errorf("context %q not found", contextId)
-				}
-				return nil, fmt.Errorf("failed to load context %q: %w", contextId, err)
-			}
-			preloaded = msgs
-		}
-
-		subTools := make(map[string]*tool.Tool, len(toolNames))
-		hasA2a := false
-		for _, name := range toolNames {
-			subTool, ok := allowedTools[name]
-			if !ok {
-				return nil, fmt.Errorf("tool %s not found", name)
-			}
-			subTools[name] = subTool
-			if strings.HasPrefix(name, a2a.ToolPrefix) {
-				hasA2a = true
-			}
-		}
-
-		subSkills, err := allowedSkills.Subset(skillPaths)
-		if err != nil {
-			return nil, err
-		}
-
-		// Re-scope the agent tool when delegated so nested subagents cannot
-		// escalate beyond their parent's allow-listed tools, skills, or
-		// conversation lineage.
-		if _, ok := subTools[models.AgentToolName]; ok {
-			subTools[models.AgentToolName] = r.newAgentTool(subTools, subSkills, observer, true)
-		}
-
-		instructions := subSkills.BuildInstructions()
-		if hasA2a {
-			if s := r.A2aClients.BuildInstructions(); s != "" {
-				instructions = append(instructions, s)
-			}
-		}
-
-		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
-		var subStore *subagentContextStore
-		if r.Store != nil {
-			subStore = &subagentContextStore{
-				base:       r.Store,
-				preloadID:  contextId,
-				preloadMsg: preloaded,
-				parentCtx:  ctx,
-			}
-			subAgent.Store = subStore
-		}
-		ctxID, stream := subAgent.Run(ctx, contextId, prompt)
-		return &builtin.SubagentTurn{
-			Events: stream,
-			ContextId: func() string {
-				if subStore != nil && subStore.saved.Load() {
-					return ctxID
-				}
-				return ""
-			},
-		}, nil
-	}, observer)
 }
 
 func (r *Runtime) logf(format string, args ...any) {

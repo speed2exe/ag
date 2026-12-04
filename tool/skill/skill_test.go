@@ -51,3 +51,43 @@ func TestBuildInstructionsDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillMetadataAndSubsetClonesPreload(t *testing.T) {
+	s := &Skills{
+		SkillByFilePath: map[string]*Skill{
+			"/skills/demo/SKILL.md": {
+				FilePath: "/skills/demo/SKILL.md",
+				Frontmatter: map[string]any{
+					"name":        " demo ",
+					"description": " Demo skill ",
+					"category":    " dev ",
+					"tags":        []any{"go", " ", 123},
+					"examples":    []string{"run demo"},
+				},
+			},
+		},
+		PreloadSkillByFilePath: map[string]string{
+			"/preload/SKILL.md": "preloaded",
+		},
+	}
+
+	meta := s.SkillByFilePath["/skills/demo/SKILL.md"].Metadata()
+	if meta.Name != "demo" || meta.Description != "Demo skill" || meta.Category != "dev" {
+		t.Fatalf("unexpected metadata: %+v", meta)
+	}
+	if len(meta.Tags) != 1 || meta.Tags[0] != "go" {
+		t.Fatalf("unexpected tags: %v", meta.Tags)
+	}
+	if len(meta.Examples) != 1 || meta.Examples[0] != "run demo" {
+		t.Fatalf("unexpected examples: %v", meta.Examples)
+	}
+
+	sub, err := s.Subset([]string{"/skills/demo/SKILL.md"})
+	if err != nil {
+		t.Fatalf("Subset failed: %v", err)
+	}
+	sub.PreloadSkillByFilePath["/preload/SKILL.md"] = "mutated"
+	if s.PreloadSkillByFilePath["/preload/SKILL.md"] != "preloaded" {
+		t.Fatalf("Subset shared mutable PreloadSkillByFilePath map with parent")
+	}
+}

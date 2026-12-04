@@ -19,12 +19,14 @@ import (
 	"golang.org/x/term"
 )
 
-const maxRenderDepth = 4
+const (
+	maxRenderDepth     = 4
+	maxCachedRenderers = 16
+)
 
 var (
-	rendererMu    sync.Mutex
-	cachedWidth   = -1
-	cachedGlamour *glamour.TermRenderer
+	rendererMu   sync.Mutex
+	glamourCache = make(map[int]*glamour.TermRenderer)
 )
 
 // renderCodeBlock syntax-highlights code as a fenced Markdown block in lang
@@ -94,18 +96,22 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	rendered, err := func() (string, error) {
 		rendererMu.Lock()
 		defer rendererMu.Unlock()
-		if cachedGlamour == nil || cachedWidth != termWidth {
-			r, err := glamour.NewTermRenderer(
+		r, ok := glamourCache[termWidth]
+		if !ok {
+			var err error
+			r, err = glamour.NewTermRenderer(
 				glamour.WithStyles(glamourStyle()),
 				glamour.WithWordWrap(termWidth),
 			)
 			if err != nil {
 				return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 			}
-			cachedGlamour = r
-			cachedWidth = termWidth
+			if len(glamourCache) >= maxCachedRenderers {
+				clear(glamourCache)
+			}
+			glamourCache[termWidth] = r
 		}
-		return cachedGlamour.Render(s)
+		return r.Render(s)
 	}()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)

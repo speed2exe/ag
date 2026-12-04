@@ -1,8 +1,6 @@
 package a2aserver
 
 import (
-	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -25,26 +23,14 @@ func newContextMapStore(path string) (*contextMapStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create context map directory: %w", err)
 	}
-	s := &contextMapStore{
-		path:    path,
-		mapping: make(map[string]string),
-	}
-	data, err := os.ReadFile(path)
+	mapping, err := fileutil.LoadStringMap(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return s, nil
-		}
-		return nil, fmt.Errorf("failed to read context map %s: %w", path, err)
+		return nil, fmt.Errorf("failed to load context map %s: %w", path, err)
 	}
-	if len(data) > 0 {
-		if err := json.Unmarshal(data, &s.mapping); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal context map %s: %w", path, err)
-		}
-		if s.mapping == nil {
-			s.mapping = make(map[string]string)
-		}
-	}
-	return s, nil
+	return &contextMapStore{
+		path:    path,
+		mapping: mapping,
+	}, nil
 }
 
 func (s *contextMapStore) get(contextID string) string {
@@ -61,11 +47,7 @@ func (s *contextMapStore) set(contextID, agCtxID string) error {
 
 	next := maps.Clone(s.mapping)
 	next[contextID] = agCtxID
-	data, err := json.Marshal(next, json.Deterministic(true))
-	if err != nil {
-		return fmt.Errorf("failed to marshal context map: %w", err)
-	}
-	if err := fileutil.WriteAtomic(s.path, data); err != nil {
+	if err := fileutil.SaveStringMap(s.path, next); err != nil {
 		return err
 	}
 	s.mapping = next

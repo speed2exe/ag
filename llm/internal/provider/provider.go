@@ -30,7 +30,7 @@ func emit(ctx context.Context, events chan<- models.Event, ev models.Event) bool
 
 // Stream runs a provider streaming function in a goroutine, returning a buffered
 // event channel that closes when run returns. If run returns a non-nil error
-// while ctx is still active, the error is emitted as a *models.OutputErr.
+// (or panics) while ctx is still active, the error is emitted as a *models.OutputErr.
 func Stream(ctx context.Context, run func(emit func(models.Event) bool) error) <-chan models.Event {
 	events := make(chan models.Event, streamBufferSize)
 	go func() {
@@ -38,6 +38,11 @@ func Stream(ctx context.Context, run func(emit func(models.Event) bool) error) <
 		send := func(ev models.Event) bool {
 			return emit(ctx, events, ev)
 		}
+		defer func() {
+			if r := recover(); r != nil && ctx.Err() == nil {
+				send(&models.OutputErr{Err: fmt.Sprintf("provider stream panic: %v", r)})
+			}
+		}()
 		if err := run(send); err != nil && ctx.Err() == nil {
 			send(&models.OutputErr{Err: err.Error()})
 		}
@@ -57,9 +62,15 @@ func ErrorStream(err error) <-chan models.Event {
 	return events
 }
 
-// JoinInstructions joins system instruction blocks separated by blank lines.
+// JoinInstructions joins non-empty system instruction blocks separated by blank lines.
 func JoinInstructions(instructions []string) string {
-	return strings.Join(instructions, "\n\n")
+	var nonEmpty []string
+	for _, s := range instructions {
+		if s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	return strings.Join(nonEmpty, "\n\n")
 }
 
 // UnmarshalToolSchema unmarshals a tool's JSON Schema object bytes into T.
@@ -158,12 +169,12 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			if m == nil {
 				continue
 			}
+			if m.Text != "" {
+				seenUser = true
+			}
 			if h.SystemReminder != nil {
 				h.SystemReminder(m.Text)
 			} else {
-				if m.Text != "" {
-					seenUser = true
-				}
 				h.User(m.Text)
 			}
 		case *models.AgentReasoning:

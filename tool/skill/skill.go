@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // Skills holds discovered on-demand skills (parsed frontmatter) and preloaded
@@ -31,6 +32,61 @@ type Skill struct {
 	FilePath    string `json:"file_path"`   // discovered path to the SKILL.md file
 }
 
+// SkillMetadata holds commonly used typed fields extracted from a Skill's
+// YAML frontmatter.
+type SkillMetadata struct {
+	Name        string
+	Description string
+	Category    string
+	Tags        []string
+	Examples    []string
+}
+
+// Metadata extracts typed frontmatter fields from s, ignoring missing or
+// non-matching field types.
+func (s *Skill) Metadata() SkillMetadata {
+	if s == nil {
+		return SkillMetadata{}
+	}
+	fm, _ := s.Frontmatter.(map[string]any)
+	if len(fm) == 0 {
+		return SkillMetadata{}
+	}
+	return SkillMetadata{
+		Name:        frontmatterString(fm, "name"),
+		Description: frontmatterString(fm, "description"),
+		Category:    frontmatterString(fm, "category"),
+		Tags:        frontmatterStringSlice(fm, "tags"),
+		Examples:    frontmatterStringSlice(fm, "examples"),
+	}
+}
+
+func frontmatterString(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func frontmatterStringSlice(m map[string]any, key string) []string {
+	var out []string
+	switch list := m[key].(type) {
+	case []string:
+		for _, item := range list {
+			if t := strings.TrimSpace(item); t != "" {
+				out = append(out, t)
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // Sorted returns on-demand skills ordered deterministically by FilePath.
 func (s *Skills) Sorted() []*Skill {
 	if s == nil || len(s.SkillByFilePath) == 0 {
@@ -42,14 +98,14 @@ func (s *Skills) Sorted() []*Skill {
 }
 
 // Subset returns a new Skills containing only the requested on-demand skill
-// paths while preserving any preloaded skills from s.
+// paths while preserving a cloned copy of any preloaded skills from s.
 func (s *Skills) Subset(paths []string) (*Skills, error) {
 	sub := &Skills{
 		SkillByFilePath: make(map[string]*Skill, len(paths)),
 	}
 	var parent map[string]*Skill
 	if s != nil {
-		sub.PreloadSkillByFilePath = s.PreloadSkillByFilePath
+		sub.PreloadSkillByFilePath = maps.Clone(s.PreloadSkillByFilePath)
 		parent = s.SkillByFilePath
 	}
 	var byNorm map[string]*Skill

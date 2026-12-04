@@ -55,6 +55,7 @@ func Close() error {
 
 func closeLocked() error {
 	enabled.Store(false)
+	logger.SetOutput(io.Discard)
 	if logFile == nil {
 		return nil
 	}

@@ -53,10 +53,6 @@ func appendMessage(messages []models.Message, msg models.Message) []models.Messa
 	return out
 }
 
-// turnRunner holds all mutable state for a single Agent.Run invocation:
-// messages is the active context sent to the LLM, recorded is the delta (or
-// post-compaction snapshot) persisted to ContextStore, and compactReq captures
-// on-demand compaction requests from the compact tool.
 type turnContextScopeKey struct{}
 
 type turnContextScope struct {
@@ -128,6 +124,10 @@ func allowSubagentContextsFromMessages(scope *turnContextScope, messages []model
 	}
 }
 
+// turnRunner holds all mutable state for a single Agent.Run invocation:
+// messages is the active context sent to the LLM, recorded is the delta (or
+// post-compaction snapshot) persisted to ContextStore, and compactReq captures
+// on-demand compaction requests from the compact tool.
 type turnRunner struct {
 	agent      *Agent
 	events     chan<- models.Event
@@ -209,11 +209,12 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 	go func() {
 		defer close(events)
 
+		if ctx.Err() != nil {
+			return
+		}
+
 		runner := &turnRunner{agent: a, events: events, ctxScope: newTurnContextScope()}
 		runner.loadHistory(ctx, ctxId)
-		if a.Store != nil {
-			defer runner.saveHistory(ctx, newCtxId)
-		}
 
 		if !runner.maybeSummarizeBeforeUserPrompt(ctx) {
 			return
@@ -222,6 +223,9 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 		userPrompt := &models.UserPrompt{Text: prompt}
 		runner.recorded = append(runner.recorded, userPrompt)
 		runner.messages = append(runner.messages, userPrompt)
+		if a.Store != nil {
+			defer runner.saveHistory(ctx, newCtxId)
+		}
 
 		if !runner.emit(ctx, &models.Spin{}) {
 			return
@@ -242,8 +246,10 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 	for _, t := range r.agent.Tools {
 		toolsByName[t.Name] = t
 	}
+	_, hasCompactTool := toolsByName[models.CompactToolName]
 
 	maxSteps := r.agent.MaxStepsAfterUserPrompt
+	nextAutoCompactStep := maxSteps
 	step := 0
 	lastInputTokens := 0
 	for {
@@ -251,26 +257,39 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			return
 		}
 
-		compacted, ok := r.maybeCompactMessages(ctx, step)
+		outcome, ok := r.maybeCompactMessages(ctx, step, nextAutoCompactStep)
 		if !ok {
 			return
 		}
-		if compacted {
+		switch outcome {
+		case compactSucceeded:
 			r.recorded = slices.Clone(r.messages)
 			step = 0
+			nextAutoCompactStep = maxSteps
 			lastInputTokens = 0
+		case compactAutoFailed:
+			// Back off auto-compaction by another full step window rather than
+			// retrying a failing summarization call on every subsequent step.
+			if maxSteps > 0 {
+				nextAutoCompactStep = step + maxSteps
+			}
 		}
 
 		step++
-		callMessages := appendStepReminder(r.messages, r.priorCtxId, step, maxSteps, lastInputTokens, time.Now())
-		var collector stepCollector
-		for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
-			if !r.emit(ctx, ev) {
-				return
-			}
-			collector.collect(ev)
+		callMessages := appendStepReminder(
+			r.messages,
+			r.priorCtxId,
+			step,
+			nextAutoCompactStep,
+			lastInputTokens,
+			time.Now(),
+			hasCompactTool,
+		)
+
+		collector, ok := r.runModelStep(ctx, callMessages)
+		if !ok {
+			return
 		}
-		collector.finalize()
 
 		if collector.inputTokens > 0 {
 			lastInputTokens = collector.inputTokens
@@ -301,14 +320,38 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 	}
 }
 
+func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) (stepCollector, bool) {
+	stepCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var collector stepCollector
+	aborted := false
+	for ev := range r.agent.Model.GenerateStream(stepCtx, r.agent.Instructions, r.agent.Tools, callMessages) {
+		if aborted {
+			continue
+		}
+		if !r.emit(ctx, ev) {
+			aborted = true
+			cancel()
+			continue
+		}
+		collector.collect(ev)
+	}
+	if aborted {
+		return stepCollector{}, false
+	}
+	collector.finalize()
+	return collector, true
+}
+
 // appendStepReminder returns a copy of messages with an ephemeral
 // SystemReminder appended at the tail so the agent knows the current date/time,
 // prior context ID (when continuing a stored conversation), approximate context
 // size, step, and checkpoint budget without mutating the cached prompt prefix
 // or persisted conversation history.
-func appendStepReminder(messages []models.Message, priorCtxId string, step, maxSteps, contextTokens int, now time.Time) []models.Message {
+func appendStepReminder(messages []models.Message, priorCtxId string, step, maxSteps, contextTokens int, now time.Time, hasCompactTool bool) []models.Message {
 	return appendMessage(messages, &models.SystemReminder{
-		Text: formatStepReminder(priorCtxId, step, maxSteps, contextTokens, now),
+		Text: formatStepReminder(priorCtxId, step, maxSteps, contextTokens, now, hasCompactTool),
 	})
 }
 
@@ -325,7 +368,7 @@ func formatTokenCount(tokens int) string {
 	return fmt.Sprintf("%d", tokens)
 }
 
-func formatStepReminder(priorCtxId string, step, maxSteps, contextTokens int, now time.Time) string {
+func formatStepReminder(priorCtxId string, step, maxSteps, contextTokens int, now time.Time, hasCompactTool bool) string {
 	parts := make([]string, 0, 4)
 	if !now.IsZero() {
 		parts = append(parts, "Now: "+now.Format(stepReminderTimeLayout))
@@ -336,15 +379,18 @@ func formatStepReminder(priorCtxId string, step, maxSteps, contextTokens int, no
 	if contextTokens > 0 {
 		parts = append(parts, fmt.Sprintf("Context: ~%s tokens", formatTokenCount(contextTokens)))
 	}
-	parts = append(parts, formatStepStatus(step, maxSteps))
+	parts = append(parts, formatStepStatus(step, maxSteps, hasCompactTool))
 	return "<system-reminder>" + strings.Join(parts, " | ") + "</system-reminder>"
 }
 
-func formatStepStatus(step, maxSteps int) string {
+func formatStepStatus(step, maxSteps int, hasCompactTool bool) string {
 	if maxSteps <= 0 {
 		return fmt.Sprintf("Agent loop step %d.", step)
 	}
-	remaining := maxSteps - step
+	remaining := max(0, maxSteps-step)
+	if !hasCompactTool {
+		return fmt.Sprintf("Agent loop step %d/%d.", step, maxSteps)
+	}
 	switch {
 	case remaining <= 1:
 		return fmt.Sprintf(

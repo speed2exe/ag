@@ -89,15 +89,13 @@ func (t *fnCallTracker) getOrCreate(itemID string, outputIndex int64) *pendingFn
 	if itemID != "" {
 		t.byID[itemID] = call
 	}
-	if _, exists := t.byIdx[outputIndex]; !exists {
-		t.byIdx[outputIndex] = call
-	}
+	t.byIdx[outputIndex] = call
 	t.order = append(t.order, call)
 	return call
 }
 
 func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(models.Event) bool) bool {
-	if call == nil || call.emitted {
+	if call == nil || call.emitted || (call.callID == "" && call.name == "") {
 		return true
 	}
 	call.emitted = true
@@ -112,6 +110,105 @@ func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(model
 		return emit(&models.OutputFnArgs{Args: args})
 	}
 	return true
+}
+
+type streamState struct {
+	refusal   strings.Builder
+	completed bool
+	tracker   *fnCallTracker
+}
+
+func newStreamState() *streamState {
+	return &streamState{tracker: newFnCallTracker()}
+}
+
+func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
+	for _, call := range s.tracker.order {
+		if !emitPendingFnCall(call, "", emit) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit func(models.Event) bool) (cont bool, err error) {
+	switch ev.Type {
+	case "response.output_text.delta":
+		if ev.Delta.OfString != "" && !emit(&models.OutputText{Text: ev.Delta.OfString}) {
+			return false, nil
+		}
+	case "response.refusal.delta":
+		s.refusal.WriteString(ev.Delta.OfString)
+	case "response.refusal.done":
+		if s.refusal.Len() == 0 && ev.Refusal != "" {
+			s.refusal.WriteString(ev.Refusal)
+		}
+	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+		if ev.Delta.OfString != "" && !emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString}) {
+			return false, nil
+		}
+	case "response.output_item.added":
+		if ev.Item.Type == "function_call" {
+			call := s.tracker.getOrCreate(ev.Item.ID, ev.OutputIndex)
+			call.callID = cmp.Or(call.callID, ev.Item.CallID)
+			call.name = cmp.Or(call.name, ev.Item.Name)
+			call.addedArgs = cmp.Or(call.addedArgs, ev.Item.Arguments)
+		}
+	case "response.function_call_arguments.delta":
+		if ev.Delta.OfString != "" {
+			call := s.tracker.getOrCreate(ev.ItemID, ev.OutputIndex)
+			call.deltaArgs.WriteString(ev.Delta.OfString)
+		}
+	case "response.function_call_arguments.done":
+		call := s.tracker.getOrCreate(ev.ItemID, ev.OutputIndex)
+		if call.callID != "" && call.name != "" {
+			if !emitPendingFnCall(call, ev.Arguments, emit) {
+				return false, nil
+			}
+		} else {
+			call.addedArgs = cmp.Or(call.addedArgs, ev.Arguments)
+		}
+	case "response.output_item.done":
+		if ev.Item.Type == "function_call" {
+			call := s.tracker.getOrCreate(ev.Item.ID, ev.OutputIndex)
+			call.callID = cmp.Or(call.callID, ev.Item.CallID)
+			call.name = cmp.Or(call.name, ev.Item.Name)
+			if !emitPendingFnCall(call, ev.Item.Arguments, emit) {
+				return false, nil
+			}
+		}
+	case "response.completed":
+		s.completed = true
+		if s.refusal.Len() == 0 {
+			if !s.flushAllFnCalls(emit) {
+				return false, nil
+			}
+		}
+		if hasResponseUsage(ev.Response.Usage) {
+			if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
+				return false, nil
+			}
+		}
+		if s.refusal.Len() > 0 {
+			return false, fmt.Errorf("response refused: %s", s.refusal.String())
+		}
+	case "response.incomplete":
+		if hasResponseUsage(ev.Response.Usage) {
+			if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
+				return false, nil
+			}
+		}
+		return false, fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
+	case "response.failed":
+		if hasResponseUsage(ev.Response.Usage) {
+			_ = emit(tokenUsageFromResponse(ev.Response.Usage))
+		}
+		return false, fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
+	case "error":
+		e := ev.AsError()
+		return false, fmt.Errorf("response error: %s", cmp.Or(e.Message, e.Code, "unknown error"))
+	}
+	return true, nil
 }
 
 // GenerateStream streams an OpenAI Responses API generation as models.Event values.
@@ -144,108 +241,13 @@ func (c *Client) GenerateStream(
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		var (
-			refusal   strings.Builder
-			completed bool
-			tracker   = newFnCallTracker()
-		)
-		flushAllFnCalls := func() bool {
-			for _, call := range tracker.order {
-				if !emitPendingFnCall(call, "", emit) {
-					return false
-				}
-			}
-			return true
-		}
+		state := newStreamState()
 		for stream.Next() {
-			ev := stream.Current()
-			var out models.Event
-			switch ev.Type {
-			case "response.output_text.delta":
-				if ev.Delta.OfString != "" {
-					out = &models.OutputText{Text: ev.Delta.OfString}
-				}
-			case "response.refusal.delta":
-				refusal.WriteString(ev.Delta.OfString)
-			case "response.refusal.done":
-				if refusal.Len() == 0 && ev.Refusal != "" {
-					refusal.WriteString(ev.Refusal)
-				}
-			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-				if ev.Delta.OfString != "" {
-					out = &models.OutputReasoning{Reasoning: ev.Delta.OfString}
-				}
-			case "response.output_item.added":
-				if ev.Item.Type == "function_call" {
-					call := tracker.getOrCreate(ev.Item.ID, ev.OutputIndex)
-					if call.callID == "" {
-						call.callID = ev.Item.CallID
-					}
-					if call.name == "" {
-						call.name = ev.Item.Name
-					}
-					if call.addedArgs == "" && ev.Item.Arguments != "" {
-						call.addedArgs = ev.Item.Arguments
-					}
-				}
-			case "response.function_call_arguments.delta":
-				if ev.Delta.OfString != "" {
-					call := tracker.getOrCreate(ev.ItemID, ev.OutputIndex)
-					call.deltaArgs.WriteString(ev.Delta.OfString)
-				}
-			case "response.function_call_arguments.done":
-				if call := tracker.lookup(ev.ItemID, ev.OutputIndex); call != nil {
-					if call.callID != "" || call.name != "" {
-						if !emitPendingFnCall(call, ev.Arguments, emit) {
-							return nil
-						}
-					} else if call.addedArgs == "" && ev.Arguments != "" {
-						call.addedArgs = ev.Arguments
-					}
-				}
-			case "response.output_item.done":
-				if ev.Item.Type == "function_call" {
-					call := tracker.getOrCreate(ev.Item.ID, ev.OutputIndex)
-					if call.callID == "" {
-						call.callID = ev.Item.CallID
-					}
-					if call.name == "" {
-						call.name = ev.Item.Name
-					}
-					if !emitPendingFnCall(call, ev.Item.Arguments, emit) {
-						return nil
-					}
-				}
-			case "response.completed":
-				completed = true
-				if !flushAllFnCalls() {
-					return nil
-				}
-				if hasResponseUsage(ev.Response.Usage) {
-					if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
-						return nil
-					}
-				}
-				if refusal.Len() > 0 {
-					return fmt.Errorf("response refused: %s", refusal.String())
-				}
-			case "response.incomplete":
-				if hasResponseUsage(ev.Response.Usage) {
-					if !emit(tokenUsageFromResponse(ev.Response.Usage)) {
-						return nil
-					}
-				}
-				return fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
-			case "response.failed":
-				if hasResponseUsage(ev.Response.Usage) {
-					_ = emit(tokenUsageFromResponse(ev.Response.Usage))
-				}
-				return fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
-			case "error":
-				e := ev.AsError()
-				return fmt.Errorf("response error: %s", cmp.Or(e.Message, e.Code, "unknown error"))
+			cont, err := state.handleEvent(stream.Current(), emit)
+			if err != nil {
+				return err
 			}
-			if out != nil && !emit(out) {
+			if !cont {
 				return nil
 			}
 		}
@@ -253,7 +255,7 @@ func (c *Client) GenerateStream(
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
 		}
-		if !completed {
+		if !state.completed {
 			return errors.New("stream truncated: ended before response.completed")
 		}
 		return nil

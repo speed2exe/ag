@@ -90,8 +90,8 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	}
 
 	var tc thoughtCache
-	tc.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
-	tc.put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
+	tc.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
+	tc.Put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
 	msgsWithThoughts := toAnthropicMessagesWithThoughts([]models.Message{
 		&models.UserPrompt{Text: "run"},
 		&models.ToolCalls{Items: []*models.ToolCall{
@@ -134,7 +134,7 @@ func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T)
 
 	// With cached thinking block present, canEnableThinking must return true.
 	var tc thoughtCache
-	tc.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
+	tc.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
 	msgsWithThinking := toAnthropicMessagesWithThoughts(history, &tc)
 	if !canEnableThinking(msgsWithThinking) {
 		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing SystemReminder")
@@ -261,7 +261,7 @@ func TestGenerateStreamSSE(t *testing.T) {
 		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42", usage)
 	}
 	// Verify thinking block was cached for call_1 so next turn preserves it.
-	if cached, ok := c.thoughts.get("call_1"); !ok || len(cached) != 1 || cached[0].OfThinking == nil {
+	if cached, ok := c.thoughts.Get("call_1"); !ok || len(cached) != 1 || cached[0].OfThinking == nil {
 		t.Fatalf("expected cached thinking block for call_1, got ok=%v blocks=%+v", ok, cached)
 	}
 }

@@ -67,15 +67,18 @@ func mediaTypeMatches(pattern, candidate string) bool {
 }
 
 func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
+	msgText, err := formatMessageParts(execCtx.Message.Parts)
+	if err != nil {
+		return "", err
+	}
+	return assemblePrompt(execCtx, msgText)
+}
+
+func assemblePrompt(execCtx *a2asrv.ExecutorContext, msgText string) (string, error) {
 	var sections []string
 
 	if len(execCtx.RelatedTasks) > 0 {
 		sections = append(sections, formatRelatedTasks(execCtx.RelatedTasks))
-	}
-
-	msgText, err := formatMessageParts(execCtx.Message.Parts)
-	if err != nil {
-		return "", err
 	}
 	if msgText != "" {
 		sections = append(sections, msgText)

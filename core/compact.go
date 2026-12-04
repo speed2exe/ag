@@ -19,6 +19,15 @@ type compactRequest struct {
 	instructions string
 }
 
+type compactOutcome int
+
+const (
+	compactNotNeeded compactOutcome = iota
+	compactSucceeded
+	compactManualFailed
+	compactAutoFailed
+)
+
 // RequestCompact schedules conversation compaction for the active Agent.Run
 // loop bound to ctx. It returns false if ctx is not associated with an active loop.
 func RequestCompact(ctx context.Context, instructions string) bool {
@@ -100,38 +109,42 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 }
 
 // maybeCompactMessages compacts or checkpoints r.messages when requested by the
-// compact tool or when completed loop steps reach MaxStepsAfterUserPrompt.
-// It returns compacted=true if r.messages was replaced, and ok=false only if
-// ctx was cancelled.
-func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps int) (compacted, ok bool) {
+// compact tool or when completed loop steps reach autoCompactStep.
+// It returns ok=false only if ctx was cancelled.
+func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, autoCompactStep int) (compactOutcome, bool) {
 	var (
-		next   []models.Message
-		err    error
-		action string
+		next     []models.Message
+		err      error
+		action   string
+		isManual bool
 	)
 	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
+		isManual = true
 		next, err = r.compactMessages(ctx, r.messages, compactInstructions)
-	} else if maxSteps := r.agent.MaxStepsAfterUserPrompt; maxSteps > 0 && completedSteps >= maxSteps {
+	} else if autoCompactStep > 0 && completedSteps >= autoCompactStep {
 		action = "summarize"
 		next, err = r.summarizeMessagesAfterUserPrompt(ctx, r.messages)
 	} else {
-		return false, true
+		return compactNotNeeded, true
 	}
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, false
+			return compactNotNeeded, false
 		}
 		r.warnf(ctx, "failed to %s messages: %v", action, err)
-		return false, true
+		if isManual {
+			return compactManualFailed, true
+		}
+		return compactAutoFailed, true
 	}
 
 	r.messages = next
 	if !r.emit(ctx, &models.Spin{}) {
-		return false, false
+		return compactNotNeeded, false
 	}
-	return true, true
+	return compactSucceeded, true
 }
 
 func (r *turnRunner) summarizeMessagesAfterUserPrompt(

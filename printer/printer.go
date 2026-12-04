@@ -19,34 +19,55 @@ const flushInterval = 177 * time.Millisecond
 // Printer wraps an io.Writer in a buffered, mutex-protected writer with
 // optional left indentation. Writes to non-discard writers arm a one-shot
 // flush timer so streaming chunks flush promptly without keeping an idle
-// background goroutine running. Callers should still call Flush before
-// blocking for interactive input. All methods are safe for concurrent use.
+// background goroutine running. Callers should still call Flush (or Close on
+// shutdown) before blocking for interactive input. All methods are safe for
+// concurrent use.
 type Printer struct {
-	mu         sync.Mutex
-	output     *bufio.Writer
-	autoFlush  bool
-	isTTY      bool
-	flushTimer *time.Timer
-	indent     int
-	indentStr  string
+	mu          sync.Mutex
+	output      *bufio.Writer
+	autoFlush   bool
+	isTTY       bool
+	ttyFD       int
+	flushTimer  *time.Timer
+	indent      int
+	indentStr   string
+	atLineStart bool
 }
 
 // New creates a Printer writing to w.
 func New(w io.Writer) *Printer {
 	isTTY := false
+	ttyFD := -1
 	if f, ok := w.(*os.File); ok {
-		isTTY = term.IsTerminal(int(f.Fd()))
+		fd := int(f.Fd())
+		if term.IsTerminal(fd) {
+			isTTY = true
+			ttyFD = fd
+		}
 	}
 	return &Printer{
 		output:    bufio.NewWriter(w),
 		autoFlush: w != io.Discard,
 		isTTY:     isTTY,
+		ttyFD:     ttyFD,
 	}
 }
 
 // IsTTY reports whether the Printer's underlying writer is an interactive terminal.
 func (p *Printer) IsTTY() bool {
 	return p.isTTY
+}
+
+// Width returns the terminal width in columns for this Printer's writer, or 0
+// if the writer is not a terminal or its width cannot be determined.
+func (p *Printer) Width() int {
+	if !p.isTTY || p.ttyFD < 0 {
+		return 0
+	}
+	if w, _, err := term.GetSize(p.ttyFD); err == nil && w > 0 {
+		return w
+	}
+	return 0
 }
 
 func (p *Printer) scheduleFlushLocked() {
@@ -56,8 +77,8 @@ func (p *Printer) scheduleFlushLocked() {
 	p.flushTimer = time.AfterFunc(flushInterval, p.Flush)
 }
 
-// Write implements io.Writer, inserting two spaces per indentation level after
-// every line break (\r\n, \r, or \n) when indented.
+// Write implements io.Writer, inserting two spaces per indentation level at
+// the start of each line following a line break (\r\n, \r, or \n) when indented.
 func (p *Printer) Write(data []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -67,28 +88,42 @@ func (p *Printer) Write(data []byte) (int, error) {
 }
 
 func (p *Printer) writeStringLocked(s string) (int, error) {
-	if p.indent == 0 {
-		return p.output.WriteString(s)
-	}
 	total := 0
 	for len(s) > 0 {
 		idx := strings.IndexAny(s, "\r\n")
 		if idx == -1 {
+			if p.atLineStart && p.indent > 0 {
+				if _, err := p.output.WriteString(p.indentStr); err != nil {
+					return total, err
+				}
+			}
+			p.atLineStart = false
 			n, err := p.output.WriteString(s)
 			return total + n, err
+		}
+		if idx > 0 {
+			if p.atLineStart && p.indent > 0 {
+				if _, err := p.output.WriteString(p.indentStr); err != nil {
+					return total, err
+				}
+			}
+			p.atLineStart = false
+			n, err := p.output.WriteString(s[:idx])
+			total += n
+			if err != nil {
+				return total, err
+			}
 		}
 		end := idx + 1
 		if s[idx] == '\r' && end < len(s) && s[end] == '\n' {
 			end++
 		}
-		n, err := p.output.WriteString(s[:end])
+		n, err := p.output.WriteString(s[idx:end])
 		total += n
 		if err != nil {
 			return total, err
 		}
-		if _, err := p.output.WriteString(p.indentStr); err != nil {
-			return total, err
-		}
+		p.atLineStart = true
 		s = s[end:]
 	}
 	return total, nil
@@ -127,10 +162,24 @@ func (p *Printer) IndentWidth() int {
 	return len(p.indentStr)
 }
 
-// Flush writes any buffered bytes to the underlying io.Writer.
+// Flush writes any buffered bytes to the underlying io.Writer and cancels any
+// pending auto-flush timer.
 func (p *Printer) Flush() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.flushLocked()
+}
+
+// Close stops any pending auto-flush timer, disables future auto-flush timers,
+// and flushes any remaining buffered bytes.
+func (p *Printer) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.autoFlush = false
+	p.flushLocked()
+}
+
+func (p *Printer) flushLocked() {
 	if p.flushTimer != nil {
 		p.flushTimer.Stop()
 		p.flushTimer = nil

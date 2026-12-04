@@ -11,6 +11,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
+	"github.com/speed2exe/ag/internal/a2acompat"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/skill"
@@ -135,7 +136,7 @@ func loadCardFile(path string) (*a2a.AgentCard, error) {
 	if err != nil {
 		return nil, err
 	}
-	parser := a2av0.NewAgentCardParser()
+	parser := a2acompat.NewCompatCardParser()
 	return parser(data)
 }
 
@@ -176,9 +177,9 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 	usedIDs := make(map[string]bool, len(list))
 	out := make([]a2a.AgentSkill, 0, len(list))
 	for _, sk := range list {
-		fm, _ := sk.Frontmatter.(map[string]any)
-		name := cmp.Or(stringFromMap(fm, "name"), filepath.Base(filepath.Dir(sk.FilePath)))
-		desc := cmp.Or(stringFromMap(fm, "description"), fmt.Sprintf("Execute the %s skill", name))
+		meta := sk.Metadata()
+		name := cmp.Or(meta.Name, filepath.Base(filepath.Dir(sk.FilePath)))
+		desc := cmp.Or(meta.Description, fmt.Sprintf("Execute the %s skill", name))
 
 		baseID := cmp.Or(slugify(name), "skill")
 		id := baseID
@@ -187,9 +188,9 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		}
 		usedIDs[id] = true
 
-		tags := stringSliceFromMap(fm, "tags")
-		if cat := stringFromMap(fm, "category"); cat != "" && !slices.Contains(tags, cat) {
-			tags = append(tags, cat)
+		tags := slices.Clone(meta.Tags)
+		if meta.Category != "" && !slices.Contains(tags, meta.Category) {
+			tags = append(tags, meta.Category)
 		}
 		if len(tags) == 0 {
 			tags = []string{"skill"}
@@ -200,34 +201,8 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 			Name:        name,
 			Description: desc,
 			Tags:        tags,
-			Examples:    stringSliceFromMap(fm, "examples"),
+			Examples:    meta.Examples,
 		})
-	}
-	return out
-}
-
-func stringFromMap(m map[string]any, key string) string {
-	s, _ := m[key].(string)
-	return strings.TrimSpace(s)
-}
-
-func stringSliceFromMap(m map[string]any, key string) []string {
-	var out []string
-	switch list := m[key].(type) {
-	case []string:
-		for _, item := range list {
-			if t := strings.TrimSpace(item); t != "" {
-				out = append(out, t)
-			}
-		}
-	case []any:
-		for _, item := range list {
-			if s, ok := item.(string); ok {
-				if t := strings.TrimSpace(s); t != "" {
-					out = append(out, t)
-				}
-			}
-		}
 	}
 	return out
 }

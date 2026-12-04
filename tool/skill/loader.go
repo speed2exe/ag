@@ -49,6 +49,14 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 	}
 	result := make(map[string]T)
 	visited := make(map[string]bool)
+	markVisited := func(path string) bool {
+		key := canonicalKey(path)
+		if visited[key] {
+			return false
+		}
+		visited[key] = true
+		return true
+	}
 
 	var walkRoot func(root string, count *int)
 	walkRoot = func(root string, count *int) {
@@ -57,8 +65,8 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 				logf("warning: walking skill path %q: %v\n", leaf, err)
 				return nil
 			}
-			// Follow symlinked directories (including symlinked roots) while
-			// guarding against symlink cycles via canonicalKey.
+			isDir := d.IsDir()
+			isSymlinkDir := false
 			if d.Type()&fs.ModeSymlink != 0 {
 				info, statErr := os.Stat(leaf)
 				if statErr != nil {
@@ -66,37 +74,31 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 					return nil
 				}
 				if info.IsDir() {
-					key := canonicalKey(leaf)
-					if visited[key] {
-						return nil
-					}
-					visited[key] = true
-					entries, readErr := os.ReadDir(leaf)
-					if readErr != nil {
-						logf("warning: walking skill path %q: %v\n", leaf, readErr)
-						return nil
-					}
-					for _, entry := range entries {
-						walkRoot(filepath.Join(leaf, entry.Name()), count)
-					}
-					return nil
-				}
-				if d.Name() != "SKILL.md" {
-					return nil
+					isDir = true
+					isSymlinkDir = true
 				}
 			}
-			if !d.IsDir() && d.Name() != "SKILL.md" {
+			if !isDir && d.Name() != "SKILL.md" {
 				return nil
 			}
-			key := canonicalKey(leaf)
-			if visited[key] {
-				if d.IsDir() {
+			if !markVisited(leaf) {
+				if isDir && !isSymlinkDir {
 					return fs.SkipDir
 				}
 				return nil
 			}
-			visited[key] = true
-			if d.IsDir() {
+			if isSymlinkDir {
+				entries, readErr := os.ReadDir(leaf)
+				if readErr != nil {
+					logf("warning: walking skill path %q: %v\n", leaf, readErr)
+					return nil
+				}
+				for _, entry := range entries {
+					walkRoot(filepath.Join(leaf, entry.Name()), count)
+				}
+				return nil
+			}
+			if isDir {
 				return nil
 			}
 			v, err := parse(leaf)

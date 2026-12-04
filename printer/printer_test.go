@@ -65,3 +65,21 @@ func TestPrinterDiscardNoPanic(t *testing.T) {
 	p.Print("hello", " ", "world")
 	p.Flush()
 }
+
+func TestPrinterUnIndentAfterNewlineNoStraySpaces(t *testing.T) {
+	var buf lockedBuffer
+	p := New(&buf)
+	defer p.Close()
+
+	p.Print("parent\n")
+	p.Indent()
+	p.Print("child1\nchild2\n")
+	p.UnIndent()
+	p.Print("after\n")
+	p.Flush()
+
+	want := "parent\n  child1\n  child2\nafter\n"
+	if got := buf.String(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

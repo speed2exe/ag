@@ -56,6 +56,14 @@ type Store struct {
 	db *sql.DB
 }
 
+var (
+	// ErrContextNotFound indicates the requested context ID does not exist.
+	ErrContextNotFound = errors.New("context not found")
+	// ErrParentContextNotFound indicates an ancestor context referenced by a
+	// context chain does not exist.
+	ErrParentContextNotFound = errors.New("parent context not found")
+)
+
 const (
 	maxContextDepth   = 256
 	maxLoadedMessages = 100000
@@ -297,7 +305,7 @@ func loadContextConn(
 	var exists int
 	if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("context %q not found: %w", contextId, os.ErrNotExist)
+			return nil, fmt.Errorf("context %q: %w (%w)", contextId, ErrContextNotFound, os.ErrNotExist)
 		}
 		return nil, fmt.Errorf("failed to query context %q: %w", contextId, err)
 	}
@@ -321,6 +329,9 @@ func loadContextConn(
 		if ctxMsg, ok := msg.(*models.ContextId); ok {
 			prevCtxMessages, err := loadContextConn(ctx, conn, ctxMsg.Id, visited, cache, depth+1)
 			if err != nil {
+				if errors.Is(err, ErrContextNotFound) {
+					return nil, fmt.Errorf("failed to load previous context %q: %w (%w)", ctxMsg.Id, ErrParentContextNotFound, os.ErrNotExist)
+				}
 				return nil, fmt.Errorf("failed to load previous context: %w", err)
 			}
 			if len(messages)+len(prevCtxMessages) > maxLoadedMessages {
