@@ -57,13 +57,12 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	}
 
 	const a2aDiscoveryTimeout = 30 * time.Second
+	httpClient, httpTransport := newHTTPClient()
 	resolver := &agentcard.Resolver{
-		Client: &http.Client{
-			CheckRedirect: safeRedirectPolicy,
-		},
+		Client:     httpClient,
 		CardParser: parseAgentCard,
 	}
-	factory, httpTransport := newClientFactory()
+	factory := newClientFactory(httpClient)
 
 	results := make([]*agent, len(unique))
 	logs := make([]string, len(unique))

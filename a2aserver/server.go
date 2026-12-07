@@ -333,12 +333,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	serveCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	errCh := make(chan error, 2)
+	var httpErr, grpcErr error
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
 		if err := s.httpServer.Serve(s.httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("HTTP server error: %w", err)
+			httpErr = fmt.Errorf("HTTP server error: %w", err)
 			cancel()
 		}
 	})
@@ -346,7 +346,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if s.grpcServer != nil && s.grpcListener != nil {
 		wg.Go(func() {
 			if err := s.grpcServer.Serve(s.grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-				errCh <- fmt.Errorf("gRPC server error: %w", err)
+				grpcErr = fmt.Errorf("gRPC server error: %w", err)
 				cancel()
 			}
 		})
@@ -358,13 +358,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	s.shutdown()
 	wg.Wait()
-	close(errCh)
-
-	var errs []error
-	for err := range errCh {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return errors.Join(httpErr, grpcErr)
 }
 
 // Close stops the server and closes any bound listeners.

@@ -74,21 +74,17 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 	var sess C.ag_lua_session
 	defer C.ag_lua_close(&sess)
 
-	luaError := func(message *C.char) error {
+	var message *C.char
+	if C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelFlag, &message) != 0 {
 		defer C.free(unsafe.Pointer(message))
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		messageText := "unknown Lua error"
 		if message != nil {
 			messageText = C.GoString(message)
 		}
-		return fmt.Errorf("failed to execute Lua script: %s", messageText)
-	}
-
-	var message *C.char
-	if C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelFlag, &message) != 0 {
-		return nil, luaError(message)
+		return nil, fmt.Errorf("failed to execute Lua script: %s", messageText)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -102,17 +98,31 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		return nil, fmt.Errorf("failed to capture Lua result: %w", err)
 	}
 
-	var stdout, stderr *C.char
-	var stdoutSize, stderrSize C.size_t
-	if C.ag_lua_read_outputs(&sess, &stdout, &stdoutSize, &stderr, &stderrSize, &message) != 0 {
-		return nil, luaError(message)
+	readOutput := func(file *C.FILE) (string, error) {
+		var size C.size_t
+		data := C.ag_lua_read_file(file, &size)
+		if data == nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
+		}
+		defer C.free(unsafe.Pointer(data))
+		return C.GoStringN(data, C.int(size)), nil
 	}
-	defer C.free(unsafe.Pointer(stdout))
-	defer C.free(unsafe.Pointer(stderr))
+
+	stdout, err := readOutput(sess.stdout_file)
+	if err != nil {
+		return nil, err
+	}
+	stderr, err := readOutput(sess.stderr_file)
+	if err != nil {
+		return nil, err
+	}
 
 	return &models.LuaOutput{
-		Stdout: C.GoStringN(stdout, C.int(stdoutSize)),
-		Stderr: C.GoStringN(stderr, C.int(stderrSize)),
+		Stdout: stdout,
+		Stderr: stderr,
 		Result: result,
 	}, nil
 }

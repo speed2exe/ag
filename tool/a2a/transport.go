@@ -24,7 +24,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func newClientFactory() (*a2aclient.Factory, *http.Transport) {
+func newHTTPClient() (*http.Client, *http.Transport) {
 	// Use ResponseHeaderTimeout instead of http.Client.Timeout so long-lived
 	// streaming responses (SendStreamingMessage / SubscribeToTask) are bounded
 	// by context cancellation rather than cut off after a fixed wall-clock duration.
@@ -37,6 +37,10 @@ func newClientFactory() (*a2aclient.Factory, *http.Transport) {
 		transport.ResponseHeaderTimeout = 3 * time.Minute
 		httpClient.Transport = transport
 	}
+	return httpClient, transport
+}
+
+func newClientFactory(httpClient *http.Client) *a2aclient.Factory {
 	return a2aclient.NewFactory(
 		a2aclient.WithConfig(a2aclient.Config{
 			PreferredTransports: []a2acore.TransportProtocol{
@@ -51,7 +55,7 @@ func newClientFactory() (*a2aclient.Factory, *http.Transport) {
 		a2av0.WithRESTTransport(a2av0.RESTTransportConfig{Client: httpClient}),
 		a2aclient.WithTransport(a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv1.NewGRPCTransport)),
 		a2aclient.WithCompatTransport(a2av0.Version, a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv0.NewGRPCTransport)),
-	), transport
+	)
 }
 
 // safeRedirectPolicy restricts HTTP redirects to at most 10 hops on the same

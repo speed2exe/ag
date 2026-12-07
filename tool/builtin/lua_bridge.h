@@ -27,13 +27,6 @@ int ag_lua_run(
 	ag_cancel_flag *cancel_flag,
 	char **error_message
 );
-int ag_lua_read_outputs(
-	ag_lua_session *sess,
-	char **stdout_data,
-	size_t *stdout_size,
-	char **stderr_data,
-	size_t *stderr_size,
-	char **error_message
-);
+char *ag_lua_read_file(FILE *file, size_t *size);
 
 #endif // AG_LUA_BRIDGE_H

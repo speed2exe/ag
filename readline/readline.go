@@ -17,8 +17,6 @@ package readline
 static atomic_int got_sigint = 0;
 static atomic_int got_sigterm = 0;
 static atomic_int got_sigwinch = 0;
-static int was_interrupted = 0;
-static int was_terminated = 0;
 
 static struct sigaction old_sigint_action;
 static struct sigaction old_sigterm_action;
@@ -44,33 +42,27 @@ static int signal_event_hook(void) {
 	if (atomic_exchange_explicit(&got_sigwinch, 0, memory_order_acq_rel)) {
 		rl_resize_terminal();
 	}
-	if (atomic_exchange_explicit(&got_sigterm, 0, memory_order_acq_rel)) {
-		was_terminated = 1;
-
+	if (rl_done) {
+		return 0;
+	}
+	if (atomic_load_explicit(&got_sigterm, memory_order_acquire)) {
 		rl_crlf();
 		rl_replace_line("", 0);
 		rl_done = 1;
-
 		return 0;
 	}
-	if (!atomic_exchange_explicit(&got_sigint, 0, memory_order_acq_rel)) {
-		return 0;
+	if (atomic_load_explicit(&got_sigint, memory_order_acquire)) {
+		rl_crlf();
+		rl_on_new_line();
+		rl_replace_line("", 0);
+		rl_done = 1;
 	}
-	was_interrupted = 1;
-
-	rl_crlf();
-	rl_on_new_line();
-	rl_replace_line("", 0);
-	rl_done = 1;
-
 	return 0;
 }
 
 static void setup_signal_handlers(void) {
 	struct sigaction action = {0};
 
-	was_interrupted = 0;
-	was_terminated = 0;
 	atomic_store_explicit(&got_sigint, 0, memory_order_relaxed);
 	atomic_store_explicit(&got_sigterm, 0, memory_order_relaxed);
 	atomic_store_explicit(&got_sigwinch, 0, memory_order_relaxed);
@@ -85,20 +77,22 @@ static void setup_signal_handlers(void) {
 	rl_event_hook = signal_event_hook;
 }
 
-static int readline_was_interrupted(void) {
-	return was_interrupted || atomic_exchange_explicit(&got_sigint, 0, memory_order_acq_rel);
-}
-
-static int readline_was_terminated(void) {
-	return was_terminated || atomic_exchange_explicit(&got_sigterm, 0, memory_order_acq_rel);
-}
-
-static void restore_signal_handlers(void) {
+// Restores previous handlers before reading sticky signal flags so signals
+// arriving between readline returning and handler restoration are observed.
+// Returns 2 for SIGTERM/SIGHUP, 1 for SIGINT, or 0 if no signal fired.
+static int restore_signal_handlers(void) {
 	rl_event_hook = NULL;
 	sigaction(SIGINT, &old_sigint_action, NULL);
 	sigaction(SIGTERM, &old_sigterm_action, NULL);
 	sigaction(SIGHUP, &old_sighup_action, NULL);
 	sigaction(SIGWINCH, &old_sigwinch_action, NULL);
+	if (atomic_load_explicit(&got_sigterm, memory_order_acquire)) {
+		return 2;
+	}
+	if (atomic_load_explicit(&got_sigint, memory_order_acquire)) {
+		return 1;
+	}
+	return 0;
 }
 
 */
@@ -140,13 +134,10 @@ func ReadLine(prompt string) (string, error) {
 	if line != nil {
 		defer C.free(unsafe.Pointer(line))
 	}
-	// Restore previous handlers before checking atomic flags so signals arriving
-	// between readline returning and handler restoration are still observed.
-	C.restore_signal_handlers()
-	if C.readline_was_terminated() != 0 {
+	switch C.restore_signal_handlers() {
+	case 2:
 		return "", io.EOF
-	}
-	if C.readline_was_interrupted() != 0 {
+	case 1:
 		return "", ErrInterrupt
 	}
 	if line == nil {

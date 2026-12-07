@@ -75,7 +75,7 @@ static void ag_open_safe_libs(lua_State *state) {
 	}
 }
 
-static char *ag_read_file(FILE *file, size_t *size) {
+char *ag_lua_read_file(FILE *file, size_t *size) {
 	*size = 0;
 	if (fflush(file) != 0 || fseek(file, 0, SEEK_END) != 0) {
 		return NULL;
@@ -298,27 +298,5 @@ int ag_lua_run(
 		*error_message = ag_lua_error_message(sess->state, "unknown Lua error");
 		return 1;
 	}
-	return 0;
-}
-
-int ag_lua_read_outputs(
-	ag_lua_session *sess,
-	char **stdout_data,
-	size_t *stdout_size,
-	char **stderr_data,
-	size_t *stderr_size,
-	char **error_message
-) {
-	*stdout_data = ag_read_file(sess->stdout_file, stdout_size);
-	*stderr_data = ag_read_file(sess->stderr_file, stderr_size);
-	if (*stdout_data == NULL || *stderr_data == NULL) {
-		free(*stdout_data);
-		free(*stderr_data);
-		*stdout_data = NULL;
-		*stderr_data = NULL;
-		*error_message = strdup("failed to read Lua output buffers");
-		return 1;
-	}
-	*error_message = NULL;
 	return 0;
 }

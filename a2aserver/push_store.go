@@ -88,13 +88,6 @@ func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	}
 	toSave.TaskID = taskID
 
-	if err := s.saveTaskConfig(taskID, toSave); err != nil {
-		return nil, err
-	}
-	return clonePushConfig(toSave), nil
-}
-
-func (s *filePushConfigStore) saveTaskConfig(taskID a2a.TaskID, toSave *a2a.PushConfig) error {
 	unlock := s.taskLocks.lockUninterruptible(taskID)
 	defer unlock()
 
@@ -103,7 +96,7 @@ func (s *filePushConfigStore) saveTaskConfig(taskID a2a.TaskID, toSave *a2a.Push
 	s.mu.RUnlock()
 
 	if _, exists := configs[toSave.ID]; !exists && len(configs) >= maxPushConfigsPerTask {
-		return fmt.Errorf("%w: task %s already has the maximum number of push notification configs (%d)", a2a.ErrInvalidParams, taskID, maxPushConfigsPerTask)
+		return nil, fmt.Errorf("%w: task %s already has the maximum number of push notification configs (%d)", a2a.ErrInvalidParams, taskID, maxPushConfigsPerTask)
 	}
 
 	next := maps.Clone(configs)
@@ -113,9 +106,9 @@ func (s *filePushConfigStore) saveTaskConfig(taskID a2a.TaskID, toSave *a2a.Push
 	next[toSave.ID] = toSave
 
 	if err := s.commitTaskConfigs(taskID, next); err != nil {
-		return fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
+		return nil, fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
 	}
-	return nil
+	return clonePushConfig(toSave), nil
 }
 
 // Get implements push.ConfigStore.
