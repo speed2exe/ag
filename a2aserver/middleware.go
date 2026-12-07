@@ -34,7 +34,7 @@ func validatedSendFrom(ctx context.Context) (validatedSend, bool) {
 }
 
 func recoverPanic(r any) error {
-	log.Errorf("a2aserver: recovered panic: %v\n%s", r, string(debug.Stack()))
+	log.Errorf("a2aserver: recovered panic: %v\n%s", r, debug.Stack())
 	return a2a.ErrInternalError
 }
 

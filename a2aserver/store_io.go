@@ -11,7 +11,7 @@ import (
 	"github.com/speed2exe/ag/internal/fileutil"
 )
 
-func jsonFilePath(dir, key string) string {
+func jsonFilePath[K ~string](dir string, key K) string {
 	return filepath.Join(dir, base64.RawURLEncoding.EncodeToString([]byte(key))+".json")
 }
 

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,13 +54,17 @@ func (p *Printer) IsTTY() bool {
 	return p.ttyFD >= 0
 }
 
-// Width returns the terminal width in columns for this Printer's writer, or 0
-// if the writer is not a terminal or its width cannot be determined.
+// Width returns the terminal width in columns for this Printer's writer
+// (falling back to $COLUMNS), or 0 if the writer is not a terminal or its
+// width cannot be determined.
 func (p *Printer) Width() int {
 	if p.ttyFD < 0 {
 		return 0
 	}
 	if w, _, err := term.GetSize(p.ttyFD); err == nil && w > 0 {
+		return w
+	}
+	if w, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && w > 0 {
 		return w
 	}
 	return 0

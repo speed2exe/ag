@@ -5,7 +5,6 @@ package log
 
 import (
 	"fmt"
-	"io"
 	stdlog "log"
 	"os"
 	"path/filepath"
@@ -17,7 +16,7 @@ var (
 	enabled atomic.Bool
 	mu      sync.RWMutex
 	logFile *os.File
-	logger  = stdlog.New(io.Discard, "", stdlog.LstdFlags)
+	logger  *stdlog.Logger
 )
 
 // Init truncates or creates path and directs package log output to it.
@@ -30,10 +29,8 @@ func Init(path string) error {
 	if path == "" {
 		return closeLocked()
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("failed to create log directory: %w", err)
-		}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("failed to create log directory: %w", err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -41,7 +38,7 @@ func Init(path string) error {
 	}
 	oldFile := logFile
 	logFile = f
-	logger.SetOutput(f)
+	logger = stdlog.New(f, "", stdlog.LstdFlags)
 	enabled.Store(true)
 	if oldFile != nil {
 		_ = oldFile.Close()
@@ -58,7 +55,7 @@ func Close() error {
 
 func closeLocked() error {
 	enabled.Store(false)
-	logger.SetOutput(io.Discard)
+	logger = nil
 	if logFile == nil {
 		return nil
 	}
@@ -73,7 +70,7 @@ func logf(prefix, format string, v ...any) {
 	}
 	mu.RLock()
 	defer mu.RUnlock()
-	if logFile == nil {
+	if logger == nil {
 		return
 	}
 	logger.Printf(prefix+format, v...)

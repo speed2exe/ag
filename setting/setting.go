@@ -152,13 +152,14 @@ func InitA2AServer() (*Settings, error) {
 
 func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
-	defs := p.flagDefsForMode(m)
-	s, err := parseConfigWithDefs(m, &p, defs, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
-	if errors.Is(err, errHelp) {
-		printHelp(os.Stdout, os.Args[0], defs, m)
-		os.Exit(0)
+	if err := p.parse(m, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin); err != nil {
+		if errors.Is(err, errHelp) {
+			printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(m), m)
+			os.Exit(0)
+		}
+		return nil, err
 	}
-	return s, err
+	return &p, nil
 }
 
 // parseConfig resolves Settings from explicit inputs so configuration parsing
@@ -171,24 +172,23 @@ func parseConfig(
 	stdin io.Reader,
 ) (*Settings, error) {
 	p := defaultSettings()
-	return parseConfigWithDefs(m, &p, p.flagDefsForMode(m), argv, lookupEnv, stdinIsTerm, stdin)
+	if err := p.parse(m, argv, lookupEnv, stdinIsTerm, stdin); err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
-func parseConfigWithDefs(
+func (p *Settings) parse(
 	m mode,
-	p *Settings,
-	defs []flagDef,
 	argv []string,
 	lookupEnv func(string) (string, bool),
 	stdinIsTerm bool,
 	stdin io.Reader,
-) (*Settings, error) {
+) error {
+	defs := p.flagDefsForMode(m)
 	cliArgs, err := parseCliArgs(argv, defs)
 	if err != nil {
-		if errors.Is(err, errHelp) {
-			return nil, errHelp
-		}
-		return nil, fmt.Errorf("error parsing command-line arguments: %w", err)
+		return fmt.Errorf("error parsing command-line arguments: %w", err)
 	}
 
 	for _, f := range defs {
@@ -198,42 +198,42 @@ func parseConfigWithDefs(
 		if !hasCLI || f.additive {
 			if value, ok := lookupEnv(envName); ok {
 				if err := f.apply(value); err != nil {
-					return nil, fmt.Errorf("error parsing environment variable %s: %w", envName, err)
+					return fmt.Errorf("error parsing environment variable %s: %w", envName, err)
 				}
 				applied = true
 			}
 		}
 		if hasCLI {
 			if err := f.apply(cliValues...); err != nil {
-				return nil, fmt.Errorf("error parsing command-line argument --%s: %w", f.name, err)
+				return fmt.Errorf("error parsing command-line argument --%s: %w", f.name, err)
 			}
 			applied = true
 		}
 		if f.required && !applied {
-			return nil, fmt.Errorf("missing required setting: --%s or environment variable %s", f.name, envName)
+			return fmt.Errorf("missing required setting: --%s or environment variable %s", f.name, envName)
 		}
 	}
 
-	if m == modeCLI {
+	switch m {
+	case modeCLI:
 		if p.SessionKey != "" && p.ContextId != "" {
-			return nil, fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+			return fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 		}
 		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
-			return nil, fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
+			return fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
 		}
 		if !stdinIsTerm && stdin != nil {
 			bs, err := io.ReadAll(stdin)
 			if err != nil {
-				return nil, fmt.Errorf("error reading user input from stdin: %w", err)
+				return fmt.Errorf("error reading user input from stdin: %w", err)
 			}
 			p.UserInput = string(bs)
 		}
-	}
-	if m == modeA2AServer {
+	case modeA2AServer:
 		if strings.TrimSpace(p.A2aServerDataDir) == "" {
-			return nil, fmt.Errorf("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
+			return fmt.Errorf("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
 		}
 	}
 
-	return p, nil
+	return nil
 }

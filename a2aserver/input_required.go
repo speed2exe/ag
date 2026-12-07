@@ -97,10 +97,7 @@ func buildInputRequiredEvent(
 	inputPrompt string,
 	inputMeta map[string]any,
 ) *a2a.TaskStatusUpdateEvent {
-	statusPart := &a2a.Part{
-		Content:   a2a.Text(inputPrompt),
-		MediaType: cmp.Or(outputMediaType, defaultOutputMimeType),
-	}
+	var statusPart *a2a.Part
 	if outputMediaType == jsonOutputMimeType {
 		payload := map[string]any{"prompt": inputPrompt}
 		if len(inputMeta) > 0 {
@@ -109,6 +106,11 @@ func buildInputRequiredEvent(
 		statusPart = &a2a.Part{
 			Content:   a2a.Data{Value: payload},
 			MediaType: jsonOutputMimeType,
+		}
+	} else {
+		statusPart = &a2a.Part{
+			Content:   a2a.Text(inputPrompt),
+			MediaType: cmp.Or(outputMediaType, defaultOutputMimeType),
 		}
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)

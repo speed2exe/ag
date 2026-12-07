@@ -58,7 +58,7 @@ type Server struct {
 
 // New initializes persistent stores, binds network listeners, constructs the
 // AgentCard(s), and wires all A2A v1.0 (and optional v0.3 compat / gRPC) handlers.
-func New(rt *app.Runtime) (*Server, error) {
+func New(rt *app.Runtime) (srv *Server, err error) {
 	if rt == nil || rt.Settings == nil {
 		return nil, errors.New("runtime and settings are required")
 	}
@@ -79,9 +79,8 @@ func New(rt *app.Runtime) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	ok := false
 	defer func() {
-		if ok {
+		if err == nil {
 			return
 		}
 		_ = httpLn.Close()
@@ -151,7 +150,6 @@ func New(rt *app.Runtime) (*Server, error) {
 		}
 	}
 
-	ok = true
 	return &Server{
 		publicCard:   publicCard,
 		httpBaseURL:  httpBaseURL,
@@ -165,7 +163,7 @@ func New(rt *app.Runtime) (*Server, error) {
 }
 
 func initStores(dataDir string, requireAuth bool) (*fileTaskStore, *filePushConfigStore, *contextMapStore, error) {
-	taskStore, err := newFileTaskStore(filepath.Join(dataDir, "tasks"), &fileTaskStoreConfig{requireAuth: requireAuth})
+	taskStore, err := newFileTaskStore(filepath.Join(dataDir, "tasks"), requireAuth)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
 	}

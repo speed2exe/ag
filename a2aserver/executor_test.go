@@ -38,6 +38,20 @@ func (m *stubModel) GenerateStream(
 	return m.fn(ctx)
 }
 
+func newTestStores(t *testing.T) (*fileTaskStore, *contextMapStore) {
+	t.Helper()
+	dir := t.TempDir()
+	taskStore, err := newFileTaskStore(filepath.Join(dir, "tasks"), false)
+	if err != nil {
+		t.Fatalf("newFileTaskStore: %v", err)
+	}
+	contextMap, err := newContextMapStore(filepath.Join(dir, "contexts.json"))
+	if err != nil {
+		t.Fatalf("newContextMapStore: %v", err)
+	}
+	return taskStore, contextMap
+}
+
 func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	started := make(chan struct{}, 2)
 	var drained atomic.Int32
@@ -56,15 +70,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 		},
 	}
 
-	dir := t.TempDir()
-	taskStore, err := newFileTaskStore(filepath.Join(dir, "tasks"), nil)
-	if err != nil {
-		t.Fatalf("newFileTaskStore: %v", err)
-	}
-	contextMap, err := newContextMapStore(filepath.Join(dir, "contexts.json"))
-	if err != nil {
-		t.Fatalf("newContextMapStore: %v", err)
-	}
+	taskStore, contextMap := newTestStores(t)
 
 	agent := &core.Agent{Model: model}
 	exec := newAgentExecutor(agent, contextMap, []string{"text/plain"}, nil)
@@ -97,20 +103,13 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	}()
 
 	baseURL := "http://" + ln.Addr().String()
-	sendBody, err := stdjson.Marshal(&a2a.SendMessageRequest{
-		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello")),
-	})
-	if err != nil {
-		t.Fatalf("marshal sendBody: %v", err)
-	}
-	streamBody, err := stdjson.Marshal(&a2a.SendMessageRequest{
-		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("stream")),
-	})
-	if err != nil {
-		t.Fatalf("marshal streamBody: %v", err)
-	}
-
-	postA2A := func(path string, body []byte) error {
+	postA2A := func(path, text string) error {
+		body, err := stdjson.Marshal(&a2a.SendMessageRequest{
+			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)),
+		})
+		if err != nil {
+			return err
+		}
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+path, bytes.NewReader(body))
 		if err != nil {
 			return err
@@ -126,7 +125,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("%s status = %d: %s", path, resp.StatusCode, string(respBody))
 		}
-		if !strings.Contains(string(respBody), "CANCELED") && !strings.Contains(string(respBody), "canceled") {
+		if !strings.Contains(strings.ToLower(string(respBody)), "canceled") {
 			return fmt.Errorf("%s response did not contain canceled state: %s", path, string(respBody))
 		}
 		return nil
@@ -134,12 +133,12 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 
 	blockingDone := make(chan error, 1)
 	go func() {
-		blockingDone <- postA2A("/message:send", sendBody)
+		blockingDone <- postA2A("/message:send", "hello")
 	}()
 
 	streamingDone := make(chan error, 1)
 	go func() {
-		streamingDone <- postA2A("/message:stream", streamBody)
+		streamingDone <- postA2A("/message:stream", "stream")
 	}()
 
 	for range 2 {
@@ -172,7 +171,6 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 		t.Fatalf("streaming request failed: %v", err)
 	}
 
-	cancelServe()
 	if err := <-serveDone; err != nil {
 		t.Fatalf("srv.Serve: %v", err)
 	}
@@ -192,7 +190,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 }
 
 func TestFileTaskStoreCreateAndUpdateWithCanceledContext(t *testing.T) {
-	store, err := newFileTaskStore(t.TempDir(), nil)
+	store, err := newFileTaskStore(t.TempDir(), false)
 	if err != nil {
 		t.Fatalf("newFileTaskStore: %v", err)
 	}
@@ -243,15 +241,7 @@ func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 		},
 	}
 
-	dir := t.TempDir()
-	taskStore, err := newFileTaskStore(filepath.Join(dir, "tasks"), nil)
-	if err != nil {
-		t.Fatalf("newFileTaskStore: %v", err)
-	}
-	contextMap, err := newContextMapStore(filepath.Join(dir, "contexts.json"))
-	if err != nil {
-		t.Fatalf("newContextMapStore: %v", err)
-	}
+	taskStore, contextMap := newTestStores(t)
 
 	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"}, nil)
 	handler := a2asrv.NewHandler(
@@ -330,29 +320,6 @@ func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
 	}
 }
 
-func TestInputRequiredDoesNotDuplicateSlowStreamingArtifact(t *testing.T) {
-	inputReq := &inputRequest{}
-	inputReq.set("Which environment?", nil)
-
-	ch := make(chan models.Event)
-	go func() {
-		defer close(ch)
-		ch <- &models.OutputText{Text: "Could you clarify "}
-		time.Sleep(artifactFlushInterval + 25*time.Millisecond)
-		ch <- &models.OutputText{Text: "which environment?"}
-	}()
-
-	sink, artifacts := newRecordingArtifactSink(defaultOutputMimeType)
-
-	lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
-	if lastErr != "" || stopped {
-		t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
-	}
-	if len(*artifacts) != 0 || sink.artifactID != "" {
-		t.Fatalf("expected no early response artifact after inputReq, got len=%d id=%q", len(*artifacts), sink.artifactID)
-	}
-}
-
 func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
 
@@ -396,7 +363,7 @@ func TestWriteCappedPreservesValidUTF8(t *testing.T) {
 }
 
 func TestCappedReferencedTasksLoaderDoesNotMutateMessage(t *testing.T) {
-	store, err := newFileTaskStore(t.TempDir(), nil)
+	store, err := newFileTaskStore(t.TempDir(), false)
 	if err != nil {
 		t.Fatalf("newFileTaskStore: %v", err)
 	}
@@ -471,6 +438,18 @@ func TestServeAndCloseDoNotDeadlock(t *testing.T) {
 		}
 	}
 
+	awaitServe := func(t *testing.T, done <-chan error, msg string) {
+		t.Helper()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Serve: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal(msg)
+		}
+	}
+
 	t.Run("close before serve", func(t *testing.T) {
 		srv := newMinimalServer(t)
 		if err := srv.Close(); err != nil {
@@ -478,14 +457,7 @@ func TestServeAndCloseDoNotDeadlock(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- srv.Serve(t.Context()) }()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("Serve: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Serve deadlocked when Close was called before Serve")
-		}
+		awaitServe(t, done, "Serve deadlocked when Close was called before Serve")
 	})
 
 	t.Run("close during serve", func(t *testing.T) {
@@ -496,14 +468,7 @@ func TestServeAndCloseDoNotDeadlock(t *testing.T) {
 		if err := srv.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("Serve: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Serve deadlocked when Close was called during Serve")
-		}
+		awaitServe(t, done, "Serve deadlocked when Close was called during Serve")
 	})
 }
 

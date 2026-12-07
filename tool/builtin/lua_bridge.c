@@ -1,10 +1,13 @@
 #include "lua_bridge.h"
 
+#include <lauxlib.h>
+#include <lualib.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define AG_LUA_MAX_OUTPUT_BYTES (10 * 1024 * 1024)
+#define AG_LUA_CANCEL_HOOK_COUNT 10000
 
 struct ag_cancel_flag {
 	atomic_int canceled;
@@ -48,7 +51,7 @@ static int ag_lua_is_cancelled(lua_State *state) {
 static int ag_lua_install_hook(lua_State *state) {
 	lua_State *co = lua_tothread(state, 1);
 	if (co != NULL && lua_gethook(state) != NULL) {
-		lua_sethook(co, ag_cancel_hook, LUA_MASKCOUNT, 10000);
+		lua_sethook(co, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
 	}
 	return 0;
 }
@@ -145,19 +148,20 @@ static int ag_configure_runtime(lua_State *state) {
 		"  stdout:write('\\n') "
 		"end "
 		"local orig_create, resume = coroutine.create, coroutine.resume "
-		"function coroutine.create(fn) "
+		"local function safe_create(fn) "
 		"  local co = orig_create(fn) "
 		"  install_hook(co) "
 		"  return co "
 		"end "
+		"coroutine.create = safe_create "
+		"local function check_resume(ok, ...) "
+		"  if not ok then error((...), 2) end "
+		"  return ... "
+		"end "
 		"function coroutine.wrap(fn) "
-		"  local co = coroutine.create(fn) "
-		"  local function check(ok, ...) "
-		"    if not ok then error((...), 2) end "
-		"    return ... "
-		"  end "
+		"  local co = safe_create(fn) "
 		"  return function(...) "
-		"    return check(resume(co, ...)) "
+		"    return check_resume(resume(co, ...)) "
 		"  end "
 		"end "
 		"local function check_cancel(ok, ...) "
@@ -191,7 +195,7 @@ static int ag_configure_runtime(lua_State *state) {
 		"end "
 		"loadfile = safe_loadfile "
 		"function dofile(filename) "
-		"  local fn, err = safe_loadfile(filename, 't') "
+		"  local fn, err = safe_loadfile(filename) "
 		"  if not fn then error(err, 2) end "
 		"  return fn() "
 		"end "
@@ -208,7 +212,7 @@ static int ag_configure_runtime(lua_State *state) {
 		"  if not filename then "
 		"    return err "
 		"  end "
-		"  local fn, load_err = safe_loadfile(filename, 't') "
+		"  local fn, load_err = safe_loadfile(filename) "
 		"  if not fn then "
 		"    error(\"error loading module '\" .. name .. \"' from file '\" .. filename .. \"':\\n\\t\" .. tostring(load_err), 2) "
 		"  end "
@@ -278,15 +282,12 @@ int ag_lua_run(
 	if (cancel_flag != NULL) {
 		lua_pushlightuserdata(sess->state, cancel_flag);
 		lua_setfield(sess->state, LUA_REGISTRYINDEX, "ag_cancel_flag");
+		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
 	}
 
 	if (ag_configure_runtime(sess->state) != LUA_OK) {
 		*error_message = ag_lua_error_message(sess->state, "failed to configure Lua runtime");
 		return 1;
-	}
-
-	if (cancel_flag != NULL) {
-		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, 10000);
 	}
 
 	int status = luaL_loadbufferx(sess->state, script, script_size, name, "t");

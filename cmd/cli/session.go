@@ -13,17 +13,21 @@ import (
 )
 
 func resolveInitialContextId(settings *setting.Settings) string {
-	ctxId := settings.ContextId
-	if settings.SessionKey != "" {
-		if sessions, err := fileutil.LoadStringMap(settings.SessionPath); err != nil {
-			log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
-		} else if sessCtxId, exists := sessions[settings.SessionKey]; exists {
-			ctxId = sessCtxId
-		} else if len(sessions) > 0 {
-			log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
-		}
+	if settings.SessionKey == "" {
+		return settings.ContextId
 	}
-	return ctxId
+	sessions, err := fileutil.LoadStringMap(settings.SessionPath)
+	if err != nil {
+		log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
+		return settings.ContextId
+	}
+	if sessCtxId, exists := sessions[settings.SessionKey]; exists {
+		return sessCtxId
+	}
+	if len(sessions) > 0 {
+		log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
+	}
+	return settings.ContextId
 }
 
 func persistSessionIfEnabled(settings *setting.Settings, ctxId string) {

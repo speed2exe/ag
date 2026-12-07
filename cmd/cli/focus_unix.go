@@ -48,8 +48,6 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 		log.Warnf("failed to get terminal state for focus tracking: %v", err)
 		return nil
 	}
-	oldState := *termios
-
 	newState := *termios
 	newState.Lflag &^= unix.ICANON | unix.ECHO
 	newState.Cc[unix.VMIN] = 0
@@ -64,7 +62,7 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 		p.Flush()
 	}
 	afterStop := func() {
-		if err := unix.IoctlSetTermios(stdinFd, ioctlWriteTermios, &oldState); err != nil {
+		if err := unix.IoctlSetTermios(stdinFd, ioctlWriteTermios, termios); err != nil {
 			log.Warnf("failed to restore terminal state after focus tracking: %v", err)
 		}
 	}

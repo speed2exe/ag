@@ -5,8 +5,6 @@
 #include <stdio.h>
 
 #include <lua.h>
-#include <lauxlib.h>
-#include <lualib.h>
 
 typedef struct ag_cancel_flag ag_cancel_flag;
 

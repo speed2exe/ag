@@ -14,27 +14,28 @@ import (
 type subagentObserver struct {
 	p          *printer.Printer
 	mu         sync.Mutex
-	stack      []*render.EventPrinter
+	root       *render.EventPrinter
+	subagents  []*render.EventPrinter
 	nextTurn   uint64
 	activeTurn uint64
 }
 
 func newSubagentObserver(p *printer.Printer) *subagentObserver {
 	return &subagentObserver{
-		p:     p,
-		stack: []*render.EventPrinter{render.NewEventPrinter(p)},
+		p:    p,
+		root: render.NewEventPrinter(p),
 	}
 }
 
 func (o *subagentObserver) resetSubagentsLocked() {
-	if len(o.stack) <= 1 {
+	if len(o.subagents) == 0 {
 		return
 	}
-	for _, ep := range o.stack[1:] {
+	for _, ep := range o.subagents {
 		ep.FinishCurrentOutput()
 	}
-	clear(o.stack[1:])
-	o.stack = o.stack[:1]
+	clear(o.subagents)
+	o.subagents = o.subagents[:0]
 	o.p.ResetIndent()
 }
 
@@ -61,13 +62,13 @@ func (o *subagentObserver) beginTurn() func() {
 func (o *subagentObserver) printRoot(ev models.Event) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.stack[0].Print(ev)
+	o.root.Print(ev)
 }
 
 func (o *subagentObserver) finishRoot() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.stack[0].FinishCurrentOutput()
+	o.root.FinishCurrentOutput()
 }
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
@@ -77,11 +78,14 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 		o.mu.Unlock()
 		return func(models.Event) {}, func(string) {}
 	}
-	parentEP := o.stack[len(o.stack)-1]
+	parentEP := o.root
+	if len(o.subagents) > 0 {
+		parentEP = o.subagents[len(o.subagents)-1]
+	}
 	parentEP.FinishCurrentOutput()
 	o.p.Indent()
 	ep := render.NewEventPrinter(o.p)
-	o.stack = append(o.stack, ep)
+	o.subagents = append(o.subagents, ep)
 	o.mu.Unlock()
 
 	onEvent := func(ev models.Event) {
@@ -105,8 +109,8 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 			o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
 		}
 		o.p.UnIndent()
-		if idx := slices.Index(o.stack[1:], ep); idx >= 0 {
-			o.stack = slices.Delete(o.stack, idx+1, idx+2)
+		if idx := slices.Index(o.subagents, ep); idx >= 0 {
+			o.subagents = slices.Delete(o.subagents, idx, idx+1)
 		}
 	}
 	return onEvent, onDone

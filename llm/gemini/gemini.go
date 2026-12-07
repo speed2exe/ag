@@ -67,11 +67,22 @@ type streamState struct {
 	fnCalls []*pendingFnCall
 }
 
+func (s *streamState) addThoughtSignature(sig *string) {
+	if v := deref(sig); v != "" {
+		s.pendingThoughts = append(s.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(v)}))
+	}
+}
+
 func (s *streamState) recordHopUsage(u *interactions.Usage) {
 	if u == nil {
 		return
 	}
-	tu := tokenUsageFromGemini(u)
+	tu := models.TokenUsage{
+		InputTokens:           deref(u.TotalInputTokens),
+		InputTokensCached:     deref(u.TotalCachedTokens),
+		OutputTokens:          deref(u.TotalOutputTokens),
+		OutputTokensReasoning: deref(u.TotalThoughtTokens),
+	}
 	if tu.IsZero() {
 		return
 	}
@@ -96,21 +107,29 @@ func (s *streamState) totalUsage() *models.TokenUsage {
 	return &tot
 }
 
+func (c *pendingFnCall) emit(emit func(models.Event) bool) bool {
+	return provider.EmitFnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs), emit)
+}
+
+func (s *streamState) fnCallIndex(index int) int {
+	return slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
+}
+
 func (s *streamState) flushFnCall(index int, emit func(models.Event) bool) bool {
-	i := slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
+	i := s.fnCallIndex(index)
 	if i < 0 {
 		return true
 	}
 	call := s.fnCalls[i]
 	s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
-	return provider.EmitFnCall(call.callID, call.name, cmp.Or(call.deltaArgs.String(), call.startArgs), emit)
+	return call.emit(emit)
 }
 
 func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
 	calls := s.fnCalls
 	s.fnCalls = nil
 	for _, call := range calls {
-		if !provider.EmitFnCall(call.callID, call.name, cmp.Or(call.deltaArgs.String(), call.startArgs), emit) {
+		if !call.emit(emit) {
 			return false
 		}
 	}
@@ -265,9 +284,7 @@ func (c *Client) handleStepStart(
 		if !state.flushAllFnCalls(emit) {
 			return false, nil
 		}
-		if sig := deref(thought.GetSignature()); sig != "" {
-			state.pendingThoughts = append(state.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
-		}
+		state.addThoughtSignature(thought.GetSignature())
 		for _, item := range thought.GetSummary() {
 			if item.TextContent != nil && item.TextContent.Text != "" {
 				if !emit(&models.OutputReasoning{Reasoning: item.TextContent.Text}) {
@@ -290,7 +307,7 @@ func (c *Client) handleStepStart(
 		}
 		return true, nil
 	}
-	if slices.ContainsFunc(state.fnCalls, func(c *pendingFnCall) bool { return c.index == start.Index }) {
+	if state.fnCallIndex(start.Index) >= 0 {
 		if !state.flushAllFnCalls(emit) {
 			return false, nil
 		}
@@ -318,15 +335,6 @@ func (c *Client) handleStepStart(
 	return true, nil
 }
 
-func tokenUsageFromGemini(u *interactions.Usage) models.TokenUsage {
-	return models.TokenUsage{
-		InputTokens:           deref(u.TotalInputTokens),
-		InputTokensCached:     deref(u.TotalCachedTokens),
-		OutputTokens:          deref(u.TotalOutputTokens),
-		OutputTokensReasoning: deref(u.TotalThoughtTokens),
-	}
-}
-
 func translateStepDelta(delta *interactions.StepDelta, state *streamState) models.Event {
 	if delta == nil {
 		return nil
@@ -341,12 +349,10 @@ func translateStepDelta(delta *interactions.StepDelta, state *streamState) model
 			return &models.OutputReasoning{Reasoning: thought.Text}
 		}
 	case interactions.StepDeltaDataTypeThoughtSignature:
-		if sig := deref(delta.GetDeltaThoughtSignature().GetSignature()); sig != "" {
-			state.pendingThoughts = append(state.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(sig)}))
-		}
+		state.addThoughtSignature(delta.GetDeltaThoughtSignature().GetSignature())
 	case interactions.StepDeltaDataTypeArgumentsDelta:
 		if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
-			if i := slices.IndexFunc(state.fnCalls, func(c *pendingFnCall) bool { return c.index == delta.Index }); i >= 0 {
+			if i := state.fnCallIndex(delta.Index); i >= 0 {
 				state.fnCalls[i].deltaArgs.WriteString(args)
 			}
 		}

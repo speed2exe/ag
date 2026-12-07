@@ -6,8 +6,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -16,7 +14,6 @@ import (
 	"github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
 	xansi "github.com/charmbracelet/x/ansi"
-	"golang.org/x/term"
 )
 
 const (
@@ -33,13 +30,12 @@ var (
 // wrapped to termWidth columns, with surrounding whitespace trimmed while
 // keeping ANSI escape codes intact.
 func renderCodeBlock(lang string, termWidth int, code string) (string, error) {
-	return renderMarkdown(max(0, termWidth), fencedCodeBlock(lang, code), true)
+	return renderMarkdown(termWidth, fencedCodeBlock(lang, code), true)
 }
 
 // renderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
 // wrapped to termWidth columns.
 func renderText(termWidth int, s string) (string, error) {
-	width := max(0, termWidth)
 	for depth := 0; ; depth++ {
 		s = strings.TrimSpace(s)
 		if s == "" {
@@ -51,7 +47,7 @@ func renderText(termWidth int, s string) (string, error) {
 		switch s[0] {
 		case '-':
 			if strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n") {
-				return renderMarkdown(width, fencedCodeBlock("yaml", s), false)
+				return renderMarkdown(termWidth, fencedCodeBlock("yaml", s), false)
 			}
 		case '"':
 			var un string
@@ -61,7 +57,7 @@ func renderText(termWidth int, s string) (string, error) {
 			}
 		case '{':
 			if jsontext.Value(s).IsValid() {
-				return renderMarkdown(width, fencedCodeBlock("json", s), false)
+				return renderMarkdown(termWidth, fencedCodeBlock("json", s), false)
 			}
 		case '<': // likely HTML
 			if md, err := htmltomarkdown.ConvertString(s); err == nil && md != s {
@@ -71,7 +67,7 @@ func renderText(termWidth int, s string) (string, error) {
 		}
 		break
 	}
-	return renderMarkdown(width, s, false)
+	return renderMarkdown(termWidth, s, false)
 }
 
 func fencedCodeBlock(lang, body string) string {
@@ -89,6 +85,7 @@ func fencedCodeBlock(lang, body string) string {
 }
 
 func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
+	termWidth = max(0, termWidth)
 	rendererMu.Lock()
 	r, ok := glamourCache[termWidth]
 	if !ok {
@@ -132,23 +129,6 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-// terminalWidth returns the detected terminal width in columns, checking
-// stdout/stderr/stdin TTYs and falling back to $COLUMNS (or 0 if unknown).
-func terminalWidth() int {
-	for _, f := range []*os.File{os.Stdout, os.Stderr, os.Stdin} {
-		fd := int(f.Fd())
-		if term.IsTerminal(fd) {
-			if w, _, err := term.GetSize(fd); err == nil && w > 0 {
-				return w
-			}
-		}
-	}
-	if w, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && w > 0 {
-		return w
-	}
-	return 0
-}
-
 // trimANSISpace trims whitespace from the requested sides of s while keeping
 // surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, left, right bool) string {
@@ -161,8 +141,7 @@ func trimANSISpace(s string, left, right bool) string {
 			size = 1
 			seq = rest[:1]
 		}
-		isANSI := seq[0] == '\x1b'
-		if isANSI {
+		if seq[0] == '\x1b' {
 			if firstStart == -1 {
 				if left {
 					leadingANSI.WriteString(seq)
@@ -199,12 +178,7 @@ func trimANSISpace(s string, left, right bool) string {
 	if leadingANSI.Len() == 0 && trailingANSI.Len() == 0 {
 		return s[start:end]
 	}
-	var b strings.Builder
-	b.Grow(leadingANSI.Len() + (end - start) + trailingANSI.Len())
-	b.WriteString(leadingANSI.String())
-	b.WriteString(s[start:end])
-	b.WriteString(trailingANSI.String())
-	return b.String()
+	return leadingANSI.String() + s[start:end] + trailingANSI.String()
 }
 
 func clearStylePrimitive(s *ansi.StylePrimitive) {

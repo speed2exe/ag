@@ -37,9 +37,6 @@ func SaveStringMap(path string, m map[string]string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create directory: %w", err)
 	}
-	if m == nil {
-		m = map[string]string{}
-	}
 	data, err := json.Marshal(m, json.Deterministic(true))
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)

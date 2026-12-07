@@ -6,7 +6,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/mattn/go-runewidth"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
@@ -107,31 +106,30 @@ func (ep *EventPrinter) finishFnArgs() {
 		return
 	}
 
-	var rendered bool
 	switch toolName {
 	case models.BashToolName:
-		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok {
-			rendered = ep.renderCodeArgs("bash", models.BashToolName, rawArgs, input.Command,
-				printer.ColorBlue, "$ ", printer.Reset)
+		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok &&
+			ep.renderCodeArgs(models.BashToolName, rawArgs, input.Command,
+				printer.ColorBlue, "$ ", printer.Reset) {
+			return
 		}
 	case models.LuaToolName:
-		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok {
-			rendered = ep.renderCodeArgs("lua", models.LuaToolName, rawArgs, input.Script,
-				printer.ColorPurple, "$ ", sanitizeTerminal(input.Name), printer.Reset, "\n")
+		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok &&
+			ep.renderCodeArgs(models.LuaToolName, rawArgs, input.Script,
+				printer.ColorPurple, "$ ", sanitizeTerminal(input.Name), printer.Reset, "\n") {
+			return
 		}
 	}
-	if !rendered {
-		ep.printer.Print(printer.Reset, "\n")
-	}
+	ep.printer.Print(printer.Reset, "\n")
 }
 
-func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, header ...string) bool {
-	termWidth, leftOffset := ep.effectiveTerminalWidth(), ep.printer.IndentWidth()
-	rendered, err := renderCodeBlock(lang, termWidth-leftOffset, sanitizeTerminal(code))
+func (ep *EventPrinter) renderCodeArgs(toolName, rawArgs, code string, header ...string) bool {
+	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
+	rendered, err := renderCodeBlock(toolName, termWidth-leftOffset, sanitizeTerminal(code))
 	if err != nil {
-		log.Errorf("failed to render %s code block: %v", lang, err)
+		log.Errorf("failed to render %s code block: %v", toolName, err)
 		return false
 	}
-	ep.replaceOutput(sanitizeTerminal(rawArgs), termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName), rendered, header...)
+	ep.replaceOutput(sanitizeTerminal(rawArgs), termWidth, leftOffset, badgeWidth+leftOffset+len(toolName), rendered, header...)
 	return true
 }

@@ -68,19 +68,20 @@ func frontmatterString(m map[string]any, key string) string {
 
 func frontmatterStringSlice(m map[string]any, key string) []string {
 	var out []string
+	add := func(s string) {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
 	switch list := m[key].(type) {
 	case []string:
 		for _, item := range list {
-			if t := strings.TrimSpace(item); t != "" {
-				out = append(out, t)
-			}
+			add(item)
 		}
 	case []any:
 		for _, item := range list {
 			if s, ok := item.(string); ok {
-				if t := strings.TrimSpace(s); t != "" {
-					out = append(out, t)
-				}
+				add(s)
 			}
 		}
 	}

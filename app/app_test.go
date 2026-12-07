@@ -210,12 +210,18 @@ func TestSubagentCanceledContextSkipsRunnerAndObserver(t *testing.T) {
 	}
 }
 
-func TestSubagentContextIdContinuationAndErrors(t *testing.T) {
+func openTestStore(t *testing.T) *store.Store {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestSubagentContextIdContinuationAndErrors(t *testing.T) {
+	st := openTestStore(t)
 
 	var seenPrompts [][]string
 	model := &stubModel{
@@ -338,10 +344,7 @@ func TestSubagentWithoutStoreOmitsContextId(t *testing.T) {
 }
 
 func TestSubagentSaveFailureOmitsContextId(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
+	st := openTestStore(t)
 	// Close store so SaveContext fails while Store != nil.
 	_ = st.Close()
 
@@ -367,11 +370,7 @@ func TestSubagentSaveFailureOmitsContextId(t *testing.T) {
 }
 
 func TestSubagentBrokenContextChainFailsFast(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openTestStore(t)
 
 	// Save a child context pointing to a missing parent context.
 	if err := st.SaveContext("broken-child", []models.Message{
@@ -400,11 +399,25 @@ func TestSubagentBrokenContextChainFailsFast(t *testing.T) {
 }
 
 func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+	st := openTestStore(t)
+	callAgentEvents := func(id string, in models.AgentInput) []models.Event {
+		args, _ := json.Marshal(in)
+		return []models.Event{
+			&models.OutputFnCall{CallId: id, Name: models.AgentToolName},
+			&models.OutputFnArgs{Args: string(args)},
+		}
 	}
-	defer func() { _ = st.Close() }()
+	lastToolResult := func(messages []models.Message) string {
+		if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
+			return tcs.Items[0].Result
+		}
+		return ""
+	}
+	lastAgentOutput := func(messages []models.Message) models.AgentOutput {
+		var out models.AgentOutput
+		_ = json.Unmarshal([]byte(lastToolResult(messages)), &out)
+		return out
+	}
 
 	// Seed another tenant's context in the shared store.
 	if err := st.SaveContext("other-tenant-ctx", []models.Message{
@@ -442,53 +455,23 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 			switch step {
 			case 1:
 				// Attempt cross-tenant access (must fail).
-				args, _ := json.Marshal(models.AgentInput{ContextId: "other-tenant-ctx", Prompts: "sub:steal"})
-				return []models.Event{
-					&models.OutputFnCall{CallId: "c1", Name: models.AgentToolName},
-					&models.OutputFnArgs{Args: string(args)},
-				}
+				return callAgentEvents("c1", models.AgentInput{ContextId: "other-tenant-ctx", Prompts: "sub:steal"})
 			case 2:
 				// Record error from step 1, then spawn a fresh subagent.
-				if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
-					restrictedErr = tcs.Items[0].Result
-				}
-				args, _ := json.Marshal(models.AgentInput{Prompts: "sub:one"})
-				return []models.Event{
-					&models.OutputFnCall{CallId: "c2", Name: models.AgentToolName},
-					&models.OutputFnArgs{Args: string(args)},
-				}
+				restrictedErr = lastToolResult(messages)
+				return callAgentEvents("c2", models.AgentInput{Prompts: "sub:one"})
 			case 3:
 				// Continue the freshly minted subagent within the same turn.
-				if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
-					var out models.AgentOutput
-					_ = json.Unmarshal([]byte(tcs.Items[0].Result), &out)
-					firstSubCtxID = out.ContextId
-				}
-				args, _ := json.Marshal(models.AgentInput{ContextId: firstSubCtxID, Prompts: "sub:two"})
-				return []models.Event{
-					&models.OutputFnCall{CallId: "c3", Name: models.AgentToolName},
-					&models.OutputFnArgs{Args: string(args)},
-				}
+				firstSubCtxID = lastAgentOutput(messages).ContextId
+				return callAgentEvents("c3", models.AgentInput{ContextId: firstSubCtxID, Prompts: "sub:two"})
 			case 4:
-				if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
-					var out models.AgentOutput
-					_ = json.Unmarshal([]byte(tcs.Items[0].Result), &out)
-					continuedSubReply = out.LastResponseText
-				}
+				continuedSubReply = lastAgentOutput(messages).LastResponseText
 				return []models.Event{&models.OutputText{Text: "turn1-done"}}
 			case 5:
 				// Turn 2: continue firstSubCtxID from loaded history.
-				args, _ := json.Marshal(models.AgentInput{ContextId: firstSubCtxID, Prompts: "sub:three"})
-				return []models.Event{
-					&models.OutputFnCall{CallId: "c4", Name: models.AgentToolName},
-					&models.OutputFnArgs{Args: string(args)},
-				}
+				return callAgentEvents("c4", models.AgentInput{ContextId: firstSubCtxID, Prompts: "sub:three"})
 			default:
-				if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
-					var out models.AgentOutput
-					_ = json.Unmarshal([]byte(tcs.Items[0].Result), &out)
-					nextTurnSubReply = out.LastResponseText
-				}
+				nextTurnSubReply = lastAgentOutput(messages).LastResponseText
 				return []models.Event{&models.OutputText{Text: "turn2-done"}}
 			}
 		},
@@ -528,15 +511,9 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 		handler: func(_ []string, _ []*tool.Tool, messages []models.Message) []models.Event {
 			// Child subagent tries to read other-tenant-ctx via its own agent tool.
 			if len(messages) == 2 { // UserPrompt + SystemReminder
-				args, _ := json.Marshal(models.AgentInput{ContextId: "other-tenant-ctx", Prompts: "steal"})
-				return []models.Event{
-					&models.OutputFnCall{CallId: "n1", Name: models.AgentToolName},
-					&models.OutputFnArgs{Args: string(args)},
-				}
+				return callAgentEvents("n1", models.AgentInput{ContextId: "other-tenant-ctx", Prompts: "steal"})
 			}
-			if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
-				nestedErr = tcs.Items[0].Result
-			}
+			nestedErr = lastToolResult(messages)
 			return []models.Event{&models.OutputText{Text: "child-done"}}
 		},
 	}

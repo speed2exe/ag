@@ -200,14 +200,10 @@ func boolFlag(dst *bool, name, desc string) flagDef {
 // is true, env or CLI values replace the default slice (and CLI overrides env);
 // otherwise values are appended.
 func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
-	defDisplay := ""
-	if replace {
-		defDisplay = strings.Join(*dst, ",")
-	}
 	return flagDef{
 		name:       name,
 		desc:       desc,
-		defDisplay: defDisplay,
+		defDisplay: strings.Join(*dst, ","),
 		additive:   !replace,
 		apply: func(values ...string) error {
 			if replace {

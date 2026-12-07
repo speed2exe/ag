@@ -55,13 +55,6 @@ func NewEventPrinter(p *printer.Printer) *EventPrinter {
 	return &EventPrinter{printer: p}
 }
 
-func (ep *EventPrinter) effectiveTerminalWidth() int {
-	if w := ep.printer.Width(); w > 0 {
-		return w
-	}
-	return terminalWidth()
-}
-
 func (ep *EventPrinter) spin() {
 	if !ep.printer.IsTTY() || ep.stopSpin != nil {
 		return
@@ -103,14 +96,7 @@ func (ep *EventPrinter) stopSpinner() {
 }
 
 func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
-	if len(trailing) == 0 {
-		ep.printer.Print(bgColor, " ", printer.Reset, " ")
-		return
-	}
-	args := make([]string, 0, 4+len(trailing))
-	args = append(args, bgColor, " ", printer.Reset, " ")
-	args = append(args, trailing...)
-	ep.printer.Print(args...)
+	ep.printer.Print(append([]string{bgColor, " ", printer.Reset, " "}, trailing...)...)
 }
 
 func (ep *EventPrinter) enterOutput(next outputKind) bool {
@@ -224,7 +210,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 			ep.printer.Print("\n")
 			return
 		}
-		termWidth, leftOffset := ep.effectiveTerminalWidth(), ep.printer.IndentWidth()
+		termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
 		if rendered, err := renderText(termWidth-leftOffset, text); err != nil {
 			log.Errorf("failed to render markdown: %v", err)
 			ep.printer.Print("\n")

@@ -78,10 +78,10 @@ func TestSkillMetadataAndSubsetClonesPreload(t *testing.T) {
 	if meta.Name != "demo" || meta.Description != "Demo skill" || meta.Category != "dev" {
 		t.Fatalf("unexpected metadata: %+v", meta)
 	}
-	if len(meta.Tags) != 1 || meta.Tags[0] != "go" {
+	if !slices.Equal(meta.Tags, []string{"go"}) {
 		t.Fatalf("unexpected tags: %v", meta.Tags)
 	}
-	if len(meta.Examples) != 1 || meta.Examples[0] != "run demo" {
+	if !slices.Equal(meta.Examples, []string{"run demo"}) {
 		t.Fatalf("unexpected examples: %v", meta.Examples)
 	}
 

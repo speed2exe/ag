@@ -43,11 +43,9 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 			normalize()
 			continue
 		case '\t':
-			nextStop := ((col / 8) + 1) * 8
-			if termWidth > 0 && nextStop > termWidth {
-				col = termWidth
-			} else {
-				col = nextStop
+			col = ((col / 8) + 1) * 8
+			if termWidth > 0 {
+				col = min(col, termWidth)
 			}
 			continue
 		}

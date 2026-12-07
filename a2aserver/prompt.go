@@ -139,11 +139,10 @@ func formatAnnotatedBlock(kind, filename, mediaType, body string) string {
 	if mediaType != "" {
 		attrs = append(attrs, "mediaType="+mediaType)
 	}
-	header := "[" + kind + "]"
 	if len(attrs) > 0 {
-		header = fmt.Sprintf("[%s (%s)]", kind, strings.Join(attrs, ", "))
+		return fmt.Sprintf("[%s (%s)]\n%s", kind, strings.Join(attrs, ", "), body)
 	}
-	return header + "\n" + body
+	return "[" + kind + "]\n" + body
 }
 
 func formatRawPart(filename, mediaType string, raw []byte) string {
@@ -165,9 +164,6 @@ func formatRawPart(filename, mediaType string, raw []byte) string {
 }
 
 func isTextualMediaType(mediaType string) bool {
-	if mediaType == "" {
-		return false
-	}
 	mt, _, err := mime.ParseMediaType(mediaType)
 	if err != nil {
 		return false

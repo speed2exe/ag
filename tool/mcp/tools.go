@@ -12,7 +12,7 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Tool) (*tool.Tool, error) {
+func convertGoSDKTool(session *mcp.ClientSession, serverName string, mt *mcp.Tool) (*tool.Tool, error) {
 	rawSchema := mt.InputSchema
 	if rawSchema == nil {
 		rawSchema = map[string]any{"type": "object"}
@@ -22,10 +22,10 @@ func convertGoSDKTool(session *mcp.ClientSession, cfg *serverConfig, mt *mcp.Too
 		return nil, fmt.Errorf("failed to marshal input schema: %w", err)
 	}
 	if jsontext.Value(schema).Kind() != '{' {
-		return nil, fmt.Errorf("input schema must be a JSON object, got %s", string(bytes.TrimSpace(schema)))
+		return nil, fmt.Errorf("input schema must be a JSON object, got %s", schema)
 	}
 	return &tool.Tool{
-		Name:        fmt.Sprintf("%s_%s", cfg.name, mt.Name),
+		Name:        serverName + "_" + mt.Name,
 		Description: new(mt.Description),
 		InputSchema: schema,
 		Call: func(ctx context.Context, args []byte) ([]byte, error) {

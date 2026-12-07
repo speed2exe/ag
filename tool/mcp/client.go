@@ -41,9 +41,7 @@ func (c *Clients) Close() {
 	}
 	c.closeOnce.Do(func() {
 		for _, s := range c.sessions {
-			if s != nil {
-				_ = s.Close()
-			}
+			_ = s.Close()
 		}
 	})
 }
@@ -98,12 +96,13 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 }
 
 func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
+	typ := strings.ToLower(strings.TrimSpace(cfg.Type))
 	switch {
 	case cfg.URL != "" && cfg.Command != "":
 		return nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
 		httpClient := httpClientWithHeaders(cfg.Headers)
-		switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
+		switch typ {
 		case "sse":
 			return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
 		case "", "http", "streamable_http", "streamable-http":
@@ -112,14 +111,12 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 			return nil, fmt.Errorf("unsupported MCP transport type %q for url server", cfg.Type)
 		}
 	case cfg.Command != "":
-		switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
-		case "", "stdio":
-			cmd := exec.Command(cfg.Command, cfg.Args...)
-			cmd.Env = buildEnv(cfg.Env)
-			return &mcp.CommandTransport{Command: cmd}, nil
-		default:
+		if typ != "" && typ != "stdio" {
 			return nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
 		}
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		cmd.Env = buildEnv(cfg.Env)
+		return &mcp.CommandTransport{Command: cmd}, nil
 	default:
 		return nil, errors.New(`one of "url" or "command" must be set`)
 	}
@@ -147,7 +144,7 @@ func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverCo
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to list tools: %w", err)
 		}
-		t, err := convertGoSDKTool(session, cfg, mt)
+		t, err := convertGoSDKTool(session, cfg.name, mt)
 		if err != nil {
 			logf("warning: MCP config server %q: failed to convert tool %q: %v; skipping\n", cfg.name, mt.Name, err)
 			continue
@@ -167,7 +164,7 @@ func httpClientWithHeaders(headers map[string]string) *http.Client {
 	if len(headers) == 0 {
 		return nil
 	}
-	return &http.Client{Transport: headerRoundTripper(maps.Clone(headers))}
+	return &http.Client{Transport: headerRoundTripper(headers)}
 }
 
 type headerRoundTripper map[string]string

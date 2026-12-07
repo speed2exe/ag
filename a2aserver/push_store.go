@@ -68,8 +68,12 @@ func newFilePushConfigStore(dir string) (*filePushConfigStore, error) {
 	return s, nil
 }
 
-func (s *filePushConfigStore) filePath(taskID a2a.TaskID) string {
-	return jsonFilePath(s.dir, string(taskID))
+func clonePushConfig(cfg *a2a.PushConfig) *a2a.PushConfig {
+	cp := *cfg
+	if cfg.Auth != nil {
+		cp.Auth = new(*cfg.Auth)
+	}
+	return &cp
 }
 
 // Save implements push.ConfigStore.
@@ -78,10 +82,7 @@ func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 		return nil, fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
 	}
 
-	toSave, err := deepCopyA2A(config)
-	if err != nil {
-		return nil, err
-	}
+	toSave := clonePushConfig(config)
 	if toSave.ID == "" {
 		toSave.ID = a2a.NewMessageID()
 	}
@@ -90,7 +91,7 @@ func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	if err := s.saveTaskConfig(taskID, toSave); err != nil {
 		return nil, err
 	}
-	return deepCopyA2A(toSave)
+	return clonePushConfig(toSave), nil
 }
 
 func (s *filePushConfigStore) saveTaskConfig(taskID a2a.TaskID, toSave *a2a.PushConfig) error {
@@ -126,7 +127,7 @@ func (s *filePushConfigStore) Get(_ context.Context, taskID a2a.TaskID, configID
 	if cfg == nil {
 		return nil, push.ErrPushConfigNotFound
 	}
-	return deepCopyA2A(cfg)
+	return clonePushConfig(cfg), nil
 }
 
 // List implements push.ConfigStore.
@@ -135,18 +136,10 @@ func (s *filePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a
 	configs := s.configs[taskID]
 	s.mu.RUnlock()
 
-	if len(configs) == 0 {
-		return []*a2a.PushConfig{}, nil
-	}
 	ids := slices.Sorted(maps.Keys(configs))
-
 	result := make([]*a2a.PushConfig, 0, len(ids))
 	for _, id := range ids {
-		cp, err := deepCopyA2A(configs[id])
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, cp)
+		result = append(result, clonePushConfig(configs[id]))
 	}
 	return result, nil
 }
@@ -180,7 +173,7 @@ func (s *filePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) er
 }
 
 func (s *filePushConfigStore) commitTaskConfigs(taskID a2a.TaskID, next map[string]*a2a.PushConfig) error {
-	if err := writeStdJSONAtomic(s.filePath(taskID), next); err != nil {
+	if err := writeStdJSONAtomic(jsonFilePath(s.dir, taskID), next); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -190,7 +183,7 @@ func (s *filePushConfigStore) commitTaskConfigs(taskID a2a.TaskID, next map[stri
 }
 
 func (s *filePushConfigStore) removeAllForTask(taskID a2a.TaskID) error {
-	if err := os.Remove(s.filePath(taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(jsonFilePath(s.dir, taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	s.mu.Lock()
@@ -202,9 +195,6 @@ func (s *filePushConfigStore) removeAllForTask(taskID a2a.TaskID) error {
 func validatePushConfig(cfg *a2a.PushConfig) error {
 	if cfg == nil {
 		return errors.New("push config cannot be nil")
-	}
-	if cfg.URL == "" {
-		return errors.New("push config endpoint cannot be empty")
 	}
 	u, err := url.Parse(cfg.URL)
 	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {

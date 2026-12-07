@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/speed2exe/ag/models"
@@ -199,5 +200,49 @@ func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 	}
 	if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0].CallId != "c2" {
 		t.Fatalf("unexpected batches: %+v", batches)
+	}
+}
+
+type unknownMessage struct{ models.Message }
+
+func TestWalkMessagesPanicsOnInvalidMessages(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  models.Message
+	}{
+		{name: "unexpanded ContextId", msg: &models.ContextId{Id: "ctx-1"}},
+		{name: "unknown message type", msg: &unknownMessage{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("expected panic for %s", tc.name)
+				}
+			}()
+			WalkMessages("Test", []models.Message{tc.msg}, MessageHandler{})
+		})
+	}
+}
+
+func TestThoughtCacheRingBufferEviction(t *testing.T) {
+	var c ThoughtCache[string]
+	items := []string{"sig"}
+
+	for i := range maxCachedThoughts + 5 {
+		c.Put(fmt.Sprintf("call-%d", i), items)
+	}
+	// Updating an existing key must not evict another entry.
+	c.Put(fmt.Sprintf("call-%d", maxCachedThoughts+4), items)
+
+	for i := range 5 {
+		if _, ok := c.Get(fmt.Sprintf("call-%d", i)); ok {
+			t.Fatalf("expected call-%d to be evicted", i)
+		}
+	}
+	for i := 5; i < maxCachedThoughts+5; i++ {
+		if _, ok := c.Get(fmt.Sprintf("call-%d", i)); !ok {
+			t.Fatalf("expected call-%d to remain cached", i)
+		}
 	}
 }

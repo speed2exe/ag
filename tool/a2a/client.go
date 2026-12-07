@@ -59,7 +59,6 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	const a2aDiscoveryTimeout = 30 * time.Second
 	resolver := &agentcard.Resolver{
 		Client: &http.Client{
-			Timeout:       a2aDiscoveryTimeout,
 			CheckRedirect: safeRedirectPolicy,
 		},
 		CardParser: parseAgentCard,

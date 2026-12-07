@@ -53,9 +53,6 @@ func (c authConfig) securitySchemes() a2a.NamedSecuritySchemes {
 // securityRequirements returns the A2A SecurityRequirementsOptions matching c.
 // When both Bearer token and API key are configured, either satisfies the requirement.
 func (c authConfig) securityRequirements() a2a.SecurityRequirementsOptions {
-	if !c.enabled() {
-		return nil
-	}
 	var reqs a2a.SecurityRequirementsOptions
 	if c.bearerToken != "" {
 		reqs = append(reqs, a2a.SecurityRequirements{

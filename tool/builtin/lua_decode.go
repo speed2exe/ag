@@ -47,10 +47,6 @@ var (
 	errLuaNonContigArray = errors.New("Lua return value arrays must use contiguous integer keys starting at 1")
 )
 
-func luaPop(state *C.lua_State, count C.int) {
-	C.lua_settop(state, -count-1)
-}
-
 func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 	resultCount := int(C.lua_gettop(state))
 	if resultCount == 0 {
@@ -101,7 +97,7 @@ func (d *luaDecoder) readValue(index C.int, depth int) (any, error) {
 	if depth > luaMaxTableDepth {
 		return nil, errLuaMaxDepth
 	}
-	switch C.lua_type(d.state, index) {
+	switch typ := C.lua_type(d.state, index); typ {
 	case C.LUA_TNIL:
 		return nil, nil
 	case C.LUA_TBOOLEAN:
@@ -120,30 +116,30 @@ func (d *luaDecoder) readValue(index C.int, depth int) (any, error) {
 	case C.LUA_TTABLE:
 		return d.readTable(index, depth)
 	default:
-		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(d.state, C.lua_type(d.state, index))))
+		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(d.state, typ)))
 	}
 }
 
-func (d *luaDecoder) readTableKey() (strKey string, idxKey int, isIndex bool, err error) {
+func (d *luaDecoder) readTableKey() (strKey string, idxKey int, err error) {
 	switch C.lua_type(d.state, -2) {
 	case C.LUA_TSTRING:
 		s, err := d.readString(-2)
 		if err != nil {
-			return "", 0, false, err
+			return "", 0, err
 		}
-		return s, 0, false, nil
+		return s, 0, nil
 	case C.LUA_TNUMBER:
 		// Lua 5.4 normalizes any exact-integer float key to integer subtype on table insert.
 		if C.lua_isinteger(d.state, -2) == 0 {
-			return "", 0, false, errLuaInvalidKey
+			return "", 0, errLuaInvalidKey
 		}
 		n := int64(C.lua_tointegerx(d.state, -2, nil))
 		if n < 1 || n > int64(math.MaxInt) {
-			return "", 0, false, errLuaInvalidKey
+			return "", 0, errLuaInvalidKey
 		}
-		return "", int(n), true, nil
+		return "", int(n), nil
 	default:
-		return "", 0, false, errLuaInvalidKey
+		return "", 0, errLuaInvalidKey
 	}
 }
 
@@ -167,21 +163,22 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 		obj map[string]any
 		arr map[int]any
 	)
+	top := C.lua_gettop(d.state)
+	defer C.lua_settop(d.state, top)
 	C.lua_pushnil(d.state)
 	for C.lua_next(d.state, absoluteIndex) != 0 {
-		strKey, idxKey, isIndex, err := d.readTableKey()
-		if err == nil && ((isIndex && obj != nil) || (!isIndex && arr != nil)) {
-			err = errLuaMixedTable
-		}
-		var value any
-		if err == nil {
-			value, err = d.readValue(-1, depth+1)
-		}
+		strKey, idxKey, err := d.readTableKey()
 		if err != nil {
-			luaPop(d.state, 2) // pop both value and key
 			return nil, err
 		}
-		if isIndex {
+		if (idxKey > 0 && obj != nil) || (idxKey == 0 && arr != nil) {
+			return nil, errLuaMixedTable
+		}
+		value, err := d.readValue(-1, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		if idxKey > 0 {
 			if arr == nil {
 				arr = make(map[int]any)
 			}
@@ -192,7 +189,7 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 			}
 			obj[strKey] = value
 		}
-		luaPop(d.state, 1) // pop value; leave key for next lua_next
+		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
 	}
 
 	if len(arr) == 0 {

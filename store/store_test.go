@@ -76,9 +76,9 @@ func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
 		t.Fatalf("len(emptyMsgs) = %d, want 0", len(emptyMsgs))
 	}
 
-	// Missing context returns os.ErrNotExist.
-	if _, err := s.LoadContext("does-not-exist"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("LoadContext missing err = %v, want os.ErrNotExist", err)
+	// Missing context returns ErrContextNotFound.
+	if _, err := s.LoadContext("does-not-exist"); !errors.Is(err, ErrContextNotFound) {
+		t.Fatalf("LoadContext missing err = %v, want ErrContextNotFound", err)
 	}
 
 	// Nil message should fail without creating a partial context.
@@ -88,7 +88,7 @@ func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error saving nil message, got nil")
 	}
-	if _, err := s.LoadContext("ctx-bad"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := s.LoadContext("ctx-bad"); !errors.Is(err, ErrContextNotFound) {
 		t.Fatalf("expected ctx-bad not to exist after failed SaveContext, got err=%v", err)
 	}
 
@@ -132,7 +132,7 @@ func TestStoreRemoveOldContextsCascadesMessages(t *testing.T) {
 		t.Fatalf("removed = %d, want 1", removed)
 	}
 
-	if _, err := s.LoadContext("old-ctx"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := s.LoadContext("old-ctx"); !errors.Is(err, ErrContextNotFound) {
 		t.Fatalf("expected old-ctx deleted, got err=%v", err)
 	}
 	if _, err := s.LoadContext("new-ctx"); err != nil {
@@ -282,17 +282,13 @@ func TestStoreRemoveOldContextsPreservesChainedAncestors(t *testing.T) {
 	if len(msgs) != 2 || msgs[0].(*models.UserPrompt).Text != "parent msg" || msgs[1].(*models.UserPrompt).Text != "child msg" {
 		t.Fatalf("LoadContext child = %#v, want parent+child messages", msgs)
 	}
-	if _, err := s.LoadContext("ctx-old-orphan"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("LoadContext orphan = %v, want os.ErrNotExist", err)
+	if _, err := s.LoadContext("ctx-old-orphan"); !errors.Is(err, ErrContextNotFound) {
+		t.Fatalf("LoadContext orphan = %v, want ErrContextNotFound", err)
 	}
 }
 
 func TestLoadContextAllowsDAGDiamondAndHasContext(t *testing.T) {
-	st, err := Open(":memory:")
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestStore(t, ":memory:")
 
 	if err := st.SaveContext("base", []models.Message{&models.UserPrompt{Text: "root"}}); err != nil {
 		t.Fatalf("save base: %v", err)
@@ -325,20 +321,25 @@ func TestLoadContextAllowsDAGDiamondAndHasContext(t *testing.T) {
 func TestLoadContextDiamondDAGMemoizationAndCaps(t *testing.T) {
 	st := openTestStore(t, ":memory:")
 
+	saveDiamond := func(prefix string, from, to int) {
+		t.Helper()
+		for i := from; i <= to; i++ {
+			prev := fmt.Sprintf("%s%d", prefix, i-1)
+			curr := fmt.Sprintf("%s%d", prefix, i)
+			if err := st.SaveContext(curr, []models.Message{
+				&models.ContextId{Id: prev},
+				&models.ContextId{Id: prev},
+			}); err != nil {
+				t.Fatalf("save %s: %v", curr, err)
+			}
+		}
+	}
+
 	// 10-level binary diamond: 2^10 = 1024 expanded messages, memoized in O(levels) queries.
 	if err := st.SaveContext("d0", []models.Message{&models.UserPrompt{Text: "leaf"}}); err != nil {
 		t.Fatalf("save d0: %v", err)
 	}
-	for i := 1; i <= 10; i++ {
-		prev := fmt.Sprintf("d%d", i-1)
-		curr := fmt.Sprintf("d%d", i)
-		if err := st.SaveContext(curr, []models.Message{
-			&models.ContextId{Id: prev},
-			&models.ContextId{Id: prev},
-		}); err != nil {
-			t.Fatalf("save %s: %v", curr, err)
-		}
-	}
+	saveDiamond("d", 1, 10)
 	msgs, err := st.LoadContext("d10")
 	if err != nil {
 		t.Fatalf("LoadContext(d10): %v", err)
@@ -351,16 +352,7 @@ func TestLoadContextDiamondDAGMemoizationAndCaps(t *testing.T) {
 	if err := st.SaveContext("e0", nil); err != nil {
 		t.Fatalf("save e0: %v", err)
 	}
-	for i := 1; i <= 25; i++ {
-		prev := fmt.Sprintf("e%d", i-1)
-		curr := fmt.Sprintf("e%d", i)
-		if err := st.SaveContext(curr, []models.Message{
-			&models.ContextId{Id: prev},
-			&models.ContextId{Id: prev},
-		}); err != nil {
-			t.Fatalf("save %s: %v", curr, err)
-		}
-	}
+	saveDiamond("e", 1, 25)
 	start := time.Now()
 	emptyDiamond, err := st.LoadContext("e25")
 	if err != nil {
@@ -374,16 +366,7 @@ func TestLoadContextDiamondDAGMemoizationAndCaps(t *testing.T) {
 	}
 
 	// Extending d10..d25 produces 2^25 expanded messages; must fail fast on maxLoadedMessages cap.
-	for i := 11; i <= 25; i++ {
-		prev := fmt.Sprintf("d%d", i-1)
-		curr := fmt.Sprintf("d%d", i)
-		if err := st.SaveContext(curr, []models.Message{
-			&models.ContextId{Id: prev},
-			&models.ContextId{Id: prev},
-		}); err != nil {
-			t.Fatalf("save %s: %v", curr, err)
-		}
-	}
+	saveDiamond("d", 11, 25)
 	start = time.Now()
 	if _, err := st.LoadContext("d25"); err == nil || !strings.Contains(err.Error(), "maximum message limit") {
 		t.Fatalf("LoadContext(d25) err = %v, want maximum message limit error", err)
@@ -414,13 +397,9 @@ func TestStoreDatabaseAndSidecarPermissions(t *testing.T) {
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
-	s, err := Open(dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	s := openTestStore(t, dbPath)
 	// Write a context so SQLite actively creates -wal and -shm sidecar files.
 	if err := s.SaveContext("ctx1", []models.Message{&models.UserPrompt{Text: "hello"}}); err != nil {
-		_ = s.Close()
 		t.Fatalf("SaveContext: %v", err)
 	}
 
@@ -445,18 +424,11 @@ func TestStoreDatabaseAndSidecarPermissions(t *testing.T) {
 	// Loosen permissions on existing DB and sidecars, then reopen and verify tightening.
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		if err := os.Chmod(p, 0o644); err != nil {
-			_ = s.Close()
 			t.Fatalf("chmod 0644 %s: %v", p, err)
 		}
 	}
 	// Open a second handle while -wal/-shm exist so Open sees and tightens all three.
-	s2, err := Open(dbPath)
-	if err != nil {
-		_ = s.Close()
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() { _ = s2.Close() }()
-	defer func() { _ = s.Close() }()
+	_ = openTestStore(t, dbPath)
 
 	checkPerm("tightened db", dbPath, true)
 	checkPerm("tightened wal", dbPath+"-wal", true)

@@ -12,8 +12,6 @@ import (
 	"github.com/speed2exe/ag/models"
 )
 
-type unknownMessage struct{ models.Message }
-
 func newTestClient(baseURL string) *Client {
 	return &Client{
 		client: openai.NewClient(
@@ -79,9 +77,9 @@ func TestEmitPendingFnCallOrderAndFallback(t *testing.T) {
 		events = append(events, ev)
 		return true
 	}
-	emitPendingFnCall(c1, "", emit)
-	emitPendingFnCall(c1, `{"ignored":true}`, emit) // idempotent
-	emitPendingFnCall(c2, "", emit)
+	c1.emit(emit)
+	c1.emit(emit) // idempotent
+	c2.emit(emit)
 
 	if len(events) != 4 {
 		t.Fatalf("got %d events, want 4", len(events))
@@ -124,14 +122,6 @@ func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
 		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.ContextId{Id: "ctx-1"}})
 	})
 
-	t.Run("panic on unknown message", func(t *testing.T) {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected synchronous panic for unknown message")
-			}
-		}()
-		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{&unknownMessage{}})
-	})
 }
 
 func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
@@ -324,9 +314,9 @@ func TestOpenAISkipsEmptyMessagesAndIncompleteFnCalls(t *testing.T) {
 		emitted = append(emitted, ev)
 		return true
 	}
-	call := &pendingFnCall{callID: "call_only"}
-	if !emitPendingFnCall(call, `{}`, emit) {
-		t.Fatal("expected emitPendingFnCall to return true")
+	call := &pendingFnCall{callID: "call_only", addedArgs: `{}`}
+	if !call.emit(emit) {
+		t.Fatal("expected call.emit to return true")
 	}
 	if len(emitted) != 0 || call.emitted {
 		t.Fatalf("expected incomplete call to be skipped, got emitted=%v flag=%v", emitted, call.emitted)

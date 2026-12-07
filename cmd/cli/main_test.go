@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,25 +18,8 @@ import (
 	"github.com/speed2exe/ag/setting"
 )
 
-type safeBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *safeBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 func TestSubagentObserverPostTurnCancellationAndIsolation(t *testing.T) {
-	buf := &safeBuffer{}
+	buf := &bytes.Buffer{}
 	p := printer.New(buf)
 	defer p.Flush()
 	obs := newSubagentObserver(p)
@@ -99,8 +83,7 @@ func TestSubagentObserverPostTurnCancellationAndIsolation(t *testing.T) {
 }
 
 func TestSubagentObserverConcurrentEndTurnRace(t *testing.T) {
-	buf := &safeBuffer{}
-	p := printer.New(buf)
+	p := printer.New(io.Discard)
 	defer p.Flush()
 	obs := newSubagentObserver(p)
 
@@ -244,7 +227,7 @@ func TestResolveInitialContextId(t *testing.T) {
 }
 
 func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
-	var buf safeBuffer
+	var buf bytes.Buffer
 	p := printer.New(&buf)
 	obs := newSubagentObserver(p)
 

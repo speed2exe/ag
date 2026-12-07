@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	stdjson "encoding/json" // required for a2a-go v1 custom JSON marshalers
-	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -23,10 +22,9 @@ import (
 // inserted into tasks (Update always replaces the pointer wholesale), so Get
 // and List may safely deep-copy stored.Task after releasing mu.RLock.
 type fileTaskStore struct {
-	dir           string
-	requireAuth   bool
-	authenticator taskstore.Authenticator
-	timeProvider  func() time.Time
+	dir          string
+	requireAuth  bool
+	timeProvider func() time.Time
 
 	mu        sync.RWMutex
 	tasks     map[a2a.TaskID]*persistedTask
@@ -40,32 +38,17 @@ type persistedTask struct {
 	LastUpdated time.Time             `json:"lastUpdated"`
 }
 
-type fileTaskStoreConfig struct {
-	requireAuth   bool                    // reject unauthenticated requests if true
-	authenticator taskstore.Authenticator // extracts caller identity from ctx
-	timeProvider  func() time.Time        // clock source for LastUpdated timestamps
-}
-
 var _ taskstore.Store = (*fileTaskStore)(nil)
 
-func newFileTaskStore(dir string, cfg *fileTaskStoreConfig) (*fileTaskStore, error) {
+func newFileTaskStore(dir string, requireAuth bool) (*fileTaskStore, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create task store directory %s: %w", dir, err)
 	}
 	s := &fileTaskStore{
-		dir:           dir,
-		authenticator: a2asrv.NewTaskStoreAuthenticator(),
-		timeProvider:  func() time.Time { return time.Now().UTC() },
-		tasks:         make(map[a2a.TaskID]*persistedTask),
-	}
-	if cfg != nil {
-		s.requireAuth = cfg.requireAuth
-		if cfg.authenticator != nil {
-			s.authenticator = cfg.authenticator
-		}
-		if cfg.timeProvider != nil {
-			s.timeProvider = cfg.timeProvider
-		}
+		dir:          dir,
+		requireAuth:  requireAuth,
+		timeProvider: func() time.Time { return time.Now().UTC() },
+		tasks:        make(map[a2a.TaskID]*persistedTask),
 	}
 
 	if err := forEachJSONFile(dir, func(name string, data []byte) error {
@@ -83,22 +66,14 @@ func newFileTaskStore(dir string, cfg *fileTaskStoreConfig) (*fileTaskStore, err
 	return s, nil
 }
 
-func (s *fileTaskStore) taskFilePath(id a2a.TaskID) string {
-	return jsonFilePath(s.dir, string(id))
-}
-
 func (s *fileTaskStore) resolveUser(ctx context.Context) (string, error) {
-	userName, err := s.authenticator(ctx)
-	if err != nil {
-		if !s.requireAuth && errors.Is(err, a2a.ErrUnauthenticated) {
-			return "", nil
-		}
-		return "", fmt.Errorf("taskstore auth failed: %w", err)
+	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok && callCtx.User != nil && callCtx.User.Authenticated && callCtx.User.Name != "" {
+		return callCtx.User.Name, nil
 	}
-	if s.requireAuth && userName == "" {
+	if s.requireAuth {
 		return "", a2a.ErrUnauthenticated
 	}
-	return userName, nil
+	return "", nil
 }
 
 func (s *fileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string, *a2a.Task, error) {
@@ -125,7 +100,7 @@ func (s *fileTaskStore) persistTask(taskCopy *a2a.Task, version taskstore.TaskVe
 	}
 	// Perform disk I/O + fsync outside s.mu while serialized per task ID by
 	// taskLocks so concurrent reads/writes to other tasks are not blocked.
-	if err := writeStdJSONAtomic(s.taskFilePath(taskCopy.ID), rec); err != nil {
+	if err := writeStdJSONAtomic(jsonFilePath(s.dir, taskCopy.ID), rec); err != nil {
 		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", taskCopy.ID, err)
 	}
 	s.mu.Lock()

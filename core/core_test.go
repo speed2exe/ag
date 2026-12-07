@@ -82,7 +82,6 @@ func TestFormatStepReminder(t *testing.T) {
 		contextTokens  int
 		now            time.Time
 		want           string
-		wantCompact    bool
 	}{
 		{
 			name:          "unlimited steps without context or time",
@@ -90,7 +89,6 @@ func TestFormatStepReminder(t *testing.T) {
 			maxSteps:      0,
 			contextTokens: 0,
 			want:          "<system-reminder>Agent loop step 3.</system-reminder>",
-			wantCompact:   false,
 		},
 		{
 			name:          "early step with time and no context yet",
@@ -99,7 +97,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 0,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Agent loop step 1/32.</system-reminder>",
-			wantCompact:   false,
 		},
 		{
 			name:          "with prior context ID and time",
@@ -109,7 +106,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 0,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Prior context ID: ctx-prior-1 | Agent loop step 1/32.</system-reminder>",
-			wantCompact:   false,
 		},
 		{
 			name:          "with prior context ID and token count",
@@ -119,7 +115,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 1500,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Prior context ID: ctx-prior-2 | Context: ~1.5k tokens | Agent loop step 2/32.</system-reminder>",
-			wantCompact:   false,
 		},
 		{
 			name:          "small context token count renders exact integer",
@@ -128,7 +123,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 850,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Context: ~850 tokens | Agent loop step 2/32.</system-reminder>",
-			wantCompact:   false,
 		},
 		{
 			name:          "just above reminder threshold has no compact nudge",
@@ -137,7 +131,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 31582,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Context: ~31.6k tokens | Agent loop step 26/32.</system-reminder>",
-			wantCompact:   false,
 		},
 		{
 			name:          "at reminder threshold nudges compact",
@@ -146,7 +139,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 42300,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Context: ~42.3k tokens | Agent loop step 27/32 (5 steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.</system-reminder>",
-			wantCompact:   true,
 		},
 		{
 			name:          "one step remaining requires compact without extra format args",
@@ -155,7 +147,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 85000,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Context: ~85.0k tokens | Agent loop step 31/32. You MUST call `compact` right now.</system-reminder>",
-			wantCompact:   true,
 		},
 		{
 			name:          "at max steps requires compact",
@@ -164,7 +155,6 @@ func TestFormatStepReminder(t *testing.T) {
 			contextTokens: 1000,
 			now:           fixedNow,
 			want:          "<system-reminder>Now: Thu, 2026-12-03 04:55 UTC | Context: ~1.0k tokens | Agent loop step 32/32. You MUST call `compact` right now.</system-reminder>",
-			wantCompact:   true,
 		},
 	}
 
@@ -173,12 +163,6 @@ func TestFormatStepReminder(t *testing.T) {
 			got := formatStepReminder(tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now, true)
 			if got != tc.want {
 				t.Fatalf("formatStepReminder(%q, %d, %d, %d, %v) = %q, want %q", tc.priorCtxId, tc.step, tc.maxSteps, tc.contextTokens, tc.now, got, tc.want)
-			}
-			if strings.Contains(got, "%!(") {
-				t.Fatalf("unexpected fmt formatting error in %q", got)
-			}
-			if strings.Contains(got, "compact") != tc.wantCompact {
-				t.Fatalf("compact mention mismatch in %q (want %v)", got, tc.wantCompact)
 			}
 		})
 	}

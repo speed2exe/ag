@@ -39,20 +39,21 @@ func New(s *setting.Settings) *Client {
 }
 
 type pendingFnCall struct {
-	itemID    string
-	callID    string
-	name      string
-	addedArgs string
-	deltaArgs strings.Builder
-	emitted   bool
+	itemID      string
+	outputIndex int64
+	callID      string
+	name        string
+	addedArgs   string
+	deltaArgs   strings.Builder
+	emitted     bool
 }
 
-func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(models.Event) bool) bool {
-	if call == nil || call.emitted || call.callID == "" || call.name == "" {
+func (c *pendingFnCall) emit(emit func(models.Event) bool) bool {
+	if c.emitted || c.callID == "" || c.name == "" {
 		return true
 	}
-	call.emitted = true
-	return provider.EmitFnCall(call.callID, call.name, cmp.Or(call.deltaArgs.String(), fallbackArgs, call.addedArgs), emit)
+	c.emitted = true
+	return provider.EmitFnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.addedArgs), emit)
 }
 
 // streamState tracks streaming refusal text, completion state, and in-flight
@@ -62,45 +63,36 @@ func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(model
 type streamState struct {
 	refusal   strings.Builder
 	completed bool
-	byID      map[string]*pendingFnCall
-	byIdx     map[int64]*pendingFnCall
 	order     []*pendingFnCall
 }
 
 func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
 	if itemID != "" {
-		if call, ok := s.byID[itemID]; ok {
+		for _, call := range s.order {
+			if call.itemID == itemID {
+				return call
+			}
+		}
+	}
+	for i := len(s.order) - 1; i >= 0; i-- {
+		call := s.order[i]
+		if call.outputIndex != outputIndex {
+			continue
+		}
+		if itemID == "" || call.itemID == "" {
+			call.itemID = cmp.Or(call.itemID, itemID)
 			return call
 		}
+		break
 	}
-	if call, ok := s.byIdx[outputIndex]; ok && (itemID == "" || call.itemID == "") {
-		if itemID != "" {
-			call.itemID = itemID
-			if s.byID == nil {
-				s.byID = make(map[string]*pendingFnCall)
-			}
-			s.byID[itemID] = call
-		}
-		return call
-	}
-	call := &pendingFnCall{itemID: itemID}
-	if itemID != "" {
-		if s.byID == nil {
-			s.byID = make(map[string]*pendingFnCall)
-		}
-		s.byID[itemID] = call
-	}
-	if s.byIdx == nil {
-		s.byIdx = make(map[int64]*pendingFnCall)
-	}
-	s.byIdx[outputIndex] = call
+	call := &pendingFnCall{itemID: itemID, outputIndex: outputIndex}
 	s.order = append(s.order, call)
 	return call
 }
 
 func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
 	for _, call := range s.order {
-		if !emitPendingFnCall(call, "", emit) {
+		if !call.emit(emit) {
 			return false
 		}
 	}
@@ -138,7 +130,7 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 	case "response.function_call_arguments.done":
 		call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
 		call.addedArgs = cmp.Or(ev.Arguments, call.addedArgs)
-		if !emitPendingFnCall(call, "", emit) {
+		if !call.emit(emit) {
 			return false, nil
 		}
 	case "response.output_item.done":
@@ -146,7 +138,8 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 			call := s.getOrCreate(ev.Item.ID, ev.OutputIndex)
 			call.callID = cmp.Or(call.callID, ev.Item.CallID)
 			call.name = cmp.Or(call.name, ev.Item.Name)
-			if !emitPendingFnCall(call, ev.Item.Arguments, emit) {
+			call.addedArgs = cmp.Or(ev.Item.Arguments, call.addedArgs)
+			if !call.emit(emit) {
 				return false, nil
 			}
 		}

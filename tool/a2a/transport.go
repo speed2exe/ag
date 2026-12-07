@@ -28,18 +28,14 @@ func newClientFactory() (*a2aclient.Factory, *http.Transport) {
 	// Use ResponseHeaderTimeout instead of http.Client.Timeout so long-lived
 	// streaming responses (SendStreamingMessage / SubscribeToTask) are bounded
 	// by context cancellation rather than cut off after a fixed wall-clock duration.
-	var (
-		rt        http.RoundTripper
-		transport *http.Transport
-	)
+	var transport *http.Transport
+	httpClient := &http.Client{
+		CheckRedirect: safeRedirectPolicy,
+	}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = dt.Clone()
 		transport.ResponseHeaderTimeout = 3 * time.Minute
-		rt = transport
-	}
-	httpClient := &http.Client{
-		Transport:     rt,
-		CheckRedirect: safeRedirectPolicy,
+		httpClient.Transport = transport
 	}
 	return a2aclient.NewFactory(
 		a2aclient.WithConfig(a2aclient.Config{
@@ -104,7 +100,7 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	if err != nil {
 		return fmt.Errorf("invalid configured agent URL %q", rawURL)
 	}
-	baseScheme := strings.ToLower(baseURL.Scheme)
+	baseScheme := baseURL.Scheme
 	isFileCard := baseScheme == "file"
 	baseHost := baseURL.Hostname()
 	if !isFileCard && baseHost == "" {
@@ -147,7 +143,7 @@ func validateInterfaceHost(iface *a2acore.AgentInterface, requireTLS bool) (stri
 	if err != nil || u.Hostname() == "" {
 		return "", false
 	}
-	switch strings.ToLower(u.Scheme) {
+	switch u.Scheme {
 	case "https":
 	case "http":
 		if requireTLS {
@@ -169,7 +165,7 @@ func validateInterfaceHost(iface *a2acore.AgentInterface, requireTLS bool) (stri
 
 func parseGRPCTarget(rawURL string) (string, credentials.TransportCredentials) {
 	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-		switch strings.ToLower(u.Scheme) {
+		switch u.Scheme {
 		case "http", "grpc":
 			return net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), insecure.NewCredentials()
 		case "https", "grpcs":

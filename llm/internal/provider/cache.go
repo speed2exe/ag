@@ -5,9 +5,9 @@ import (
 	"sync"
 )
 
-// MaxCachedThoughts bounds the number of tool-call thought entries retained in
+// maxCachedThoughts bounds the number of tool-call thought entries retained in
 // memory by ThoughtCache so long-running processes do not leak memory.
-const MaxCachedThoughts = 4096
+const maxCachedThoughts = 4096
 
 // ThoughtCache stores a bounded FIFO cache of provider-specific thought items
 // keyed by tool call ID using a fixed-size ring buffer. Stored and returned
@@ -15,12 +15,12 @@ const MaxCachedThoughts = 4096
 type ThoughtCache[T any] struct {
 	mu      sync.Mutex
 	entries map[string][]T
-	ring    [MaxCachedThoughts]string
+	ring    [maxCachedThoughts]string
 	next    int
 }
 
 // Put stores a clone of items under callID, evicting the oldest entry once
-// MaxCachedThoughts is reached.
+// maxCachedThoughts is reached.
 func (c *ThoughtCache[T]) Put(callID string, items []T) {
 	if c == nil || callID == "" || len(items) == 0 {
 		return
@@ -32,11 +32,11 @@ func (c *ThoughtCache[T]) Put(callID string, items []T) {
 		c.entries = make(map[string][]T)
 	}
 	if _, exists := c.entries[callID]; !exists {
-		if len(c.entries) == MaxCachedThoughts {
+		if len(c.entries) == maxCachedThoughts {
 			delete(c.entries, c.ring[c.next])
 		}
 		c.ring[c.next] = callID
-		c.next = (c.next + 1) % MaxCachedThoughts
+		c.next = (c.next + 1) % maxCachedThoughts
 	}
 	c.entries[callID] = cloned
 }

@@ -25,13 +25,7 @@ func Lua() *tool.Tool {
 	return tool.NewJSONTool(
 		models.LuaToolName,
 		`Executes Lua scripts and returns stdout, stderr, and the script's return value; multiple returned values are returned as an array.`,
-		func(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
-			// C.CString requires NUL-free script names.
-			if strings.IndexByte(input.Name, 0) >= 0 {
-				return nil, errors.New("Lua script name contains a NUL byte")
-			}
-			return executeLua(ctx, input)
-		},
+		executeLua,
 	)
 }
 
@@ -58,6 +52,10 @@ func setupLuaCancel(ctx context.Context) (*C.ag_cancel_flag, func(), error) {
 }
 
 func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+	// C.CString requires NUL-free script names.
+	if strings.IndexByte(input.Name, 0) >= 0 {
+		return nil, errors.New("Lua script name contains a NUL byte")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

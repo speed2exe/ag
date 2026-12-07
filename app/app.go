@@ -172,17 +172,12 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
 	}
 
-	subagentAllowed := toolsByName
-	if len(opts.SubagentExcludedTools) > 0 {
-		subagentAllowed = maps.Clone(toolsByName)
-		for _, name := range opts.SubagentExcludedTools {
-			delete(subagentAllowed, name)
-		}
-	}
+	subagentAllowed := maps.Clone(toolsByName)
 	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
 	toolsByName[models.AgentToolName] = agentTool
-	if len(opts.SubagentExcludedTools) > 0 && !slices.Contains(opts.SubagentExcludedTools, models.AgentToolName) {
-		subagentAllowed[models.AgentToolName] = agentTool
+	subagentAllowed[models.AgentToolName] = agentTool
+	for _, name := range opts.SubagentExcludedTools {
+		delete(subagentAllowed, name)
 	}
 
 	instructions := slices.Concat(r.Instructions, opts.ExtraInstructions)

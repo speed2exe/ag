@@ -201,7 +201,7 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 func slugify(s string) string {
 	var b strings.Builder
 	lastDash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+	for _, r := range strings.ToLower(s) {
 		switch {
 		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
 			b.WriteRune(r)

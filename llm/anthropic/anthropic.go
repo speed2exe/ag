@@ -55,25 +55,17 @@ type usageAccumulator struct {
 	outputTokensReasoning int
 }
 
-func (u *usageAccumulator) updateInput(input, cacheCreate, cacheRead int64) {
-	if input > 0 {
-		u.inputTokens = int(input)
+func (u *usageAccumulator) update(input, cacheCreate, cacheRead, output, reasoning int64) {
+	set := func(dst *int, v int64) {
+		if v > 0 {
+			*dst = int(v)
+		}
 	}
-	if cacheCreate > 0 {
-		u.cacheCreationTokens = int(cacheCreate)
-	}
-	if cacheRead > 0 {
-		u.cacheReadTokens = int(cacheRead)
-	}
-}
-
-func (u *usageAccumulator) updateOutput(output, reasoning int64) {
-	if output > 0 {
-		u.outputTokens = int(output)
-	}
-	if reasoning > 0 {
-		u.outputTokensReasoning = int(reasoning)
-	}
+	set(&u.inputTokens, input)
+	set(&u.cacheCreationTokens, cacheCreate)
+	set(&u.cacheReadTokens, cacheRead)
+	set(&u.outputTokens, output)
+	set(&u.outputTokensReasoning, reasoning)
 }
 
 func (u *usageAccumulator) toModel() *models.TokenUsage {
@@ -112,8 +104,7 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 	switch anEvent.Type {
 	case "message_start":
 		u := anEvent.Message.Usage
-		s.usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
-		s.usage.updateOutput(u.OutputTokens, 0)
+		s.usage.update(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, 0)
 	case "content_block_start":
 		return s.handleBlockStart(anEvent)
 	case "content_block_delta":
@@ -128,11 +119,8 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 		delete(s.toolBlocks, anEvent.Index)
 	case "message_delta":
 		u := anEvent.Usage
-		s.usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
-		s.usage.updateOutput(u.OutputTokens, u.OutputTokensDetails.ThinkingTokens)
-		if anEvent.Delta.StopReason != "" {
-			s.stopReason = anEvent.Delta.StopReason
-		}
+		s.usage.update(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, u.OutputTokensDetails.ThinkingTokens)
+		s.stopReason = cmp.Or(anEvent.Delta.StopReason, s.stopReason)
 	case "message_stop":
 		s.sawMessageStop = true
 	}

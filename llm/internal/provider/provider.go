@@ -96,13 +96,8 @@ func UnmarshalToolSchema[T any](t *tool.Tool) (T, error) {
 // map suitable for provider APIs that require a JSON object input.
 func ParseToolArgsMap(raw string) map[string]any {
 	var args map[string]any
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			args = map[string]any{}
-		}
-	}
-	if args == nil {
-		args = map[string]any{}
+	if raw == "" || json.Unmarshal([]byte(raw), &args) != nil || args == nil {
+		return map[string]any{}
 	}
 	return args
 }
@@ -154,73 +149,67 @@ func EmitFnCall(callID, name, args string, emit func(models.Event) bool) bool {
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
 	seenCallIds := make(map[string]bool)
 	seenUser := false
+	onReminder := h.SystemReminder
+	if onReminder == nil {
+		onReminder = h.User
+	}
+	emitUser := func(fn func(string), text string) {
+		if text != "" {
+			seenUser = true
+			fn(text)
+		}
+	}
+	emitAssistant := func(text string) {
+		if text != "" && (!h.RequireLeadingUser || seenUser) {
+			h.Assistant(text)
+		}
+	}
+
 	for _, msg := range messages {
 		if msg == nil {
 			continue
 		}
 		switch m := msg.(type) {
 		case *models.ContextId:
-			if m == nil {
-				continue
+			if m != nil {
+				panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
 			}
-			panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
 		case *models.Summary:
-			if m == nil || m.Text == "" {
-				continue
+			if m != nil {
+				emitUser(h.User, m.Text)
 			}
-			seenUser = true
-			h.User(m.Text)
 		case *models.UserPrompt:
-			if m == nil || m.Text == "" {
-				continue
+			if m != nil {
+				emitUser(h.User, m.Text)
 			}
-			seenUser = true
-			h.User(m.Text)
 		case *models.SystemReminder:
-			if m == nil || m.Text == "" {
-				continue
-			}
-			seenUser = true
-			if h.SystemReminder != nil {
-				h.SystemReminder(m.Text)
-			} else {
-				h.User(m.Text)
+			if m != nil {
+				emitUser(onReminder, m.Text)
 			}
 		case *models.AgentReasoning:
 			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
-		case *models.AgentResponse, *models.OutputErr, *models.ToolCalls:
-			if h.RequireLeadingUser && !seenUser {
+		case *models.AgentResponse:
+			if m != nil {
+				emitAssistant(m.Text)
+			}
+		case *models.OutputErr:
+			if m != nil {
+				emitAssistant(m.Err)
+			}
+		case *models.ToolCalls:
+			if m == nil || len(m.Items) == 0 || (h.RequireLeadingUser && !seenUser) {
 				continue
 			}
-			switch m := m.(type) {
-			case *models.AgentResponse:
-				if m == nil || m.Text == "" {
+			items := make([]*models.ToolCall, 0, len(m.Items))
+			for _, tc := range m.Items {
+				if tc == nil || tc.CallId == "" || tc.Name == "" || seenCallIds[tc.CallId] {
 					continue
 				}
-				h.Assistant(m.Text)
-			case *models.OutputErr:
-				if m == nil || m.Err == "" {
-					continue
-				}
-				h.Assistant(m.Err)
-			case *models.ToolCalls:
-				if m == nil || len(m.Items) == 0 {
-					continue
-				}
-				items := make([]*models.ToolCall, 0, len(m.Items))
-				for _, tc := range m.Items {
-					if tc == nil || tc.CallId == "" || tc.Name == "" {
-						continue
-					}
-					if seenCallIds[tc.CallId] {
-						continue
-					}
-					seenCallIds[tc.CallId] = true
-					items = append(items, tc)
-				}
-				if len(items) > 0 {
-					h.ToolCalls(items)
-				}
+				seenCallIds[tc.CallId] = true
+				items = append(items, tc)
+			}
+			if len(items) > 0 {
+				h.ToolCalls(items)
 			}
 		default:
 			panic(fmt.Sprintf("unsupported message type: %T", msg))

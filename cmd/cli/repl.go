@@ -37,9 +37,6 @@ func (r *cliRunner) runInteractive(ctx context.Context) {
 	}
 
 	for {
-		if ctx.Err() != nil {
-			return
-		}
 		r.printer.Flush() // flush before blocking for user input to ensure all output is visible
 		userPrompt, ok := getUserPrompt(ctx)
 		if !ok || ctx.Err() != nil {

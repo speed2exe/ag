@@ -241,10 +241,8 @@ func (e *agentExecutor) executeTurn(
 		// Avoid duplicating the clarification question as a separate "response"
 		// artifact if nothing has been streamed out yet; if an artifact was
 		// already started, finalize it cleanly with LastChunk=true.
-		if sink.artifactID != "" {
-			if !sink.finish(false) {
-				return
-			}
+		if sink.artifactID != "" && !sink.finish(false) {
+			return
 		}
 		tr.emit(buildInputRequiredEvent(execCtx, outputMediaType, inputPrompt, inputMeta), nil)
 		return
@@ -286,8 +284,7 @@ func consumeEventStream(
 			}
 			switch ev := rawEv.(type) {
 			case *models.Log:
-				switch ev.Kind {
-				case models.LogSummaryStart, models.LogSummaryEnd:
+				if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
 					inSummary = ev.Kind == models.LogSummaryStart
 					if !sink.heartbeat() {
 						return "", true

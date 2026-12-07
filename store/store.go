@@ -307,7 +307,7 @@ func loadContextConn(
 	var exists int
 	if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("context %q: %w (%w)", contextId, ErrContextNotFound, os.ErrNotExist)
+			return nil, fmt.Errorf("context %q: %w", contextId, ErrContextNotFound)
 		}
 		return nil, fmt.Errorf("failed to query context %q: %w", contextId, err)
 	}
@@ -332,7 +332,7 @@ func loadContextConn(
 			prevCtxMessages, err := loadContextConn(ctx, conn, ctxMsg.Id, visited, cache, depth+1)
 			if err != nil {
 				if errors.Is(err, ErrContextNotFound) {
-					return nil, fmt.Errorf("failed to load previous context %q: %w (%w)", ctxMsg.Id, ErrParentContextNotFound, os.ErrNotExist)
+					return nil, fmt.Errorf("failed to load previous context %q: %w", ctxMsg.Id, ErrParentContextNotFound)
 				}
 				return nil, fmt.Errorf("failed to load previous context: %w", err)
 			}

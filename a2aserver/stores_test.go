@@ -57,19 +57,13 @@ func TestKeyedLockCancelAndEviction(t *testing.T) {
 
 func TestFileTaskStoreRequireAuthAndPagination(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	store, err := newFileTaskStore(t.TempDir(), &fileTaskStoreConfig{
-		requireAuth: true,
-		authenticator: func(ctx context.Context) (string, error) {
-			u, _ := ctx.Value(struct{}{}).(string)
-			return u, nil
-		},
-		timeProvider: func() time.Time {
-			now = now.Add(time.Second)
-			return now
-		},
-	})
+	store, err := newFileTaskStore(t.TempDir(), true)
 	if err != nil {
 		t.Fatalf("newFileTaskStore: %v", err)
+	}
+	store.timeProvider = func() time.Time {
+		now = now.Add(time.Second)
+		return now
 	}
 
 	unauthCtx := t.Context()
@@ -80,7 +74,8 @@ func TestFileTaskStoreRequireAuthAndPagination(t *testing.T) {
 		t.Fatalf("Get unauth = %v, want ErrUnauthenticated", err)
 	}
 
-	authCtx := context.WithValue(t.Context(), struct{}{}, "alice")
+	authCtx, authCall := a2asrv.NewCallContext(t.Context(), nil)
+	authCall.User = &a2asrv.User{Name: "alice", Authenticated: true}
 	for _, id := range []a2a.TaskID{"t1", "t2", "t3"} {
 		if _, err := store.Create(authCtx, &a2a.Task{ID: id, ContextID: "c1"}); err != nil {
 			t.Fatalf("Create %s: %v", id, err)

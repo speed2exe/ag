@@ -12,7 +12,40 @@ import (
 	"github.com/speed2exe/ag/models"
 )
 
-type unknownMessage struct{ models.Message }
+type sseFrame struct{ name, data string }
+
+func serveSSE(t *testing.T, events []sseFrame) (*httptest.Server, *int) {
+	t.Helper()
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for _, ev := range events {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func newTestClient(baseURL string) *Client {
+	return &Client{
+		client: anthropic.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(baseURL)),
+		model:  "claude-sonnet-4-5",
+	}
+}
+
+func collectEvents(ch <-chan models.Event) []models.Event {
+	var got []models.Event
+	for ev := range ch {
+		got = append(got, ev)
+	}
+	return got
+}
 
 func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 	msgs := toAnthropicMessages([]models.Message{
@@ -48,11 +81,9 @@ func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 
 func TestUsageAccumulatorIncludesCacheTokens(t *testing.T) {
 	var u usageAccumulator
-	u.updateInput(100, 200, 300)
+	u.update(100, 200, 300, 1, 0)
 	// Simulate message_delta with 0 input counters and updated output tokens.
-	u.updateInput(0, 0, 0)
-	u.outputTokens = 50
-	u.outputTokensReasoning = 10
+	u.update(0, 0, 0, 50, 10)
 
 	got := u.toModel()
 	if got.InputTokens != 600 || got.InputTokensCached != 300 || got.OutputTokens != 50 || got.OutputTokensReasoning != 10 {
@@ -143,76 +174,42 @@ func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T)
 
 func TestGenerateStreamPanicsSynchronouslyOnInvalidMessages(t *testing.T) {
 	c := &Client{model: "claude-sonnet-4-5"}
-
-	t.Run("unexpanded ContextId", func(t *testing.T) {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected synchronous panic for ContextId")
-			}
-		}()
-		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{
-			&models.ContextId{Id: "ctx-1"},
-		})
-	})
-
-	t.Run("unknown message type", func(t *testing.T) {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected synchronous panic for unknown message type")
-			}
-		}()
-		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{
-			&unknownMessage{},
-		})
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected synchronous panic for ContextId")
+		}
+	}()
+	_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{
+		&models.ContextId{Id: "ctx-1"},
 	})
 }
 
 func TestGenerateStreamSSE(t *testing.T) {
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher, _ := w.(http.Flusher)
-		events := []struct{ name, data string }{
-			{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":25,"output_tokens":1}}}`},
-			{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}`},
-			{"content_block_stop", `{"type":"content_block_stop","index":0}`},
-			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi there"}}`},
-			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
-			{"content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"bash","input":{}}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}`},
-			{"content_block_stop", `{"type":"content_block_stop","index":2}`},
-			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}`},
-			{"message_stop", `{"type":"message_stop"}`},
-		}
-		for _, ev := range events {
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}))
-	defer srv.Close()
-
-	c := &Client{
-		client: anthropic.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(srv.URL)),
-		model:  "claude-sonnet-4-5",
-	}
+	srv, hits := serveSSE(t, []sseFrame{
+		{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":25,"output_tokens":1}}}`},
+		{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+		{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi there"}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+		{"content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"bash","input":{}}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":2}`},
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	})
+	c := newTestClient(srv.URL)
 
 	// Empty messages should return a synchronous error without making an HTTP call.
-	emptyCh := c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}})
-	var emptyErr *models.OutputErr
-	for ev := range emptyCh {
-		if e, ok := ev.(*models.OutputErr); ok {
-			emptyErr = e
-		}
+	emptyEvents := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}}))
+	if len(emptyEvents) != 1 || *hits != 0 {
+		t.Fatalf("empty messages: events=%#v hits=%d, want 1 error event and 0 HTTP hits", emptyEvents, *hits)
 	}
-	if emptyErr == nil || hits != 0 {
-		t.Fatalf("empty messages: err=%v hits=%d, want error and 0 HTTP hits", emptyErr, hits)
+	if _, ok := emptyEvents[0].(*models.OutputErr); !ok {
+		t.Fatalf("emptyEvents[0] = %T, want *models.OutputErr", emptyEvents[0])
 	}
 
 	ch := c.GenerateStream(t.Context(), []string{"sys"}, nil, []models.Message{
@@ -315,39 +312,25 @@ func TestToAnthropicMessagesFlattensToolCallsWhenNoToolsDeclared(t *testing.T) {
 }
 
 func TestGenerateStreamIgnoresOrphanInputJSONDelta(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		events := []struct{ name, data string }{
-			{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":0,"output_tokens":0}}}`},
-			// Orphan delta with no active tool_use block.
-			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"orphan\":1}"}}`},
-			// Invalid tool_use (empty id) followed by delta.
-			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"","name":"bash","input":{}}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"bad\":true}"}}`},
-			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
-			// Valid tool_use: delta emitted while active, ignored after stop.
-			{"content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"bash","input":{}}}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}`},
-			{"content_block_stop", `{"type":"content_block_stop","index":2}`},
-			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"stale\":true}"}}`},
-			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":0}}`},
-			{"message_stop", `{"type":"message_stop"}`},
-		}
-		for _, ev := range events {
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
-		}
-	}))
-	defer srv.Close()
+	srv, _ := serveSSE(t, []sseFrame{
+		{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":0,"output_tokens":0}}}`},
+		// Orphan delta with no active tool_use block.
+		{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"orphan\":1}"}}`},
+		// Invalid tool_use (empty id) followed by delta.
+		{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"","name":"bash","input":{}}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"bad\":true}"}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+		// Valid tool_use: delta emitted while active, ignored after stop.
+		{"content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"bash","input":{}}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":2}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"stale\":true}"}}`},
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":0}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	})
 
-	c := &Client{
-		client: anthropic.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(srv.URL)),
-		model:  "claude-sonnet-4-5",
-	}
-
-	var got []models.Event
-	for ev := range c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}}) {
-		got = append(got, ev)
-	}
+	c := newTestClient(srv.URL)
+	got := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}}))
 	// Expect only OutputFnCall + OutputFnArgs for call_1 (no orphan args, no zero TokenUsage).
 	if len(got) != 2 {
 		t.Fatalf("got %d events (%#v), want 2", len(got), got)

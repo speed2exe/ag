@@ -46,24 +46,29 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	}
 	defer srv.Close()
 
-	p.Log(fmt.Sprintf("A2A server %q listening on %s\n", srv.PublicCard().Name, srv.HTTPAddr()))
-	p.Log(fmt.Sprintf("  Agent Card: %s%s\n", srv.HTTPBaseURL(), a2asrv.WellKnownAgentCardPath))
-	p.Log(fmt.Sprintf("  JSON-RPC:   %s%s\n", srv.HTTPBaseURL(), a2aserver.PathJSONRPC))
-	p.Log(fmt.Sprintf("  HTTP+JSON:  %s\n", srv.HTTPBaseURL()))
+	card := srv.PublicCard()
+	baseURL := srv.HTTPBaseURL()
+	logf := func(format string, args ...any) {
+		p.Log(fmt.Sprintf(format, args...))
+	}
+	logf("A2A server %q listening on %s\n", card.Name, srv.HTTPAddr())
+	logf("  Agent Card: %s%s\n", baseURL, a2asrv.WellKnownAgentCardPath)
+	logf("  JSON-RPC:   %s%s\n", baseURL, a2aserver.PathJSONRPC)
+	logf("  HTTP+JSON:  %s\n", baseURL)
 	if settings.A2aServerCompatV0 {
-		p.Log(fmt.Sprintf("  v0.3 Card:  %s%s\n", srv.HTTPBaseURL(), a2aserver.PathLegacyAgentCard))
-		p.Log(fmt.Sprintf("  v0.3 RPC:   %s%s\n", srv.HTTPBaseURL(), a2aserver.PathV0JSONRPC))
-		p.Log(fmt.Sprintf("  v0.3 REST:  %s%s...\n", srv.HTTPBaseURL(), a2aserver.PathV1RESTPrefix))
+		logf("  v0.3 Card:  %s%s\n", baseURL, a2aserver.PathLegacyAgentCard)
+		logf("  v0.3 RPC:   %s%s\n", baseURL, a2aserver.PathV0JSONRPC)
+		logf("  v0.3 REST:  %s%s...\n", baseURL, a2aserver.PathV1RESTPrefix)
 	}
 	if grpcAddr := srv.GRPCAddr(); grpcAddr != "" {
-		p.Log(fmt.Sprintf("  gRPC:       %s\n", grpcAddr))
+		logf("  gRPC:       %s\n", grpcAddr)
 	}
-	p.Log(fmt.Sprintf("  Data dir:   %s\n", settings.A2aServerDataDir))
-	if settings.A2aServerBearerToken != "" || settings.A2aServerApiKey != "" {
-		p.Log("  Auth:       enabled\n")
-	} else {
-		p.Log("  Auth:       disabled\n")
+	logf("  Data dir:   %s\n", settings.A2aServerDataDir)
+	authStatus := "disabled"
+	if len(card.SecuritySchemes) > 0 {
+		authStatus = "enabled"
 	}
+	logf("  Auth:       %s\n", authStatus)
 	p.Flush()
 
 	if err := srv.Serve(ctx); err != nil {
