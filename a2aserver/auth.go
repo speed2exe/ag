@@ -124,3 +124,12 @@ func constantTimeEqual(a, b string) bool {
 	hb := sha256.Sum256([]byte(b))
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
+
+// authenticatedUser returns the authenticated caller's username from ctx, or
+// "" if the request is unauthenticated.
+func authenticatedUser(ctx context.Context) string {
+	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok && callCtx.User != nil && callCtx.User.Authenticated && callCtx.User.Name != "" {
+		return callCtx.User.Name
+	}
+	return ""
+}

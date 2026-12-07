@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/openai/openai-go"
@@ -74,8 +75,7 @@ func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCa
 			}
 		}
 	}
-	for i := len(s.order) - 1; i >= 0; i-- {
-		call := s.order[i]
+	for _, call := range slices.Backward(s.order) {
 		if call.outputIndex != outputIndex {
 			continue
 		}
@@ -88,15 +88,6 @@ func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCa
 	call := &pendingFnCall{itemID: itemID, outputIndex: outputIndex}
 	s.order = append(s.order, call)
 	return call
-}
-
-func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
-	for _, call := range s.order {
-		if !call.emit(emit) {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit func(models.Event) bool) (cont bool, err error) {
@@ -146,8 +137,10 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 	case "response.completed":
 		s.completed = true
 		if s.refusal.Len() == 0 {
-			if !s.flushAllFnCalls(emit) {
-				return false, nil
+			for _, call := range s.order {
+				if !call.emit(emit) {
+					return false, nil
+				}
 			}
 		}
 		if !emitUsage(ev.Response.Usage, emit) {
@@ -204,12 +197,8 @@ func (c *Client) GenerateStream(
 
 		var state streamState
 		for stream.Next() {
-			cont, err := state.handleEvent(stream.Current(), emit)
-			if err != nil {
+			if cont, err := state.handleEvent(stream.Current(), emit); !cont || err != nil {
 				return err
-			}
-			if !cont {
-				return nil
 			}
 		}
 

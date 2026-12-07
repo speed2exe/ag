@@ -2,6 +2,7 @@ package setting
 
 import (
 	"errors"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,6 +10,20 @@ import (
 )
 
 func emptyEnv(string) (string, bool) { return "", false }
+
+func parseConfig(
+	m mode,
+	argv []string,
+	lookupEnv func(string) (string, bool),
+	stdinIsTerm bool,
+	stdin io.Reader,
+) (*Settings, error) {
+	p := defaultSettings()
+	if err := p.parse(m, argv, lookupEnv, stdinIsTerm, stdin); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
 
 func TestParseConfigFlagsAndValues(t *testing.T) {
 	s, err := parseConfig(modeCLI, []string{

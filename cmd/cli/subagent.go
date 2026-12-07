@@ -96,22 +96,19 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 		}
 		ep.Print(ev)
 	}
-	done := false
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if done || o.activeTurn != turnID {
+		idx := slices.Index(o.subagents, ep)
+		if o.activeTurn != turnID || idx < 0 {
 			return
 		}
-		done = true
+		o.subagents = slices.Delete(o.subagents, idx, idx+1)
 		ep.FinishCurrentOutput()
 		if ctxID != "" {
 			o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
 		}
 		o.p.UnIndent()
-		if idx := slices.Index(o.subagents, ep); idx >= 0 {
-			o.subagents = slices.Delete(o.subagents, idx, idx+1)
-		}
 	}
 	return onEvent, onDone
 }

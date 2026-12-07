@@ -67,7 +67,7 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		return true
 	}
 
-	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx,
 		promptBeforeLastUserPrompt,
 		"summarizing",
 		"Summarizing messages before last user prompt to reduce context length...")
@@ -150,7 +150,7 @@ func (r *turnRunner) summarizeMessagesAfterUserPrompt(ctx context.Context) ([]mo
 	if idx == -1 {
 		return nil, errors.New("no user prompt found in messages")
 	}
-	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx,
 		promptAfterLastUserPrompt,
 		"summarizing",
 		"Summarizing messages after last user prompt to reduce context length...")
@@ -165,7 +165,7 @@ func (r *turnRunner) compactMessages(ctx context.Context, compactInstructions st
 	if compactInstructions != "" {
 		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 	}
-	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx,
 		prompt,
 		"compacting",
 		"Compacting conversation messages...")
@@ -215,22 +215,21 @@ func lastUserPromptIndex(messages []models.Message) int {
 
 func (r *turnRunner) summarizeMessagesWithPrompt(
 	ctx context.Context,
-	messages []models.Message,
 	summaryPrompt, verb, startLog string,
 ) (summary *models.Summary, retErr error) {
 	if !r.emit(ctx, &models.Log{Text: startLog, Kind: models.LogSummaryStart}) {
 		return nil, ctx.Err()
 	}
 	defer func() {
-		endText := fmt.Sprintf("Finished %s messages.", verb)
+		status := "Finished"
 		if retErr != nil {
 			if ctx.Err() != nil {
-				endText = fmt.Sprintf("Cancelled %s messages.", verb)
+				status = "Cancelled"
 			} else {
-				endText = fmt.Sprintf("Failed %s messages.", verb)
+				status = "Failed"
 			}
 		}
-		r.emitBestEffort(ctx, &models.Log{Text: endText, Kind: models.LogSummaryEnd})
+		r.emitBestEffort(ctx, &models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
 	}()
 	if !r.emit(ctx, &models.Spin{}) {
 		return nil, ctx.Err()
@@ -238,7 +237,7 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 
 	// Pass the active instructions and tools alongside the cloned history so
 	// provider prompt caches remain warm instead of re-prefilling from scratch.
-	request := append(slices.Clip(messages), &models.UserPrompt{Text: summaryPrompt})
+	request := append(slices.Clip(r.messages), &models.UserPrompt{Text: summaryPrompt})
 	sumCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 

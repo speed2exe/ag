@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 )
 
@@ -67,8 +66,8 @@ func newFileTaskStore(dir string, requireAuth bool) (*fileTaskStore, error) {
 }
 
 func (s *fileTaskStore) resolveUser(ctx context.Context) (string, error) {
-	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok && callCtx.User != nil && callCtx.User.Authenticated && callCtx.User.Name != "" {
-		return callCtx.User.Name, nil
+	if user := authenticatedUser(ctx); user != "" {
+		return user, nil
 	}
 	if s.requireAuth {
 		return "", a2a.ErrUnauthenticated

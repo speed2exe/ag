@@ -179,7 +179,7 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		}
 		usedIDs[id] = true
 
-		tags := slices.Clone(meta.Tags)
+		tags := meta.Tags
 		if meta.Category != "" && !slices.Contains(tags, meta.Category) {
 			tags = append(tags, meta.Category)
 		}

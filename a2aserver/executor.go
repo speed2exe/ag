@@ -294,10 +294,8 @@ func consumeEventStream(
 				if inSummary || ev.Text == "" {
 					continue
 				}
-				if inputReq != nil && sink.artifactID == "" {
-					if requested, _, _ := inputReq.get(); requested {
-						continue
-					}
+				if sink.artifactID == "" && inputReq.isRequested() {
+					continue
 				}
 				if !sink.writeText(ev.Text) {
 					if sink.err != nil {
@@ -389,8 +387,8 @@ func (e *agentExecutor) shutdown(ctx context.Context) {
 // principal so distinct auth schemes/users cannot access or overwrite each
 // other's conversation history.
 func scopedContextKey(ctx context.Context, contextID string) string {
-	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok && callCtx.User != nil && callCtx.User.Authenticated && callCtx.User.Name != "" {
-		return callCtx.User.Name + "\x00" + contextID
+	if user := authenticatedUser(ctx); user != "" {
+		return user + "\x00" + contextID
 	}
 	return contextID
 }

@@ -13,19 +13,6 @@ import (
 
 var sessionLockMu sync.Mutex
 
-func fcntlFlock(fd uintptr, lockType int16) error {
-	lk := unix.Flock_t{
-		Type:   lockType,
-		Whence: io.SeekStart,
-	}
-	for {
-		err := unix.FcntlFlock(fd, unix.F_SETLKW, &lk)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
 func lockSessionFile(path string) (func(), error) {
 	sessionLockMu.Lock()
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
@@ -33,13 +20,19 @@ func lockSessionFile(path string) (func(), error) {
 		sessionLockMu.Unlock()
 		return nil, err
 	}
-	if err := fcntlFlock(f.Fd(), unix.F_WRLCK); err != nil {
+	lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}
+	for {
+		err = unix.FcntlFlock(f.Fd(), unix.F_SETLKW, &lk)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
 		_ = f.Close()
 		sessionLockMu.Unlock()
 		return nil, err
 	}
 	return sync.OnceFunc(func() {
-		_ = fcntlFlock(f.Fd(), unix.F_UNLCK)
 		_ = f.Close()
 		sessionLockMu.Unlock()
 	}), nil

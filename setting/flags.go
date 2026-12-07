@@ -210,19 +210,13 @@ func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
 				*dst = nil
 			}
 			for _, v := range values {
-				*dst = append(*dst, splitCommaList(v)...)
+				for part := range strings.SplitSeq(v, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						*dst = append(*dst, trimmed)
+					}
+				}
 			}
 			return nil
 		},
 	}
-}
-
-func splitCommaList(s string) []string {
-	var out []string
-	for part := range strings.SplitSeq(s, ",") {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
 }

@@ -61,6 +61,8 @@ var (
 	// ErrParentContextNotFound indicates an ancestor context referenced by a
 	// context chain does not exist.
 	ErrParentContextNotFound = errors.New("parent context not found")
+
+	errEmptyContextID = errors.New(`invalid context ID: ""`)
 )
 
 const (
@@ -188,7 +190,7 @@ type encodedMessage struct {
 // SQLite transaction. Any validation or encoding error rolls back cleanly.
 func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 	if contextId == "" {
-		return fmt.Errorf("invalid context ID: %q", contextId)
+		return errEmptyContextID
 	}
 
 	encoded := make([]encodedMessage, len(messages))
@@ -240,7 +242,7 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 // read-only transaction snapshot.
 func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	if contextId == "" {
-		return nil, fmt.Errorf("invalid context ID: %q", contextId)
+		return nil, errEmptyContextID
 	}
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
@@ -262,7 +264,73 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
-	return loadContextConn(ctx, conn, contextId, make(map[string]bool), make(map[string][]models.Message), 0)
+
+	visited := make(map[string]bool)
+	cache := make(map[string][]models.Message)
+	var load func(id string, depth int) ([]models.Message, error)
+	load = func(id string, depth int) ([]models.Message, error) {
+		if id == "" {
+			return nil, errEmptyContextID
+		}
+		if visited[id] {
+			return nil, fmt.Errorf("cyclic context reference detected: %q", id)
+		}
+		if depth > maxContextDepth {
+			return nil, fmt.Errorf("context reference depth exceeds limit (%d)", maxContextDepth)
+		}
+		if cached, ok := cache[id]; ok {
+			return cached, nil
+		}
+		visited[id] = true
+		defer delete(visited, id)
+
+		var exists int
+		if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, id).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("context %q: %w", id, ErrContextNotFound)
+			}
+			return nil, fmt.Errorf("failed to query context %q: %w", id, err)
+		}
+
+		// Materialize all rows and close the cursor before recursing into parent
+		// contexts so we never hold an open *sql.Rows across nested queries.
+		rawRows, err := readContextMessageRowsConn(ctx, conn, id)
+		if err != nil {
+			return nil, err
+		}
+
+		messages := make([]models.Message, 0, len(rawRows))
+		for _, row := range rawRows {
+			msg, err := newMessageForKind(row.kind)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal([]byte(row.payload), msg); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal %s message: %w", row.kind, err)
+			}
+			if ctxMsg, ok := msg.(*models.ContextId); ok {
+				prevCtxMessages, err := load(ctxMsg.Id, depth+1)
+				if err != nil {
+					if errors.Is(err, ErrContextNotFound) {
+						return nil, fmt.Errorf("failed to load previous context %q: %w", ctxMsg.Id, ErrParentContextNotFound)
+					}
+					return nil, err
+				}
+				if len(messages)+len(prevCtxMessages) > maxLoadedMessages {
+					return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
+				}
+				messages = append(messages, prevCtxMessages...)
+				continue
+			}
+			if len(messages) >= maxLoadedMessages {
+				return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
+			}
+			messages = append(messages, msg)
+		}
+		cache[id] = messages
+		return messages, nil
+	}
+	return load(contextId, 0)
 }
 
 // HasContext reports whether contextId exists in the store.
@@ -279,76 +347,6 @@ func (s *Store) HasContext(contextId string) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-func loadContextConn(
-	ctx context.Context,
-	conn *sql.Conn,
-	contextId string,
-	visited map[string]bool,
-	cache map[string][]models.Message,
-	depth int,
-) ([]models.Message, error) {
-	if contextId == "" {
-		return nil, fmt.Errorf("invalid context ID: %q", contextId)
-	}
-	if visited[contextId] {
-		return nil, fmt.Errorf("cyclic context reference detected: %q", contextId)
-	}
-	if depth > maxContextDepth {
-		return nil, fmt.Errorf("context reference depth exceeds limit (%d)", maxContextDepth)
-	}
-	if cached, ok := cache[contextId]; ok {
-		return cached, nil
-	}
-	visited[contextId] = true
-	defer delete(visited, contextId)
-
-	var exists int
-	if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("context %q: %w", contextId, ErrContextNotFound)
-		}
-		return nil, fmt.Errorf("failed to query context %q: %w", contextId, err)
-	}
-
-	// Materialize all rows and close the cursor before recursing into parent
-	// contexts so we never hold an open *sql.Rows across nested queries.
-	rawRows, err := readContextMessageRowsConn(ctx, conn, contextId)
-	if err != nil {
-		return nil, err
-	}
-
-	messages := make([]models.Message, 0, len(rawRows))
-	for _, row := range rawRows {
-		msg, err := newMessageForKind(row.kind)
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(row.payload), msg); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal %s message: %w", row.kind, err)
-		}
-		if ctxMsg, ok := msg.(*models.ContextId); ok {
-			prevCtxMessages, err := loadContextConn(ctx, conn, ctxMsg.Id, visited, cache, depth+1)
-			if err != nil {
-				if errors.Is(err, ErrContextNotFound) {
-					return nil, fmt.Errorf("failed to load previous context %q: %w", ctxMsg.Id, ErrParentContextNotFound)
-				}
-				return nil, fmt.Errorf("failed to load previous context: %w", err)
-			}
-			if len(messages)+len(prevCtxMessages) > maxLoadedMessages {
-				return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", contextId, maxLoadedMessages)
-			}
-			messages = append(messages, prevCtxMessages...)
-			continue
-		}
-		if len(messages) >= maxLoadedMessages {
-			return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", contextId, maxLoadedMessages)
-		}
-		messages = append(messages, msg)
-	}
-	cache[contextId] = messages
-	return messages, nil
 }
 
 func readContextMessageRowsConn(ctx context.Context, conn *sql.Conn, contextId string) ([]encodedMessage, error) {
@@ -414,10 +412,7 @@ func (s *Store) LoadHistory(maxCount int) ([]string, error) {
 	if maxCount == 0 {
 		return nil, nil
 	}
-	limit := maxCount
-	if limit < 0 {
-		limit = -1
-	}
+	limit := max(maxCount, -1)
 	rows, err := s.db.Query(
 		`SELECT prompt FROM (SELECT id, prompt FROM history ORDER BY id DESC LIMIT ?) ORDER BY id ASC`,
 		limit,

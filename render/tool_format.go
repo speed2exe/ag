@@ -11,18 +11,19 @@ import (
 	"github.com/speed2exe/ag/printer"
 )
 
-// boundedBuffer accumulates streaming text up to maxBytes for in-place
-// terminal re-rendering, discarding buffered content if the limit is exceeded.
+// boundedBuffer accumulates streaming text up to maxRewriteBufBytes for
+// in-place terminal re-rendering, discarding buffered content if the limit is
+// exceeded.
 type boundedBuffer struct {
 	buf      strings.Builder
 	overflow bool
 }
 
-func (b *boundedBuffer) append(s string, maxBytes int) {
+func (b *boundedBuffer) append(s string) {
 	if b.overflow {
 		return
 	}
-	if b.buf.Len()+len(s) <= maxBytes {
+	if b.buf.Len()+len(s) <= maxRewriteBufBytes {
 		b.buf.WriteString(s)
 		return
 	}
@@ -97,7 +98,7 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 }
 
 func (ep *EventPrinter) finishFnArgs() {
-	rawArgs, overflow := ep.toolCallArgsBuf.take()
+	rawArgs, overflow := ep.rewriteBuf.take()
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
 

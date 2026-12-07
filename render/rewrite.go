@@ -11,14 +11,10 @@ import (
 func (ep *EventPrinter) replaceOutput(rawText string, termWidth, leftOffset, initialCol int, rendered string, prefix ...string) {
 	lines := countTextLines(rawText, termWidth, leftOffset, initialCol)
 	args := make([]string, 0, len(prefix)+4)
-	args = append(args, clearLines(lines))
+	args = append(args, strings.Repeat(printer.ClearLine+printer.Up1Line, lines)+printer.ClearLine+"\r")
 	args = append(args, prefix...)
 	args = append(args, rendered, printer.Reset, "\n")
 	ep.printer.Print(args...)
-}
-
-func clearLines(count int) string {
-	return strings.Repeat(printer.ClearLine+printer.Up1Line, count) + printer.ClearLine + "\r"
 }
 
 func countTextLines(text string, termWidth, leftOffset, initialCol int) int {

@@ -19,15 +19,13 @@ import (
 	"google.golang.org/genai/interactions/models/operations"
 )
 
-type thoughtCache = provider.ThoughtCache[interactions.Step]
-
 // Client implements llm.Model backed by the Gemini Interactions streaming API.
 // It caches thought signatures per function-call ID so subsequent turns can
 // replay the thought steps required by the Interactions API.
 type Client struct {
 	client   *genai.Client
 	model    string
-	thoughts thoughtCache
+	thoughts provider.ThoughtCache[interactions.Step]
 }
 
 // New creates a new Gemini Client from s.
@@ -136,19 +134,19 @@ func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
 	return true
 }
 
-func (s *streamState) handleInteractionStatus(status string, u *interactions.Usage, isCompletedEvent bool, emit func(models.Event) bool) (bool, error) {
+func (s *streamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool, emit func(models.Event) bool) (bool, error) {
 	s.recordHopUsage(u)
 	switch status {
-	case string(interactions.InteractionSseEventInteractionStatusRequiresContinuation):
+	case interactions.InteractionSseEventInteractionStatusRequiresContinuation:
 		if !s.flushAllFnCalls(emit) {
 			return false, nil
 		}
 		s.hopEnded = true
 		s.terminalCompleted = false
-	case string(interactions.InteractionSseEventInteractionStatusFailed),
-		string(interactions.InteractionSseEventInteractionStatusCancelled),
-		string(interactions.InteractionSseEventInteractionStatusIncomplete),
-		string(interactions.InteractionSseEventInteractionStatusBudgetExceeded):
+	case interactions.InteractionSseEventInteractionStatusFailed,
+		interactions.InteractionSseEventInteractionStatusCancelled,
+		interactions.InteractionSseEventInteractionStatusIncomplete,
+		interactions.InteractionSseEventInteractionStatusBudgetExceeded:
 		return false, fmt.Errorf("interaction %s", status)
 	default:
 		if isCompletedEvent {
@@ -210,12 +208,8 @@ func (c *Client) GenerateStream(
 			}
 		}()
 		for stream.Next() {
-			ok, err := c.handleSSEEvent(stream.Value(), emit, &state)
-			if err != nil {
+			if ok, err := c.handleSSEEvent(stream.Value(), emit, &state); !ok || err != nil {
 				return err
-			}
-			if !ok {
-				return nil
 			}
 		}
 
@@ -258,11 +252,11 @@ func (c *Client) handleSSEEvent(
 	case interactions.InteractionSSEEventTypeInteractionCompleted:
 		if completed := ev.GetDataInteractionCompleted(); completed != nil {
 			interaction := completed.GetInteraction()
-			return state.handleInteractionStatus(string(interaction.Status), interaction.Usage, true, emit)
+			return state.handleInteractionStatus(interaction.Status, interaction.Usage, true, emit)
 		}
 	case interactions.InteractionSSEEventTypeInteractionStatusUpdate:
 		if upd := ev.GetDataInteractionStatusUpdate(); upd != nil {
-			return state.handleInteractionStatus(string(upd.Status), upd.Usage, false, emit)
+			return state.handleInteractionStatus(interactions.InteractionSseEventInteractionStatus(upd.Status), upd.Usage, false, emit)
 		}
 	case interactions.InteractionSSEEventTypeError:
 		errObj := ev.GetDataError().GetError()

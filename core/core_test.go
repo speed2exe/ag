@@ -342,11 +342,11 @@ func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 			Tools:        tools,
 			Instructions: instructions,
 		},
-		events: events,
+		events:   events,
+		messages: history,
 	}
 	summary, err := runner.summarizeMessagesWithPrompt(
 		t.Context(),
-		history,
 		"summarize now",
 		"start",
 		"end",
@@ -384,11 +384,11 @@ func TestSummarizeMessagesWithPromptRejectsEmptyOutput(t *testing.T) {
 			Tools:        []*tool.Tool{{Name: "bash"}},
 			Instructions: []string{"sys"},
 		},
-		events: events,
+		events:   events,
+		messages: []models.Message{&models.UserPrompt{Text: "hello"}},
 	}
 	_, err := runner.summarizeMessagesWithPrompt(
 		t.Context(),
-		[]models.Message{&models.UserPrompt{Text: "hello"}},
 		"summarize now",
 		"start",
 		"end",
@@ -732,12 +732,9 @@ func TestRunModelStepCanceledStreamDiscardsPartial(t *testing.T) {
 		agent:  &Agent{Model: model},
 		events: events,
 	}
-	collector, ok := runner.runModelStep(ctx, []models.Message{&models.UserPrompt{Text: "hi"}})
-	if ok {
-		t.Fatalf("runModelStep returned ok=true after cancellation, want false (messages=%+v)", collector.messages)
-	}
-	if len(collector.messages) != 0 {
-		t.Fatalf("expected no finalized messages after cancellation, got %+v", collector.messages)
+	collector := runner.runModelStep(ctx, []models.Message{&models.UserPrompt{Text: "hi"}})
+	if collector != nil {
+		t.Fatalf("runModelStep returned non-nil collector after cancellation (messages=%+v)", collector.messages)
 	}
 }
 

@@ -55,6 +55,15 @@ func (r *inputRequest) set(prompt string, metadata map[string]any) {
 	}
 }
 
+func (r *inputRequest) isRequested() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.requested
+}
+
 func (r *inputRequest) get() (bool, string, map[string]any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

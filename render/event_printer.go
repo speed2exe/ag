@@ -40,9 +40,8 @@ type EventPrinter struct {
 
 	currentOutput outputKind
 
-	textBuf         boundedBuffer
-	toolCallName    string
-	toolCallArgsBuf boundedBuffer
+	rewriteBuf   boundedBuffer
+	toolCallName string
 
 	totalTokens models.TokenUsage
 
@@ -125,7 +124,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 		}
 		safe := sanitizeTerminal(e.Text)
 		if ep.printer.IsTTY() {
-			ep.textBuf.append(safe, maxRewriteBufBytes)
+			ep.rewriteBuf.append(safe)
 		}
 		ep.printer.Print(safe)
 	case *models.OutputReasoning:
@@ -143,7 +142,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 		}
 		safe := sanitizeTerminal(e.Args)
 		if ep.printer.IsTTY() && (ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName) {
-			ep.toolCallArgsBuf.append(e.Args, maxRewriteBufBytes)
+			ep.rewriteBuf.append(e.Args)
 		}
 		ep.printer.Print(safe)
 	case *models.OutputErr:
@@ -205,7 +204,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 			ep.printer.Print(printer.Reset, "\n")
 		}
 	case outputText:
-		text, overflow := ep.textBuf.take()
+		text, overflow := ep.rewriteBuf.take()
 		if !ep.printer.IsTTY() || overflow {
 			ep.printer.Print("\n")
 			return

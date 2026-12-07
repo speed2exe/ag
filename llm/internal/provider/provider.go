@@ -39,11 +39,11 @@ func Stream(ctx context.Context, run func(emit func(models.Event) bool) error) <
 			return emit(ctx, events, ev)
 		}
 		defer func() {
-			if r := recover(); r != nil && ctx.Err() == nil {
+			if r := recover(); r != nil {
 				send(&models.OutputErr{Err: fmt.Sprintf("provider stream panic: %v", r)})
 			}
 		}()
-		if err := run(send); err != nil && ctx.Err() == nil {
+		if err := run(send); err != nil {
 			send(&models.OutputErr{Err: err.Error()})
 		}
 	}()

@@ -162,22 +162,6 @@ func initWithMode(m mode) (*Settings, error) {
 	return &p, nil
 }
 
-// parseConfig resolves Settings from explicit inputs so configuration parsing
-// can be tested deterministically without mutating process globals.
-func parseConfig(
-	m mode,
-	argv []string,
-	lookupEnv func(string) (string, bool),
-	stdinIsTerm bool,
-	stdin io.Reader,
-) (*Settings, error) {
-	p := defaultSettings()
-	if err := p.parse(m, argv, lookupEnv, stdinIsTerm, stdin); err != nil {
-		return nil, err
-	}
-	return &p, nil
-}
-
 func (p *Settings) parse(
 	m mode,
 	argv []string,

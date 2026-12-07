@@ -267,8 +267,8 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			Text: formatStepReminder(r.priorCtxId, step, nextAutoCompactStep, lastInputTokens, time.Now(), hasCompactTool),
 		})
 
-		collector, ok := r.runModelStep(ctx, callMessages)
-		if !ok {
+		collector := r.runModelStep(ctx, callMessages)
+		if collector == nil {
 			return
 		}
 
@@ -297,7 +297,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 	}
 }
 
-func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) (stepCollector, bool) {
+func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) *stepCollector {
 	var collector stepCollector
 	for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
 		if !r.emit(ctx, ev) {
@@ -306,10 +306,10 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		collector.collect(ev)
 	}
 	if ctx.Err() != nil {
-		return stepCollector{}, false
+		return nil
 	}
 	collector.finalize()
-	return collector, true
+	return &collector
 }
 
 // compactReminderThreshold is the remaining-step count at or below which the

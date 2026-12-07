@@ -255,17 +255,17 @@ func canEnableThinking(msgs []anthropic.MessageParam) bool {
 	}
 	// Walk backward through the active tool-use loop, stopping at the last user
 	// message with zero tool_result blocks.
-	for i := len(msgs) - 1; i >= 0; i-- {
-		switch msgs[i].Role {
+	for _, m := range slices.Backward(msgs) {
+		switch m.Role {
 		case anthropic.MessageParamRoleUser:
-			if !slices.ContainsFunc(msgs[i].Content, func(b anthropic.ContentBlockParamUnion) bool {
+			if !slices.ContainsFunc(m.Content, func(b anthropic.ContentBlockParamUnion) bool {
 				return b.OfToolResult != nil
 			}) {
 				return true
 			}
 		case anthropic.MessageParamRoleAssistant:
-			if !hasLeadingThought(msgs[i].Content) &&
-				slices.ContainsFunc(msgs[i].Content, func(b anthropic.ContentBlockParamUnion) bool {
+			if !hasLeadingThought(m.Content) &&
+				slices.ContainsFunc(m.Content, func(b anthropic.ContentBlockParamUnion) bool {
 					return b.OfToolUse != nil
 				}) {
 				return false
