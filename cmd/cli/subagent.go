@@ -10,21 +10,19 @@ import (
 	"github.com/speed2exe/ag/render"
 )
 
-type turnState struct {
-	active bool
-}
-
 // subagentObserver coordinates terminal rendering and indentation between the
 // root agent and any nested subagents running during a turn.
 type subagentObserver struct {
-	p       *printer.Printer
-	rootEP  *render.EventPrinter
-	mu      sync.Mutex
-	stack   []*render.EventPrinter
-	curTurn *turnState
+	p          *printer.Printer
+	rootEP     *render.EventPrinter
+	mu         sync.Mutex
+	stack      []*render.EventPrinter
+	nextTurn   uint64
+	activeTurn uint64
 }
 
-func newSubagentObserver(p *printer.Printer, rootEP *render.EventPrinter) *subagentObserver {
+func newSubagentObserver(p *printer.Printer) *subagentObserver {
+	rootEP := render.NewEventPrinter(p)
 	return &subagentObserver{
 		p:      p,
 		rootEP: rootEP,
@@ -39,25 +37,23 @@ func (o *subagentObserver) resetSubagentsLocked() {
 	for _, ep := range o.stack[1:] {
 		ep.FinishCurrentOutput()
 	}
-	o.stack = []*render.EventPrinter{o.rootEP}
+	clear(o.stack[1:])
+	o.stack = o.stack[:1]
 	o.p.ResetIndent()
 }
 
 func (o *subagentObserver) beginTurn() func() {
-	ts := &turnState{active: true}
 	o.mu.Lock()
-	if o.curTurn != nil {
-		o.curTurn.active = false
-	}
 	o.resetSubagentsLocked()
-	o.curTurn = ts
+	o.nextTurn++
+	turnID := o.nextTurn
+	o.activeTurn = turnID
 	o.mu.Unlock()
 
 	return func() {
 		o.mu.Lock()
-		ts.active = false
-		if o.curTurn == ts {
-			o.curTurn = nil
+		if o.activeTurn == turnID {
+			o.activeTurn = 0
 			o.resetSubagentsLocked()
 		}
 		o.mu.Unlock()
@@ -80,8 +76,8 @@ func (o *subagentObserver) finishRoot() {
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.mu.Lock()
-	ts := o.curTurn
-	if ts == nil || !ts.active {
+	turnID := o.activeTurn
+	if turnID == 0 {
 		o.mu.Unlock()
 		return func(models.Event) {}, func(string) {}
 	}
@@ -95,7 +91,7 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	onEvent := func(ev models.Event) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if !ts.active {
+		if o.activeTurn != turnID {
 			return
 		}
 		ep.Print(ev)
@@ -104,7 +100,7 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if done || !ts.active {
+		if done || o.activeTurn != turnID {
 			return
 		}
 		done = true

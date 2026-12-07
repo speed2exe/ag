@@ -149,7 +149,6 @@ func (e *agentExecutor) executeTurn(
 	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	if !e.registerRun(execCtx.TaskID, run) {
 		cancel(nil)
-		close(run.done)
 		yield(nil, errServerShuttingDown)
 		return
 	}
@@ -208,7 +207,7 @@ func (e *agentExecutor) executeTurn(
 		yield:           tr.emit,
 	}
 
-	lastErr, safeClientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
+	lastErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
 	if tr.aborted() || stopped {
 		return
 	}
@@ -219,7 +218,7 @@ func (e *agentExecutor) executeTurn(
 			return
 		}
 		clientMsg := genericFailureMessage
-		if safeClientErr {
+		if sink.err != nil {
 			clientMsg = lastErr
 		}
 		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
@@ -261,7 +260,7 @@ func consumeEventStream(
 	eventStream <-chan models.Event,
 	sink *artifactSink,
 	inputReq *inputRequest,
-) (lastErr string, safeClientErr bool, stopped bool) {
+) (lastErr string, stopped bool) {
 	defer func() {
 		cancelStream()
 		// Drain synchronously so core.Agent.Run finishes persisting and
@@ -275,13 +274,13 @@ func consumeEventStream(
 	for {
 		select {
 		case <-runCtx.Done():
-			return "", false, true
+			return "", true
 		case rawEv, ok := <-eventStream:
 			if !ok {
-				return lastErr, false, false
+				return lastErr, false
 			}
 			if runCtx.Err() != nil {
-				return "", false, true
+				return "", true
 			}
 			switch ev := rawEv.(type) {
 			case *models.Log:
@@ -289,7 +288,7 @@ func consumeEventStream(
 				case models.LogSummaryStart, models.LogSummaryEnd:
 					inSummary = ev.Kind == models.LogSummaryStart
 					if !sink.heartbeat() {
-						return "", false, true
+						return "", true
 					}
 				}
 			case *models.OutputText:
@@ -303,9 +302,9 @@ func consumeEventStream(
 				}
 				if !sink.writeText(ev.Text) {
 					if sink.err != nil {
-						return sink.err.Error(), true, false
+						return sink.err.Error(), false
 					}
-					return "", false, true
+					return "", true
 				}
 			case *models.ToolCalls:
 				inSummary = false
@@ -313,7 +312,7 @@ func consumeEventStream(
 				// Emit a lightweight working heartbeat (nil message avoids polluting
 				// task.History) to keep long tool loops alive under inactivity timeouts.
 				if !sink.heartbeat() {
-					return "", false, true
+					return "", true
 				}
 			case *models.OutputErr:
 				lastErr = ev.Err

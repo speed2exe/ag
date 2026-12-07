@@ -71,19 +71,10 @@ func sanitizeANSI(s string, keepSGR bool) string {
 			i = end
 			continue
 		}
-		if c < 0x20 {
-			if c != '\n' && c != '\t' {
+		if c < 0x80 {
+			if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f {
 				drop(i, i+1)
 			}
-			i++
-			continue
-		}
-		if c == 0x7f {
-			drop(i, i+1)
-			i++
-			continue
-		}
-		if c < 0x80 {
 			i++
 			continue
 		}

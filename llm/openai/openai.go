@@ -62,14 +62,12 @@ func (t *fnCallTracker) getOrCreate(itemID string, outputIndex int64) *pendingFn
 			return call
 		}
 	}
-	if call, ok := t.byIdx[outputIndex]; ok {
-		if itemID == "" || call.itemID == "" || call.itemID == itemID {
-			if itemID != "" && call.itemID == "" {
-				call.itemID = itemID
-				t.byID[itemID] = call
-			}
-			return call
+	if call, ok := t.byIdx[outputIndex]; ok && (itemID == "" || call.itemID == "") {
+		if itemID != "" {
+			call.itemID = itemID
+			t.byID[itemID] = call
 		}
+		return call
 	}
 	call := &pendingFnCall{itemID: itemID}
 	if itemID != "" {
@@ -165,24 +163,20 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 				return false, nil
 			}
 		}
-		if u := tokenUsageFromResponse(ev.Response.Usage); !u.IsZero() {
-			if !emit(u) {
-				return false, nil
-			}
+		if !emitUsage(ev.Response.Usage, emit) {
+			return false, nil
 		}
 		if s.refusal.Len() > 0 {
 			return false, fmt.Errorf("response refused: %s", s.refusal.String())
 		}
 	case "response.incomplete":
-		if u := tokenUsageFromResponse(ev.Response.Usage); !u.IsZero() {
-			if !emit(u) {
-				return false, nil
-			}
+		if !emitUsage(ev.Response.Usage, emit) {
+			return false, nil
 		}
 		return false, fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
 	case "response.failed":
-		if u := tokenUsageFromResponse(ev.Response.Usage); !u.IsZero() {
-			_ = emit(u)
+		if !emitUsage(ev.Response.Usage, emit) {
+			return false, nil
 		}
 		return false, fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
 	case "error":
@@ -243,13 +237,14 @@ func (c *Client) GenerateStream(
 	})
 }
 
-func tokenUsageFromResponse(usage responses.ResponseUsage) *models.TokenUsage {
-	return &models.TokenUsage{
+func emitUsage(usage responses.ResponseUsage, emit func(models.Event) bool) bool {
+	u := &models.TokenUsage{
 		InputTokens:           int(usage.InputTokens),
 		InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
 		OutputTokens:          int(usage.OutputTokens),
 		OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
 	}
+	return u.IsZero() || emit(u)
 }
 
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {

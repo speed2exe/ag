@@ -287,11 +287,11 @@ func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 	}
 }
 
-func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
+func newRecordingArtifactSink(mediaType string) (*artifactSink, *[]*a2a.TaskArtifactUpdateEvent) {
 	var emitted []*a2a.TaskArtifactUpdateEvent
 	sink := &artifactSink{
 		execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"},
-		outputMediaType: defaultOutputMimeType,
+		outputMediaType: mediaType,
 		yield: func(ev a2a.Event, _ error) bool {
 			if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
 				emitted = append(emitted, aev)
@@ -299,6 +299,11 @@ func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
 			return true
 		},
 	}
+	return sink, &emitted
+}
+
+func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
+	sink, emittedPtr := newRecordingArtifactSink(defaultOutputMimeType)
 
 	// Simulate long TTFT exceeding artifactFlushInterval before first token arrives.
 	time.Sleep(artifactFlushInterval + 25*time.Millisecond)
@@ -309,12 +314,13 @@ func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
 	if !sink.writeText("world") {
 		t.Fatal("writeText 2 returned false")
 	}
-	if len(emitted) != 0 {
-		t.Fatalf("emitted %d chunks before flush window elapsed, want 0 (coalesced)", len(emitted))
+	if len(*emittedPtr) != 0 {
+		t.Fatalf("emitted %d chunks before flush window elapsed, want 0 (coalesced)", len(*emittedPtr))
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
 	}
+	emitted := *emittedPtr
 	if len(emitted) != 1 || !emitted[0].LastChunk {
 		t.Fatalf("emitted = %+v, want 1 final chunk", emitted)
 	}
@@ -336,39 +342,19 @@ func TestInputRequiredDoesNotDuplicateSlowStreamingArtifact(t *testing.T) {
 		ch <- &models.OutputText{Text: "which environment?"}
 	}()
 
-	var artifacts []*a2a.TaskArtifactUpdateEvent
-	sink := &artifactSink{
-		execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"},
-		outputMediaType: defaultOutputMimeType,
-		yield: func(ev a2a.Event, _ error) bool {
-			if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
-				artifacts = append(artifacts, aev)
-			}
-			return true
-		},
-	}
+	sink, artifacts := newRecordingArtifactSink(defaultOutputMimeType)
 
-	lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
+	lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
 	if lastErr != "" || stopped {
 		t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
 	}
-	if len(artifacts) != 0 || sink.artifactID != "" {
-		t.Fatalf("expected no early response artifact after inputReq, got len=%d id=%q", len(artifacts), sink.artifactID)
+	if len(*artifacts) != 0 || sink.artifactID != "" {
+		t.Fatalf("expected no early response artifact after inputReq, got len=%d id=%q", len(*artifacts), sink.artifactID)
 	}
 }
 
 func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
-	var artifacts []*a2a.TaskArtifactUpdateEvent
-	sink := &artifactSink{
-		execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"},
-		outputMediaType: jsonOutputMimeType,
-		yield: func(ev a2a.Event, _ error) bool {
-			if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
-				artifacts = append(artifacts, aev)
-			}
-			return true
-		},
-	}
+	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
 
 	sink.writeText(`{"answer":42}`)
 	sink.onToolCalls()
@@ -377,6 +363,7 @@ func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
 	}
+	artifacts := *artifactsPtr
 	if len(artifacts) != 1 {
 		t.Fatalf("artifacts = %d, want 1", len(artifacts))
 	}
@@ -531,24 +518,14 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 			ch <- &models.OutputText{Text: "more ignored text"}
 			close(ch)
 
-			var artifacts []*a2a.TaskArtifactUpdateEvent
-			sink := &artifactSink{
-				execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"},
-				outputMediaType: mediaType,
-				yield: func(ev a2a.Event, _ error) bool {
-					if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
-						artifacts = append(artifacts, aev)
-					}
-					return true
-				},
-			}
+			sink, artifacts := newRecordingArtifactSink(mediaType)
 
-			lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
+			lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
 			if lastErr != "" || stopped {
 				t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
 			}
-			if len(artifacts) != 0 || sink.artifactID != "" {
-				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(artifacts), sink.artifactID)
+			if len(*artifacts) != 0 || sink.artifactID != "" {
+				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(*artifacts), sink.artifactID)
 			}
 			if sink.pendingBuf.Len() != 0 || sink.fullText.Len() != 0 {
 				t.Fatalf("expected zero buffered text after inputReq, got pendingBuf=%d fullText=%d",

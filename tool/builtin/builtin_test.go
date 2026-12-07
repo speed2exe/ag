@@ -197,7 +197,7 @@ func TestLuaSandboxDAGInt64AndCoroutineCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("int64 call failed: %v", err)
 		}
-		if !containsSubstring(string(raw), "9007199254740993") {
+		if !strings.Contains(string(raw), "9007199254740993") {
 			t.Fatalf("expected exact 64-bit integer in JSON output, got %s", string(raw))
 		}
 	})
@@ -286,15 +286,6 @@ func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
 	if out.LastResponseText != "final answer" {
 		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
 	}
-}
-
-func containsSubstring(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }
 
 func TestBashNonUTF8Output(t *testing.T) {

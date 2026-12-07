@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync/atomic"
 
@@ -44,17 +45,14 @@ func filterSubagentTools(toolsByName map[string]*tool.Tool, excludedNames []stri
 	if len(excludedNames) == 0 {
 		return toolsByName, false
 	}
-	excluded := make(map[string]bool, len(excludedNames))
+	allowed = maps.Clone(toolsByName)
 	for _, name := range excludedNames {
-		excluded[name] = true
-	}
-	allowed = make(map[string]*tool.Tool, len(toolsByName))
-	for name, t := range toolsByName {
-		if !excluded[name] {
-			allowed[name] = t
+		delete(allowed, name)
+		if name == models.AgentToolName {
+			agentExcluded = true
 		}
 	}
-	return allowed, excluded[models.AgentToolName]
+	return allowed, agentExcluded
 }
 
 func (r *Runtime) newAgentTool(

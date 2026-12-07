@@ -60,12 +60,10 @@ func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe Turn
 		persistedCtxId string
 	)
 	defer func() {
+		for range turn.Events {
+		}
 		if onDone != nil {
 			onDone(persistedCtxId)
-		}
-	}()
-	defer func() {
-		for range turn.Events {
 		}
 	}()
 	if observe != nil {

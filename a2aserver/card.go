@@ -3,7 +3,6 @@ package a2aserver
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -105,7 +104,11 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	if path == "" {
 		return nil
 	}
-	override, err := loadCardFile(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
+	}
+	override, err := a2acompat.NewCompatCardParser()(data)
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
 	}
@@ -131,25 +134,13 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 	return ifaces
 }
 
-func loadCardFile(path string) (*a2a.AgentCard, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	parser := a2acompat.NewCompatCardParser()
-	return parser(data)
-}
-
 func replaceSlice[S ~[]E, E any](dst *S, src S) {
 	if len(src) > 0 {
-		*dst = slices.Clone(src)
+		*dst = src
 	}
 }
 
 func mergeCard(dst, src *a2a.AgentCard) {
-	if src == nil {
-		return
-	}
 	dst.Name = cmp.Or(src.Name, dst.Name)
 	dst.Description = cmp.Or(src.Description, dst.Description)
 	dst.Version = cmp.Or(src.Version, dst.Version)
@@ -161,7 +152,7 @@ func mergeCard(dst, src *a2a.AgentCard) {
 	replaceSlice(&dst.Skills, src.Skills)
 	replaceSlice(&dst.SupportedInterfaces, src.SupportedInterfaces)
 	if len(src.SecuritySchemes) > 0 {
-		dst.SecuritySchemes = maps.Clone(src.SecuritySchemes)
+		dst.SecuritySchemes = src.SecuritySchemes
 	}
 	replaceSlice(&dst.SecurityRequirements, src.SecurityRequirements)
 	replaceSlice(&dst.Signatures, src.Signatures)

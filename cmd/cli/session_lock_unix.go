@@ -38,12 +38,9 @@ func lockSessionFile(path string) (func(), error) {
 		sessionLockMu.Unlock()
 		return nil, err
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			_ = fcntlFlock(f.Fd(), unix.F_UNLCK)
-			_ = f.Close()
-			sessionLockMu.Unlock()
-		})
-	}, nil
+	return sync.OnceFunc(func() {
+		_ = fcntlFlock(f.Fd(), unix.F_UNLCK)
+		_ = f.Close()
+		sessionLockMu.Unlock()
+	}), nil
 }

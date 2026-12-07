@@ -1,17 +1,11 @@
 package setting
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 )
-
-type cliVal struct {
-	raw    string
-	hasVal bool
-}
 
 type flagDef struct {
 	name       string
@@ -39,18 +33,11 @@ func (f flagDef) envName() string {
 	return "AG_" + strings.ToUpper(strings.ReplaceAll(f.name, "-", "_"))
 }
 
-func (f flagDef) applyCLI(values []cliVal) error {
+func (f flagDef) applyCLI(values []string) error {
 	if f.reset != nil {
 		f.reset()
 	}
-	for _, val := range values {
-		raw := val.raw
-		if !val.hasVal {
-			if !f.isBool {
-				return errMissingFlagValue
-			}
-			raw = "true"
-		}
+	for _, raw := range values {
 		if err := f.parse(raw); err != nil {
 			return err
 		}
@@ -181,8 +168,6 @@ func (s *Settings) a2aServerFlagDefs() []flagDef {
 			"Maximum number of concurrent task executions (0 means unlimited)"),
 	}
 }
-
-var errMissingFlagValue = errors.New("expected value for flag but got none")
 
 func parsedFlag[T any](dst *T, name, desc, defDisplay string, parse func(string) (T, error)) flagDef {
 	return flagDef{

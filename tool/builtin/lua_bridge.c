@@ -70,40 +70,6 @@ static void ag_open_safe_libs(lua_State *state) {
 		luaL_requiref(state, lib->name, lib->func, 1);
 		lua_pop(state, 1);
 	}
-	// Strip process-destructive, shell-spawning, or thread-unsafe functions.
-	lua_getglobal(state, "os");
-	if (lua_istable(state, -1)) {
-		lua_pushnil(state);
-		lua_setfield(state, -2, "exit");
-		lua_pushnil(state);
-		lua_setfield(state, -2, "setlocale");
-		lua_pushnil(state);
-		lua_setfield(state, -2, "execute");
-	}
-	lua_pop(state, 1);
-	lua_getglobal(state, "io");
-	if (lua_istable(state, -1)) {
-		lua_pushnil(state);
-		lua_setfield(state, -2, "popen");
-	}
-	lua_pop(state, 1);
-	lua_getglobal(state, "package");
-	if (lua_istable(state, -1)) {
-		lua_pushnil(state);
-		lua_setfield(state, -2, "loadlib");
-		lua_pushliteral(state, "");
-		lua_setfield(state, -2, "cpath");
-		lua_getfield(state, -1, "searchers");
-		if (lua_istable(state, -1)) {
-			// Remove Lua 5.4 C library searchers (searcher_C at 3, searcher_Croot at 4).
-			lua_pushnil(state);
-			lua_rawseti(state, -2, 3);
-			lua_pushnil(state);
-			lua_rawseti(state, -2, 4);
-		}
-		lua_pop(state, 1);
-	}
-	lua_pop(state, 1);
 }
 
 static char *ag_read_file(FILE *file, size_t *size) {
@@ -165,6 +131,11 @@ static int ag_configure_runtime(lua_State *state) {
 	const char *setup =
 		"local is_cancelled, install_hook = ... "
 		"local stdout, select, tostring, error, type = io.stdout, select, tostring, error, type "
+		// Strip process-destructive, shell-spawning, thread-unsafe, and native-loader APIs
+		// (including Lua 5.4 C library searchers: searcher_C at 3, searcher_Croot at 4).
+		"os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil "
+		"package.cpath = '' "
+		"package.searchers[3], package.searchers[4] = nil "
 		"function print(...) "
 		"  local n = select('#', ...) "
 		"  for i = 1, n do "
@@ -173,23 +144,20 @@ static int ag_configure_runtime(lua_State *state) {
 		"  end "
 		"  stdout:write('\\n') "
 		"end "
-		"if coroutine and coroutine.create then "
-		"  local orig_create = coroutine.create "
-		"  local resume = coroutine.resume "
-		"  function coroutine.create(fn) "
-		"    local co = orig_create(fn) "
-		"    install_hook(co) "
-		"    return co "
+		"local orig_create, resume = coroutine.create, coroutine.resume "
+		"function coroutine.create(fn) "
+		"  local co = orig_create(fn) "
+		"  install_hook(co) "
+		"  return co "
+		"end "
+		"function coroutine.wrap(fn) "
+		"  local co = coroutine.create(fn) "
+		"  local function check(ok, ...) "
+		"    if not ok then error((...), 2) end "
+		"    return ... "
 		"  end "
-		"  function coroutine.wrap(fn) "
-		"    local co = coroutine.create(fn) "
-		"    local function check(ok, ...) "
-		"      if not ok then error((...), 2) end "
-		"      return ... "
-		"    end "
-		"    return function(...) "
-		"      return check(resume(co, ...)) "
-		"    end "
+		"  return function(...) "
+		"    return check(resume(co, ...)) "
 		"  end "
 		"end "
 		"local function check_cancel(ok, ...) "
@@ -209,10 +177,7 @@ static int ag_configure_runtime(lua_State *state) {
 		"  if mode ~= nil and mode ~= 't' then "
 		"    return nil, 'binary chunks are not allowed' "
 		"  end "
-		"  if select('#', ...) > 0 then "
-		"    return orig_load(chunk, chunkname, 't', ...) "
-		"  end "
-		"  return orig_load(chunk, chunkname, 't') "
+		"  return orig_load(chunk, chunkname, 't', ...) "
 		"end "
 		"local orig_loadfile = loadfile "
 		"local function safe_loadfile(filename, mode, ...) "
@@ -222,10 +187,7 @@ static int ag_configure_runtime(lua_State *state) {
 		"  if mode ~= nil and mode ~= 't' then "
 		"    return nil, 'binary chunks are not allowed' "
 		"  end "
-		"  if select('#', ...) > 0 then "
-		"    return orig_loadfile(filename, 't', ...) "
-		"  end "
-		"  return orig_loadfile(filename, 't') "
+		"  return orig_loadfile(filename, 't', ...) "
 		"end "
 		"loadfile = safe_loadfile "
 		"function dofile(filename) "
@@ -233,27 +195,24 @@ static int ag_configure_runtime(lua_State *state) {
 		"  if not fn then error(err, 2) end "
 		"  return fn() "
 		"end "
-		"if package and package.searchers and package.searchpath then "
-		"  local pkg = package "
-		"  local searchpath = package.searchpath "
-		"  package.searchers[2] = function(name) "
-		"    if type(name) ~= 'string' then "
-		"      error('module name must be a string', 2) "
-		"    end "
-		"    local path = pkg.path "
-		"    if type(path) ~= 'string' then "
-		"      error(\"'package.path' must be a string\", 2) "
-		"    end "
-		"    local filename, err = searchpath(name, path) "
-		"    if not filename then "
-		"      return err "
-		"    end "
-		"    local fn, load_err = safe_loadfile(filename, 't') "
-		"    if not fn then "
-		"      error(\"error loading module '\" .. name .. \"' from file '\" .. filename .. \"':\\n\\t\" .. tostring(load_err), 2) "
-		"    end "
-		"    return fn, filename "
+		"local pkg, searchpath = package, package.searchpath "
+		"package.searchers[2] = function(name) "
+		"  if type(name) ~= 'string' then "
+		"    error('module name must be a string', 2) "
 		"  end "
+		"  local path = pkg.path "
+		"  if type(path) ~= 'string' then "
+		"    error(\"'package.path' must be a string\", 2) "
+		"  end "
+		"  local filename, err = searchpath(name, path) "
+		"  if not filename then "
+		"    return err "
+		"  end "
+		"  local fn, load_err = safe_loadfile(filename, 't') "
+		"  if not fn then "
+		"    error(\"error loading module '\" .. name .. \"' from file '\" .. filename .. \"':\\n\\t\" .. tostring(load_err), 2) "
+		"  end "
+		"  return fn, filename "
 		"end";
 
 	int status = luaL_loadstring(state, setup);

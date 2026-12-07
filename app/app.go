@@ -211,16 +211,10 @@ func (r *Runtime) Close() {
 		return
 	}
 	r.bgWg.Wait()
-	if r.A2aClients != nil {
-		r.A2aClients.Close()
-	}
-	if r.McpClients != nil {
-		r.McpClients.Close()
-	}
-	if r.Store != nil {
-		if err := r.Store.Close(); err != nil {
-			log.Warnf("failed to close sqlite store: %v", err)
-		}
+	r.A2aClients.Close()
+	r.McpClients.Close()
+	if err := r.Store.Close(); err != nil {
+		log.Warnf("failed to close sqlite store: %v", err)
 	}
 	if r.ownsLog {
 		_ = log.Close()

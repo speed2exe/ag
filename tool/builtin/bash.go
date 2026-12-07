@@ -21,15 +21,12 @@ type cappedBuffer struct {
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
-	if rem := c.limit - c.buf.Len(); rem > 0 {
-		if len(p) <= rem {
-			_, _ = c.buf.Write(p)
-		} else {
-			_, _ = c.buf.Write(p[:rem])
-			c.truncated = true
-		}
-	} else if len(p) > 0 {
+	rem := c.limit - c.buf.Len()
+	if len(p) > rem {
+		_, _ = c.buf.Write(p[:rem])
 		c.truncated = true
+	} else {
+		_, _ = c.buf.Write(p)
 	}
 	return len(p), nil
 }

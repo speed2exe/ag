@@ -80,10 +80,7 @@ func (s *turnContextScope) isAllowed(contextId string) bool {
 // Agent.Run turn bound to ctx (for example, after a subagent persists a new
 // context). It is a no-op if ctx is not associated with an active turn.
 func AllowTurnContext(ctx context.Context, contextId string) {
-	scope, ok := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
-	if !ok || scope == nil {
-		return
-	}
+	scope, _ := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
 	scope.allow(contextId)
 }
 
@@ -92,10 +89,7 @@ func AllowTurnContext(ctx context.Context, contextId string) {
 // contexts referenced in its loaded history, or contexts added via
 // AllowTurnContext).
 func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
-	scope, ok := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
-	if !ok || scope == nil {
-		return false
-	}
+	scope, _ := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
 	return scope.isAllowed(contextId)
 }
 
@@ -312,18 +306,13 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 
 func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) (stepCollector, bool) {
 	var collector stepCollector
-	aborted := false
 	for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
-		if aborted {
-			continue
-		}
 		if !r.emit(ctx, ev) {
-			aborted = true
 			continue
 		}
 		collector.collect(ev)
 	}
-	if aborted || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return stepCollector{}, false
 	}
 	collector.finalize()
@@ -373,27 +362,21 @@ func formatStepStatus(step, maxSteps int, hasCompactTool bool) string {
 	if maxSteps <= 0 {
 		return fmt.Sprintf("Agent loop step %d.", step)
 	}
-	remaining := max(0, maxSteps-step)
-	if !hasCompactTool {
-		return fmt.Sprintf("Agent loop step %d/%d.", step, maxSteps)
+	if hasCompactTool {
+		switch remaining := maxSteps - step; {
+		case remaining <= 1:
+			return fmt.Sprintf(
+				"Agent loop step %d/%d. You MUST call `compact` right now.",
+				step, maxSteps,
+			)
+		case remaining <= compactReminderThreshold:
+			return fmt.Sprintf(
+				"Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.",
+				step, maxSteps, remaining,
+			)
+		}
 	}
-	switch {
-	case remaining <= 1:
-		return fmt.Sprintf(
-			"Agent loop step %d/%d. You MUST call `compact` right now.",
-			step, maxSteps,
-		)
-	case remaining <= compactReminderThreshold:
-		return fmt.Sprintf(
-			"Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.",
-			step, maxSteps, remaining,
-		)
-	default:
-		return fmt.Sprintf(
-			"Agent loop step %d/%d.",
-			step, maxSteps,
-		)
-	}
+	return fmt.Sprintf("Agent loop step %d/%d.", step, maxSteps)
 }
 
 func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) string {

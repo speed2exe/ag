@@ -14,7 +14,6 @@ import (
 	"github.com/speed2exe/ag/internal/fileutil"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
-	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
 )
 
@@ -39,8 +38,7 @@ func TestSubagentObserverPostTurnCancellationAndIsolation(t *testing.T) {
 	buf := &safeBuffer{}
 	p := printer.New(buf)
 	defer p.Flush()
-	rootEP := render.NewEventPrinter(p)
-	obs := newSubagentObserver(p, rootEP)
+	obs := newSubagentObserver(p)
 
 	// Calling Observe outside an active turn must be a no-op.
 	noopEvent, noopDone := obs.Observe()
@@ -104,8 +102,7 @@ func TestSubagentObserverConcurrentEndTurnRace(t *testing.T) {
 	buf := &safeBuffer{}
 	p := printer.New(buf)
 	defer p.Flush()
-	rootEP := render.NewEventPrinter(p)
-	obs := newSubagentObserver(p, rootEP)
+	obs := newSubagentObserver(p)
 
 	for range 20 {
 		endTurn := obs.beginTurn()
@@ -256,8 +253,7 @@ func TestResolveInitialContextId(t *testing.T) {
 func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
 	var buf safeBuffer
 	p := printer.New(&buf)
-	rootEP := render.NewEventPrinter(p)
-	obs := newSubagentObserver(p, rootEP)
+	obs := newSubagentObserver(p)
 
 	endTurn := obs.beginTurn()
 	_, onDone := obs.Observe()

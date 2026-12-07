@@ -195,12 +195,12 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 		outputMediaType: jsonOutputMimeType,
 		yield:           func(a2a.Event, error) bool { return true },
 	}
-	lastErr, _, stopped := consumeEventStream(t.Context(), cancelStream, events, sink, nil)
+	lastErr, stopped := consumeEventStream(t.Context(), cancelStream, events, sink, nil)
 	if stopped {
 		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
 	}
-	if !strings.Contains(lastErr, "exceeded maximum size") {
-		t.Fatalf("lastErr = %q, want size-limit error", lastErr)
+	if sink.err == nil || !strings.Contains(lastErr, "exceeded maximum size") {
+		t.Fatalf("sink.err=%v lastErr=%q, want size-limit error", sink.err, lastErr)
 	}
 	if streamCtx.Err() == nil {
 		t.Fatalf("expected streamCtx to be cancelled on overflow")
@@ -214,24 +214,15 @@ func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
 	ch <- &models.OutputText{Text: `{"ok":true}`}
 	close(ch)
 
-	var artifacts []*a2a.TaskArtifactUpdateEvent
-	sink := &artifactSink{
-		execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "ctx1"},
-		outputMediaType: jsonOutputMimeType,
-		yield: func(ev a2a.Event, _ error) bool {
-			if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
-				artifacts = append(artifacts, aev)
-			}
-			return true
-		},
-	}
-	lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, nil)
+	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
+	lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, nil)
 	if lastErr != "" || stopped {
 		t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
 	}
+	artifacts := *artifactsPtr
 	if len(artifacts) != 1 || len(artifacts[0].Artifact.Parts) != 1 {
 		t.Fatalf("unexpected artifacts: %+v", artifacts)
 	}

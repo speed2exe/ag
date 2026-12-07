@@ -114,16 +114,15 @@ func (ep *EventPrinter) finishFnArgs() {
 	}
 
 	var rendered bool
-	printedArgs := sanitizeTerminal(rawArgs)
 	switch toolName {
 	case models.BashToolName:
 		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok {
-			rendered = ep.renderCodeArgs("bash", models.BashToolName, printedArgs, sanitizeTerminal(input.Command),
+			rendered = ep.renderCodeArgs("bash", models.BashToolName, rawArgs, input.Command,
 				printer.ColorBlue, "$ ", printer.Reset)
 		}
 	case models.LuaToolName:
 		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok {
-			rendered = ep.renderCodeArgs("lua", models.LuaToolName, printedArgs, sanitizeTerminal(input.Script),
+			rendered = ep.renderCodeArgs("lua", models.LuaToolName, rawArgs, input.Script,
 				printer.ColorPurple, "$ ", sanitizeTerminal(input.Name), printer.Reset, "\n")
 		}
 	}
@@ -134,12 +133,12 @@ func (ep *EventPrinter) finishFnArgs() {
 
 func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, header ...string) bool {
 	termWidth, leftOffset := ep.effectiveTerminalWidth(), ep.printer.IndentWidth()
-	rendered, err := renderCodeBlock(lang, termWidth-leftOffset, code)
+	rendered, err := renderCodeBlock(lang, termWidth-leftOffset, sanitizeTerminal(code))
 	if err != nil {
 		log.Errorf("failed to render %s code block: %v", lang, err)
 		return false
 	}
-	ep.replaceOutput(rawArgs, termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName),
+	ep.replaceOutput(sanitizeTerminal(rawArgs), termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName),
 		slices.Concat(header, []string{rendered, printer.Reset})...)
 	return true
 }

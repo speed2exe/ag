@@ -58,9 +58,6 @@ func (r *cliRunner) runInteractive(ctx context.Context) {
 			ctxId = nextCtxId
 			persistSessionIfEnabled(settings, ctxId)
 		}
-		if ctx.Err() != nil {
-			return
-		}
 	}
 }
 

@@ -118,10 +118,10 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, a
 	)
 	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
-		next, err = r.compactMessages(ctx, r.messages, compactInstructions)
+		next, err = r.compactMessages(ctx, compactInstructions)
 	} else if autoCompactStep > 0 && completedSteps >= autoCompactStep {
 		action = "summarize"
-		next, err = r.summarizeMessagesAfterUserPrompt(ctx, r.messages)
+		next, err = r.summarizeMessagesAfterUserPrompt(ctx)
 	} else {
 		return compactNotNeeded, true
 	}
@@ -144,34 +144,27 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, a
 	return compactSucceeded, true
 }
 
-func (r *turnRunner) summarizeMessagesAfterUserPrompt(
-	ctx context.Context,
-	allMessages []models.Message,
-) ([]models.Message, error) {
-	idx := lastUserPromptIndex(allMessages)
+func (r *turnRunner) summarizeMessagesAfterUserPrompt(ctx context.Context) ([]models.Message, error) {
+	idx := lastUserPromptIndex(r.messages)
 	if idx == -1 {
 		return nil, errors.New("no user prompt found in messages")
 	}
-	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
 		promptAfterLastUserPrompt,
 		"summarizing",
 		"Summarizing messages after last user prompt to reduce context length...")
 	if err != nil {
 		return nil, err
 	}
-	return append(slices.Clip(allMessages[:idx+1]), summary), nil
+	return append(slices.Clip(r.messages[:idx+1]), summary), nil
 }
 
-func (r *turnRunner) compactMessages(
-	ctx context.Context,
-	allMessages []models.Message,
-	compactInstructions string,
-) ([]models.Message, error) {
+func (r *turnRunner) compactMessages(ctx context.Context, compactInstructions string) ([]models.Message, error) {
 	prompt := promptCompact
 	if compactInstructions != "" {
 		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 	}
-	summary, err := r.summarizeMessagesWithPrompt(ctx, allMessages,
+	summary, err := r.summarizeMessagesWithPrompt(ctx, r.messages,
 		prompt,
 		"compacting",
 		"Compacting conversation messages...")
@@ -179,8 +172,8 @@ func (r *turnRunner) compactMessages(
 		return nil, err
 	}
 	// Preserve the latest user prompt (if present) followed by the compacted summary.
-	if idx := lastUserPromptIndex(allMessages); idx != -1 {
-		return []models.Message{allMessages[idx], summary}, nil
+	if idx := lastUserPromptIndex(r.messages); idx != -1 {
+		return []models.Message{r.messages[idx], summary}, nil
 	}
 	return []models.Message{summary}, nil
 }

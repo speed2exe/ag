@@ -384,31 +384,24 @@ func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 		return 0, nil
 	}
 	cutoff := time.Now().Add(-ttl).UnixNano()
-	var removed int64
-	err := s.withTx(func(tx *sql.Tx) error {
-		res, err := tx.Exec(`
-			WITH RECURSIVE reachable(id) AS (
-				SELECT id FROM contexts WHERE created_at >= ?
-				UNION
-				SELECT json_extract(cm.payload, '$.Id')
-				FROM context_messages cm
-				JOIN reachable r ON cm.context_id = r.id
-				WHERE cm.kind = 'context' AND json_extract(cm.payload, '$.Id') IS NOT NULL
-			)
-			DELETE FROM contexts
-			WHERE created_at < ? AND id NOT IN (SELECT id FROM reachable)
-		`, cutoff, cutoff)
-		if err != nil {
-			return fmt.Errorf("failed to remove old contexts: %w", err)
-		}
-		removed, err = res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("failed to check removed contexts count: %w", err)
-		}
-		return nil
-	})
+	res, err := s.db.Exec(`
+		WITH RECURSIVE reachable(id) AS (
+			SELECT id FROM contexts WHERE created_at >= ?
+			UNION
+			SELECT json_extract(cm.payload, '$.Id')
+			FROM context_messages cm
+			JOIN reachable r ON cm.context_id = r.id
+			WHERE cm.kind = 'context' AND json_extract(cm.payload, '$.Id') IS NOT NULL
+		)
+		DELETE FROM contexts
+		WHERE created_at < ? AND id NOT IN (SELECT id FROM reachable)
+	`, cutoff, cutoff)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("failed to remove old contexts: %w", err)
+	}
+	removed, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to check removed contexts count: %w", err)
 	}
 	return removed, nil
 }

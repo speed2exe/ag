@@ -92,11 +92,11 @@ func New(rt *app.Runtime) (*Server, error) {
 
 	httpBaseURL := strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/")
 	if httpBaseURL == "" {
-		httpBaseURL = defaultHTTPURL(httpLn.Addr().String())
+		httpBaseURL = "http://" + normalizeListenAddr(httpLn.Addr().String())
 	}
 	grpcTarget := strings.TrimSpace(s.A2aServerGrpcURL)
 	if grpcTarget == "" && grpcLn != nil {
-		grpcTarget = defaultGRPCURL(grpcLn.Addr().String())
+		grpcTarget = normalizeListenAddr(grpcLn.Addr().String())
 	}
 
 	agent := rt.NewAgent(app.AgentOptions{
@@ -195,29 +195,15 @@ func bindListeners(httpAddr, grpcAddr string) (httpLn, grpcLn net.Listener, err 
 	return httpLn, grpcLn, nil
 }
 
-func normalizeListenAddr(listenAddr string) (string, bool) {
+func normalizeListenAddr(listenAddr string) string {
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
-		return "", false
+		return strings.TrimSpace(listenAddr)
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
-	return net.JoinHostPort(host, port), true
-}
-
-func defaultHTTPURL(listenAddr string) string {
-	if addr, ok := normalizeListenAddr(listenAddr); ok {
-		return "http://" + addr
-	}
-	return "http://127.0.0.1:8080"
-}
-
-func defaultGRPCURL(listenAddr string) string {
-	if addr, ok := normalizeListenAddr(listenAddr); ok {
-		return addr
-	}
-	return strings.TrimSpace(listenAddr)
+	return net.JoinHostPort(host, port)
 }
 
 func buildRequestHandler(

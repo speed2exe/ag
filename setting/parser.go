@@ -18,7 +18,7 @@ var (
 	}
 )
 
-func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
+func parseCliArgs(argv []string, defs []flagDef) (map[string][]string, error) {
 	longByShort := map[string]string{helpFlagDef.short: helpFlagDef.name}
 	defByLong := map[string]flagDef{helpFlagDef.name: helpFlagDef}
 	for _, def := range defs {
@@ -34,7 +34,7 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
 		}
 	}
 
-	args := map[string][]cliVal{}
+	args := map[string][]string{}
 	for i := 0; i < len(argv); {
 		first := argv[i]
 		if !strings.HasPrefix(first, "-") {
@@ -62,27 +62,29 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
 			}
 		}
 
-		var val cliVal
+		var raw string
 		i++
 		if hasInline {
-			val = cliVal{raw: inlineVal, hasVal: true}
+			raw = inlineVal
 		} else if i < len(argv) && (!def.isBool || !strings.HasPrefix(argv[i], "-")) {
-			val = cliVal{raw: argv[i], hasVal: true}
+			raw = argv[i]
 			i++
+		} else if def.isBool {
+			raw = "true"
+		} else {
+			return nil, fmt.Errorf("expected value for --%s but got none", key)
 		}
 		if key == helpFlagDef.name {
-			if val.hasVal {
-				showHelp, err := strconv.ParseBool(val.raw)
-				if err != nil {
-					return nil, fmt.Errorf("invalid value for --help: %w", err)
-				}
-				if !showHelp {
-					continue
-				}
+			showHelp, err := strconv.ParseBool(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid value for --help: %w", err)
+			}
+			if !showHelp {
+				continue
 			}
 			return nil, errHelp
 		}
-		args[key] = append(args[key], val)
+		args[key] = append(args[key], raw)
 	}
 	return args, nil
 }

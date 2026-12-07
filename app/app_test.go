@@ -29,6 +29,17 @@ func (m *stubModel) GenerateStream(_ context.Context, instructions []string, too
 	return ch
 }
 
+func findAgentTool(t *testing.T, tools []*tool.Tool) *tool.Tool {
+	t.Helper()
+	for _, tl := range tools {
+		if tl.Name == models.AgentToolName {
+			return tl
+		}
+	}
+	t.Fatal("agent tool not registered")
+	return nil
+}
+
 func TestRuntimeNewAgentSubagentScopingAndNestedIsolation(t *testing.T) {
 	var seenToolSets [][]string
 	callNum := 0
@@ -88,15 +99,7 @@ func TestRuntimeNewAgentSubagentScopingAndNestedIsolation(t *testing.T) {
 		t.Fatalf("Instructions = %v, want [base-inst extra-inst]", agent.Instructions)
 	}
 
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
-	if agentTool == nil {
-		t.Fatal("agent tool not registered")
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 
 	args, _ := json.Marshal(models.AgentInput{
 		ToolNames:  []string{models.AgentToolName, "custom_extra"},
@@ -130,15 +133,7 @@ func TestSubagentExcludedToolsCannotBeDelegated(t *testing.T) {
 		ExtraTools:            []*tool.Tool{secret},
 		SubagentExcludedTools: []string{"parent_only_tool"},
 	})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
-	if agentTool == nil {
-		t.Fatal("agent tool not registered")
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	_, err := agentTool.Call(t.Context(), []byte(`{"prompt":"hi","tool_names":["parent_only_tool"]}`))
 	if err == nil {
 		t.Fatal("expected error when subagent requests excluded parent_only_tool")
@@ -168,15 +163,7 @@ func TestSubagentExcludedToolsExcludesAgentTool(t *testing.T) {
 		ExtraTools:            []*tool.Tool{extra},
 		SubagentExcludedTools: []string{models.AgentToolName},
 	})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
-	if agentTool == nil {
-		t.Fatal("parent agent should still have the agent tool registered")
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	// Subagent must not be allowed to request the excluded "agent" tool.
 	if _, err := agentTool.Call(t.Context(), []byte(`{"prompt":"hi","tool_names":["agent"]}`)); err == nil || !strings.Contains(err.Error(), "tool agent not found") {
 		t.Fatalf("expected error excluding agent tool from subagent, got %v", err)
@@ -209,12 +196,7 @@ func TestSubagentCanceledContextSkipsRunnerAndObserver(t *testing.T) {
 			return func(models.Event) {}, func(string) {}
 		},
 	})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := agentTool.Call(ctx, []byte(`{"prompt":"hi"}`)); err == nil {
@@ -255,15 +237,7 @@ func TestSubagentContextIdContinuationAndErrors(t *testing.T) {
 		Store:    st,
 	}
 	agent := rt.NewAgent(AgentOptions{})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
-	if agentTool == nil {
-		t.Fatal("agent tool not registered")
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 
 	// 1. First call without context_id creates a new context and returns its ID.
 	args1, _ := json.Marshal(models.AgentInput{Prompts: "step one"})
@@ -335,12 +309,7 @@ func TestSubagentContextIdWithoutStoreErrors(t *testing.T) {
 		},
 	}
 	agent := rt.NewAgent(AgentOptions{})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	args, _ := json.Marshal(models.AgentInput{ContextId: "ctx-1", Prompts: "hi"})
 	if _, err := agentTool.Call(t.Context(), args); err == nil || !strings.Contains(err.Error(), "context store is not configured") {
 		t.Fatalf("expected store not configured error, got %v", err)
@@ -357,12 +326,7 @@ func TestSubagentWithoutStoreOmitsContextId(t *testing.T) {
 		},
 	}
 	agent := rt.NewAgent(AgentOptions{})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	args, _ := json.Marshal(models.AgentInput{Prompts: "hi"})
 	raw, err := agentTool.Call(t.Context(), args)
 	if err != nil {
@@ -391,12 +355,7 @@ func TestSubagentSaveFailureOmitsContextId(t *testing.T) {
 		Store: st,
 	}
 	agent := rt.NewAgent(AgentOptions{})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	args, _ := json.Marshal(models.AgentInput{Prompts: "hi"})
 	raw, err := agentTool.Call(t.Context(), args)
 	if err != nil {
@@ -433,12 +392,7 @@ func TestSubagentBrokenContextChainFailsFast(t *testing.T) {
 		Store: st,
 	}
 	agent := rt.NewAgent(AgentOptions{})
-	var agentTool *tool.Tool
-	for _, tl := range agent.Tools {
-		if tl.Name == models.AgentToolName {
-			agentTool = tl
-		}
-	}
+	agentTool := findAgentTool(t, agent.Tools)
 	args, _ := json.Marshal(models.AgentInput{ContextId: "broken-child", Prompts: "continue"})
 	if _, err := agentTool.Call(t.Context(), args); err == nil || !strings.Contains(err.Error(), "failed to load context") {
 		t.Fatalf("expected load error for broken context chain, got %v", err)
@@ -592,12 +546,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 		Store:    st,
 	}
 	openAgent := rtOpen.NewAgent(AgentOptions{RestrictSubagentContexts: false})
-	var openAgentTool *tool.Tool
-	for _, tl := range openAgent.Tools {
-		if tl.Name == models.AgentToolName {
-			openAgentTool = tl
-		}
-	}
+	openAgentTool := findAgentTool(t, openAgent.Tools)
 	args, _ := json.Marshal(models.AgentInput{
 		ToolNames: []string{models.AgentToolName},
 		Prompts:   "try reading another context",

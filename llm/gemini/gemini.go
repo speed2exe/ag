@@ -54,7 +54,7 @@ type pendingFnCall struct {
 type streamState struct {
 	pendingThoughts   []interactions.Step
 	committedUsage    models.TokenUsage
-	hopUsage          *models.TokenUsage
+	hopUsage          models.TokenUsage
 	hopEnded          bool
 	terminalCompleted bool
 
@@ -86,18 +86,14 @@ func (s *streamState) beginHopIfEnded() {
 	if !s.hopEnded {
 		return
 	}
-	if s.hopUsage != nil {
-		s.committedUsage.Add(*s.hopUsage)
-		s.hopUsage = nil
-	}
+	s.committedUsage.Add(s.hopUsage)
+	s.hopUsage = models.TokenUsage{}
 	s.hopEnded = false
 }
 
 func (s *streamState) totalUsage() *models.TokenUsage {
 	tot := s.committedUsage
-	if s.hopUsage != nil {
-		tot.Add(*s.hopUsage)
-	}
+	tot.Add(s.hopUsage)
 	if tot.IsZero() {
 		return nil
 	}
@@ -201,15 +197,14 @@ func (c *Client) GenerateStream(
 		defer stream.Close()
 
 		state := newStreamState()
-		emitUsage := func() {
+		defer func() {
 			if u := state.totalUsage(); u != nil {
 				_ = emit(u)
 			}
-		}
+		}()
 		for stream.Next() {
 			ok, err := c.handleSSEEvent(stream.Value(), emit, state)
 			if err != nil {
-				emitUsage()
 				return err
 			}
 			if !ok {
@@ -218,14 +213,11 @@ func (c *Client) GenerateStream(
 		}
 
 		if err := stream.Err(); err != nil {
-			emitUsage()
 			return fmt.Errorf("stream error: %w", err)
 		}
 		if !state.terminalCompleted {
-			emitUsage()
 			return errors.New("stream truncated: ended before interaction.completed")
 		}
-		emitUsage()
 		return nil
 	})
 }
@@ -339,8 +331,8 @@ func (c *Client) handleStepStart(
 	return true, nil
 }
 
-func tokenUsageFromGemini(u *interactions.Usage) *models.TokenUsage {
-	return &models.TokenUsage{
+func tokenUsageFromGemini(u *interactions.Usage) models.TokenUsage {
+	return models.TokenUsage{
 		InputTokens:           deref(u.TotalInputTokens),
 		InputTokensCached:     deref(u.TotalCachedTokens),
 		OutputTokens:          deref(u.TotalOutputTokens),

@@ -10,7 +10,6 @@ import (
 
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/printer"
-	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
 )
 
@@ -38,8 +37,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	}
 	defer rt.Close()
 
-	eventPrinter := render.NewEventPrinter(p)
-	subObs := newSubagentObserver(p, eventPrinter)
+	subObs := newSubagentObserver(p)
 	agent := rt.NewAgent(app.AgentOptions{
 		SubagentObserver: subObs.Observe,
 	})

@@ -237,13 +237,10 @@ func (c *Client) GenerateStream(
 			}
 		}
 
-		err := stream.Err()
-		if u := state.usage.toModel(); !u.IsZero() {
-			if !emit(u) && err == nil {
-				return nil
-			}
+		if u := state.usage.toModel(); !u.IsZero() && !emit(u) {
+			return nil
 		}
-		if err != nil {
+		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
 		}
 		if !state.sawMessageStop && state.stopReason == "" {
@@ -269,44 +266,25 @@ func canEnableThinking(msgs []anthropic.MessageParam) bool {
 	if len(msgs) == 0 || msgs[len(msgs)-1].Role == anthropic.MessageParamRoleAssistant {
 		return false
 	}
-	// Find the start of the active tool-use loop: walk backward past any user
-	// message that contains at least one tool_result block (even if coalesced
-	// with a trailing SystemReminder text block), stopping at the last user
+	// Walk backward through the active tool-use loop, stopping at the last user
 	// message with zero tool_result blocks.
-	loopStart := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != anthropic.MessageParamRoleUser {
-			continue
-		}
-		hasToolResult := false
-		for _, blk := range msgs[i].Content {
-			if blk.OfToolResult != nil {
-				hasToolResult = true
-				break
+		switch msgs[i].Role {
+		case anthropic.MessageParamRoleUser:
+			if !slices.ContainsFunc(msgs[i].Content, func(b anthropic.ContentBlockParamUnion) bool {
+				return b.OfToolResult != nil
+			}) {
+				return true
 			}
-		}
-		if !hasToolResult {
-			loopStart = i
-			break
-		}
-	}
-	for i := loopStart + 1; i < len(msgs); i++ {
-		if msgs[i].Role != anthropic.MessageParamRoleAssistant || len(msgs[i].Content) == 0 {
-			continue
-		}
-		hasToolUse := false
-		for _, blk := range msgs[i].Content {
-			if blk.OfToolUse != nil {
-				hasToolUse = true
-				break
+		case anthropic.MessageParamRoleAssistant:
+			if len(msgs[i].Content) > 0 &&
+				slices.ContainsFunc(msgs[i].Content, func(b anthropic.ContentBlockParamUnion) bool {
+					return b.OfToolUse != nil
+				}) &&
+				msgs[i].Content[0].OfThinking == nil &&
+				msgs[i].Content[0].OfRedactedThinking == nil {
+				return false
 			}
-		}
-		if !hasToolUse {
-			continue
-		}
-		first := msgs[i].Content[0]
-		if first.OfThinking == nil && first.OfRedactedThinking == nil {
-			return false
 		}
 	}
 	return true
