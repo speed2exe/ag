@@ -145,7 +145,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 	// Simulate home directory unavailable (default SessionPath == "") with --session-key.
 	p := defaultSettings()
 	p.SessionPath = ""
-	if _, err := parseConfigWithDefs(modeCLI, &p, []string{
+	if _, err := parseConfigWithDefs(modeCLI, &p, p.flagDefsForMode(modeCLI), []string{
 		"--llm-provider=openai",
 		"--session-key=my-session",
 	}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--session-path") {
@@ -155,7 +155,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 	// Without --session-key, empty SessionPath is allowed.
 	p2 := defaultSettings()
 	p2.SessionPath = ""
-	if _, err := parseConfigWithDefs(modeCLI, &p2, []string{
+	if _, err := parseConfigWithDefs(modeCLI, &p2, p2.flagDefsForMode(modeCLI), []string{
 		"--llm-provider=openai",
 	}, emptyEnv, true, nil); err != nil {
 		t.Fatalf("expected empty SessionPath without --session-key to succeed, got %v", err)
@@ -175,7 +175,7 @@ func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
 	// Simulate home directory unavailable (default A2aServerDataDir == "").
 	p := defaultSettings()
 	p.A2aServerDataDir = ""
-	if _, err := parseConfigWithDefs(modeA2AServer, &p, []string{
+	if _, err := parseConfigWithDefs(modeA2AServer, &p, p.flagDefsForMode(modeA2AServer), []string{
 		"--llm-provider=anthropic",
 	}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
 		t.Fatalf("missing default A2aServerDataDir: got err=%v, want error mentioning --a2a-data-dir", err)

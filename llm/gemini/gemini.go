@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/speed2exe/ag/llm/internal/provider"
@@ -45,6 +46,7 @@ func New(s *setting.Settings) (*Client, error) {
 }
 
 type pendingFnCall struct {
+	index     int
 	callID    string
 	name      string
 	startArgs string
@@ -58,17 +60,11 @@ type streamState struct {
 	hopEnded          bool
 	terminalCompleted bool
 
-	// Buffers per-index function calls until step.stop (or conflicting step /
-	// EOF) so OutputFnCall and OutputFnArgs are emitted contiguously without
-	// interleaving across parallel calls or leaking stale state across hops.
-	fnOrder []int
-	fnCalls map[int]*pendingFnCall
-}
-
-func newStreamState() *streamState {
-	return &streamState{
-		fnCalls: make(map[int]*pendingFnCall),
-	}
+	// Buffers per-index function calls in arrival order until step.stop (or
+	// conflicting step / EOF) so OutputFnCall and OutputFnArgs are emitted
+	// contiguously without interleaving across parallel calls or leaking stale
+	// state across hops.
+	fnCalls []*pendingFnCall
 }
 
 func (s *streamState) recordHopUsage(u *interactions.Usage) {
@@ -100,50 +96,42 @@ func (s *streamState) totalUsage() *models.TokenUsage {
 	return &tot
 }
 
-func (s *streamState) addFnCall(index int, call *pendingFnCall) {
-	if _, exists := s.fnCalls[index]; !exists {
-		s.fnOrder = append(s.fnOrder, index)
-	}
-	s.fnCalls[index] = call
-}
-
 func (s *streamState) flushFnCall(index int, emit func(models.Event) bool) bool {
-	call, ok := s.fnCalls[index]
-	if !ok {
+	i := slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
+	if i < 0 {
 		return true
 	}
-	delete(s.fnCalls, index)
-	return provider.EmitFnCall(call.callID, call.name, call.deltaArgs.String(), call.startArgs, emit)
+	call := s.fnCalls[i]
+	s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
+	return provider.EmitFnCall(call.callID, call.name, cmp.Or(call.deltaArgs.String(), call.startArgs), emit)
 }
 
 func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
-	for _, idx := range s.fnOrder {
-		if !s.flushFnCall(idx, emit) {
+	calls := s.fnCalls
+	s.fnCalls = nil
+	for _, call := range calls {
+		if !provider.EmitFnCall(call.callID, call.name, cmp.Or(call.deltaArgs.String(), call.startArgs), emit) {
 			return false
 		}
 	}
-	s.fnOrder = nil
-	clear(s.fnCalls)
 	return true
 }
 
 func (s *streamState) handleInteractionStatus(status string, u *interactions.Usage, isCompletedEvent bool, emit func(models.Event) bool) (bool, error) {
+	s.recordHopUsage(u)
 	switch status {
 	case string(interactions.InteractionSseEventInteractionStatusRequiresContinuation):
 		if !s.flushAllFnCalls(emit) {
 			return false, nil
 		}
-		s.recordHopUsage(u)
 		s.hopEnded = true
 		s.terminalCompleted = false
 	case string(interactions.InteractionSseEventInteractionStatusFailed),
 		string(interactions.InteractionSseEventInteractionStatusCancelled),
 		string(interactions.InteractionSseEventInteractionStatusIncomplete),
 		string(interactions.InteractionSseEventInteractionStatusBudgetExceeded):
-		s.recordHopUsage(u)
 		return false, fmt.Errorf("interaction %s", status)
 	default:
-		s.recordHopUsage(u)
 		if isCompletedEvent {
 			if !s.flushAllFnCalls(emit) {
 				return false, nil
@@ -196,14 +184,14 @@ func (c *Client) GenerateStream(
 		}
 		defer stream.Close()
 
-		state := newStreamState()
+		var state streamState
 		defer func() {
 			if u := state.totalUsage(); u != nil {
 				_ = emit(u)
 			}
 		}()
 		for stream.Next() {
-			ok, err := c.handleSSEEvent(stream.Value(), emit, state)
+			ok, err := c.handleSSEEvent(stream.Value(), emit, &state)
 			if err != nil {
 				return err
 			}
@@ -274,7 +262,7 @@ func (c *Client) handleStepStart(
 		return true, nil
 	}
 	if thought := start.GetStepThought(); thought != nil {
-		if len(state.fnCalls) > 0 && !state.flushAllFnCalls(emit) {
+		if !state.flushAllFnCalls(emit) {
 			return false, nil
 		}
 		if sig := deref(thought.GetSignature()); sig != "" {
@@ -290,7 +278,7 @@ func (c *Client) handleStepStart(
 		return true, nil
 	}
 	if mo := start.GetStepModelOutput(); mo != nil {
-		if len(state.fnCalls) > 0 && !state.flushAllFnCalls(emit) {
+		if !state.flushAllFnCalls(emit) {
 			return false, nil
 		}
 		for _, item := range mo.GetContent() {
@@ -302,7 +290,7 @@ func (c *Client) handleStepStart(
 		}
 		return true, nil
 	}
-	if _, exists := state.fnCalls[start.Index]; exists {
+	if slices.ContainsFunc(state.fnCalls, func(c *pendingFnCall) bool { return c.index == start.Index }) {
 		if !state.flushAllFnCalls(emit) {
 			return false, nil
 		}
@@ -311,10 +299,8 @@ func (c *Client) handleStepStart(
 	if fc == nil || fc.ID == "" || fc.Name == "" {
 		return true, nil
 	}
-	if len(state.pendingThoughts) > 0 {
-		c.thoughts.Put(fc.ID, state.pendingThoughts)
-		state.pendingThoughts = nil
-	}
+	c.thoughts.Put(fc.ID, state.pendingThoughts)
+	state.pendingThoughts = nil
 	var startArgs string
 	if len(fc.Arguments) > 0 {
 		bs, err := json.Marshal(fc.Arguments, json.Deterministic(true))
@@ -323,7 +309,8 @@ func (c *Client) handleStepStart(
 		}
 		startArgs = string(bs)
 	}
-	state.addFnCall(start.Index, &pendingFnCall{
+	state.fnCalls = append(state.fnCalls, &pendingFnCall{
+		index:     start.Index,
 		callID:    fc.ID,
 		name:      fc.Name,
 		startArgs: startArgs,
@@ -359,8 +346,8 @@ func translateStepDelta(delta *interactions.StepDelta, state *streamState) model
 		}
 	case interactions.StepDeltaDataTypeArgumentsDelta:
 		if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
-			if call, ok := state.fnCalls[delta.Index]; ok {
-				call.deltaArgs.WriteString(args)
+			if i := slices.IndexFunc(state.fnCalls, func(c *pendingFnCall) bool { return c.index == delta.Index }); i >= 0 {
+				state.fnCalls[i].deltaArgs.WriteString(args)
 			}
 		}
 	}

@@ -100,7 +100,7 @@ func (a *artifactSink) emitJSON() bool {
 		text = a.fallbackText
 	}
 	var payload any
-	if trimmed := strings.TrimSpace(text); trimmed == "" || json.Unmarshal([]byte(trimmed), &payload) != nil {
+	if json.Unmarshal([]byte(text), &payload) != nil {
 		payload = map[string]any{"text": text}
 	}
 	part := &a2a.Part{

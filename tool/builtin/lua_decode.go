@@ -29,7 +29,10 @@ const (
 	luaMaxResultBytes = 16 * 1024 * 1024
 )
 
-type luaResultBudget struct {
+type luaDecoder struct {
+	ctx   context.Context
+	state *C.lua_State
+	seen  map[unsafe.Pointer]bool
 	nodes int
 	bytes int
 }
@@ -48,16 +51,6 @@ func luaPop(state *C.lua_State, count C.int) {
 	C.lua_settop(state, -count-1)
 }
 
-func luaString(state *C.lua_State, index C.int, budget *luaResultBudget) (string, error) {
-	var length C.size_t
-	text := C.lua_tolstring(state, index, &length)
-	if length > luaMaxStringBytes || int(length) > budget.bytes {
-		return "", errLuaResultTooLarge
-	}
-	budget.bytes -= int(length)
-	return C.GoStringN(text, C.int(length)), nil
-}
-
 func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 	resultCount := int(C.lua_gettop(state))
 	if resultCount == 0 {
@@ -67,77 +60,84 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 		return nil, errLuaResultTooLarge
 	}
 
-	seen := make(map[unsafe.Pointer]bool)
-	budget := luaResultBudget{nodes: luaMaxResultNodes, bytes: luaMaxResultBytes}
+	d := luaDecoder{
+		ctx:   ctx,
+		state: state,
+		nodes: luaMaxResultNodes,
+		bytes: luaMaxResultBytes,
+	}
+	if resultCount == 1 {
+		return d.readValue(-1, 0)
+	}
 	values := make([]any, resultCount)
 	for index := range values {
-		val, err := readLuaJSONValue(ctx, state, C.int(index-resultCount), seen, 0, &budget)
+		val, err := d.readValue(C.int(index-resultCount), 0)
 		if err != nil {
 			return nil, err
 		}
 		values[index] = val
 	}
-	if len(values) == 1 {
-		return values[0], nil
-	}
 	return values, nil
 }
 
-func readLuaJSONValue(
-	ctx context.Context,
-	state *C.lua_State,
-	index C.int,
-	seen map[unsafe.Pointer]bool,
-	depth int,
-	budget *luaResultBudget,
-) (any, error) {
-	if err := ctx.Err(); err != nil {
+func (d *luaDecoder) readString(index C.int) (string, error) {
+	var length C.size_t
+	text := C.lua_tolstring(d.state, index, &length)
+	if length > luaMaxStringBytes || int(length) > d.bytes {
+		return "", errLuaResultTooLarge
+	}
+	d.bytes -= int(length)
+	return C.GoStringN(text, C.int(length)), nil
+}
+
+func (d *luaDecoder) readValue(index C.int, depth int) (any, error) {
+	if err := d.ctx.Err(); err != nil {
 		return nil, err
 	}
-	if budget.nodes <= 0 {
+	if d.nodes <= 0 {
 		return nil, errLuaResultTooLarge
 	}
-	budget.nodes--
+	d.nodes--
 	if depth > luaMaxTableDepth {
 		return nil, errLuaMaxDepth
 	}
-	switch C.lua_type(state, index) {
+	switch C.lua_type(d.state, index) {
 	case C.LUA_TNIL:
 		return nil, nil
 	case C.LUA_TBOOLEAN:
-		return C.lua_toboolean(state, index) != 0, nil
+		return C.lua_toboolean(d.state, index) != 0, nil
 	case C.LUA_TNUMBER:
-		if C.lua_isinteger(state, index) != 0 {
-			return int64(C.lua_tointegerx(state, index, nil)), nil
+		if C.lua_isinteger(d.state, index) != 0 {
+			return int64(C.lua_tointegerx(d.state, index, nil)), nil
 		}
-		number := float64(C.lua_tonumberx(state, index, nil))
+		number := float64(C.lua_tonumberx(d.state, index, nil))
 		if math.IsNaN(number) || math.IsInf(number, 0) {
 			return 0, errLuaNonFinite
 		}
 		return number, nil
 	case C.LUA_TSTRING:
-		return luaString(state, index, budget)
+		return d.readString(index)
 	case C.LUA_TTABLE:
-		return readLuaTable(ctx, state, index, seen, depth, budget)
+		return d.readTable(index, depth)
 	default:
-		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(state, C.lua_type(state, index))))
+		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(d.state, C.lua_type(d.state, index))))
 	}
 }
 
-func readLuaTableKey(state *C.lua_State, budget *luaResultBudget) (strKey string, idxKey int, isIndex bool, err error) {
-	switch C.lua_type(state, -2) {
+func (d *luaDecoder) readTableKey() (strKey string, idxKey int, isIndex bool, err error) {
+	switch C.lua_type(d.state, -2) {
 	case C.LUA_TSTRING:
-		s, err := luaString(state, -2, budget)
+		s, err := d.readString(-2)
 		if err != nil {
 			return "", 0, false, err
 		}
 		return s, 0, false, nil
 	case C.LUA_TNUMBER:
 		// Lua 5.4 normalizes any exact-integer float key to integer subtype on table insert.
-		if C.lua_isinteger(state, -2) == 0 {
+		if C.lua_isinteger(d.state, -2) == 0 {
 			return "", 0, false, errLuaInvalidKey
 		}
-		n := int64(C.lua_tointegerx(state, -2, nil))
+		n := int64(C.lua_tointegerx(d.state, -2, nil))
 		if n < 1 || n > int64(math.MaxInt) {
 			return "", 0, false, errLuaInvalidKey
 		}
@@ -147,23 +147,19 @@ func readLuaTableKey(state *C.lua_State, budget *luaResultBudget) (strKey string
 	}
 }
 
-func readLuaTable(
-	ctx context.Context,
-	state *C.lua_State,
-	index C.int,
-	seen map[unsafe.Pointer]bool,
-	depth int,
-	budget *luaResultBudget,
-) (any, error) {
-	absoluteIndex := C.lua_absindex(state, index)
-	pointer := C.lua_topointer(state, absoluteIndex)
-	if seen[pointer] {
+func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
+	absoluteIndex := C.lua_absindex(d.state, index)
+	pointer := C.lua_topointer(d.state, absoluteIndex)
+	if d.seen[pointer] {
 		return nil, errLuaCyclicTable
 	}
-	seen[pointer] = true
-	defer delete(seen, pointer)
+	if d.seen == nil {
+		d.seen = make(map[unsafe.Pointer]bool)
+	}
+	d.seen[pointer] = true
+	defer delete(d.seen, pointer)
 
-	if C.lua_checkstack(state, 3) == 0 {
+	if C.lua_checkstack(d.state, 3) == 0 {
 		return nil, errors.New("Lua stack overflow")
 	}
 
@@ -171,18 +167,18 @@ func readLuaTable(
 		obj map[string]any
 		arr map[int]any
 	)
-	C.lua_pushnil(state)
-	for C.lua_next(state, absoluteIndex) != 0 {
-		strKey, idxKey, isIndex, err := readLuaTableKey(state, budget)
+	C.lua_pushnil(d.state)
+	for C.lua_next(d.state, absoluteIndex) != 0 {
+		strKey, idxKey, isIndex, err := d.readTableKey()
 		if err == nil && ((isIndex && obj != nil) || (!isIndex && arr != nil)) {
 			err = errLuaMixedTable
 		}
 		var value any
 		if err == nil {
-			value, err = readLuaJSONValue(ctx, state, -1, seen, depth+1, budget)
+			value, err = d.readValue(-1, depth+1)
 		}
 		if err != nil {
-			luaPop(state, 2) // pop both value and key
+			luaPop(d.state, 2) // pop both value and key
 			return nil, err
 		}
 		if isIndex {
@@ -196,7 +192,7 @@ func readLuaTable(
 			}
 			obj[strKey] = value
 		}
-		luaPop(state, 1) // pop value; leave key for next lua_next
+		luaPop(d.state, 1) // pop value; leave key for next lua_next
 	}
 
 	if len(arr) == 0 {

@@ -62,7 +62,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 			Timeout:       a2aDiscoveryTimeout,
 			CheckRedirect: safeRedirectPolicy,
 		},
-		CardParser: compatCardParser(),
+		CardParser: parseAgentCard,
 	}
 	factory, httpTransport := newClientFactory()
 
@@ -149,9 +149,6 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 		}
 	}
 	for _, a := range c.agents {
-		if a.Card == nil {
-			continue
-		}
 		for _, iface := range a.Card.SupportedInterfaces {
 			if iface != nil && iface.URL != "" && strings.TrimRight(iface.URL, "/") == key {
 				return a.client, nil
@@ -160,9 +157,6 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	}
 	var matched *agent
 	for _, a := range c.agents {
-		if a.Card == nil {
-			continue
-		}
 		if name := strings.TrimSpace(a.Card.Name); name != "" && name == trimmed {
 			if matched != nil {
 				return nil, fmt.Errorf("A2A agent name %q is ambiguous; specify one of: %s", target, c.summary())
@@ -189,20 +183,17 @@ func (c *Clients) summary() string {
 	return strings.Join(parts, ", ")
 }
 
-// compatCardParser parses both A2A v1.0 and v0.3 agent cards and requires at
+// parseAgentCard parses both A2A v1.0 and v0.3 agent cards and requires at
 // least one supported interface.
-func compatCardParser() agentcard.Parser {
-	base := a2acompat.NewCompatCardParser()
-	return func(body []byte) (*a2acore.AgentCard, error) {
-		card, err := base(body)
-		if err != nil {
-			return nil, err
-		}
-		if len(card.SupportedInterfaces) == 0 {
-			return nil, errInvalidAgentCard
-		}
-		return card, nil
+func parseAgentCard(body []byte) (*a2acore.AgentCard, error) {
+	card, err := a2acompat.ParseAgentCard(body)
+	if err != nil {
+		return nil, err
 	}
+	if len(card.SupportedInterfaces) == 0 {
+		return nil, errInvalidAgentCard
+	}
+	return card, nil
 }
 
 func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL string) (*a2acore.AgentCard, error) {

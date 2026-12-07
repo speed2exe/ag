@@ -3,9 +3,6 @@ package a2aserver
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,7 +33,7 @@ func TestContextMapStoreNullFile(t *testing.T) {
 }
 
 func TestKeyedLockCancelAndEviction(t *testing.T) {
-	var locks keyedLock
+	var locks keyedLock[string]
 
 	unlock, err := locks.lock(t.Context(), "ctx1")
 	if err != nil {
@@ -142,27 +139,6 @@ func TestValidatePushConfigRejectsNonHTTP(t *testing.T) {
 		if err := validatePushConfig(&a2a.PushConfig{URL: u}); err != nil {
 			t.Fatalf("validatePushConfig(%q) = %v, want nil", u, err)
 		}
-	}
-}
-
-func TestMaxBodyBytesMiddleware(t *testing.T) {
-	var readErr error
-	h := maxBodyBytesMiddleware(8, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, readErr = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("12345678")))
-	if readErr != nil {
-		t.Fatalf("small body readErr = %v, want nil", readErr)
-	}
-
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("123456789")))
-	var maxErr *http.MaxBytesError
-	if !errors.As(readErr, &maxErr) {
-		t.Fatalf("oversized body readErr = %v, want *http.MaxBytesError", readErr)
 	}
 }
 

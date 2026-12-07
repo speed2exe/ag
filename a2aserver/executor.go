@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,7 +43,7 @@ type agentExecutor struct {
 	agent       *core.Agent
 	outputModes []string
 	contextMap  *contextMapStore
-	ctxLocks    keyedLock
+	ctxLocks    keyedLock[string]
 	hasContext  func(string) bool
 
 	mu           sync.Mutex
@@ -371,10 +373,7 @@ func (e *agentExecutor) cancelRun(ctx context.Context, taskID a2a.TaskID) {
 func (e *agentExecutor) shutdown(ctx context.Context) {
 	e.mu.Lock()
 	e.shuttingDown = true
-	runs := make([]*activeRun, 0, len(e.active))
-	for _, run := range e.active {
-		runs = append(runs, run)
-	}
+	runs := slices.Collect(maps.Values(e.active))
 	e.mu.Unlock()
 
 	for _, run := range runs {

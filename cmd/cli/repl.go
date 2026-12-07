@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -53,8 +52,7 @@ func (r *cliRunner) runInteractive(ctx context.Context) {
 			log.Errorf("failed to save prompt history: %v", err)
 		}
 
-		nextCtxId, persisted := r.processPrompt(ctx, ctxId, userPrompt, settings.BellOnDone)
-		if persisted {
+		if nextCtxId := r.processPrompt(ctx, ctxId, userPrompt, settings.BellOnDone); nextCtxId != "" {
 			ctxId = nextCtxId
 			persistSessionIfEnabled(settings, ctxId)
 		}
@@ -66,7 +64,7 @@ func (r *cliRunner) processPrompt(
 	contextId string,
 	userPrompt string,
 	notifyWhenUnfocused bool,
-) (string, bool) {
+) string {
 	// Cancel only the active turn on Ctrl+C without exiting the REPL.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
@@ -91,13 +89,16 @@ func (r *cliRunner) processPrompt(
 		log.Warnf("failed to check whether context %s was persisted: %v", nextCtxId, err)
 	}
 	if persisted {
-		r.printer.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s", nextCtxId), printer.Reset, "\n")
+		r.printer.Print(printer.ColorPurple, "--context-id ", nextCtxId, printer.Reset, "\n")
 	}
 	if !focus.Stop() && ctx.Err() == nil {
 		r.printer.Print(printer.Bell)
 		r.printer.Flush()
 	}
-	return nextCtxId, persisted
+	if !persisted {
+		return ""
+	}
+	return nextCtxId
 }
 
 func getUserPrompt(ctx context.Context) (string, bool) {

@@ -30,7 +30,7 @@ type fileTaskStore struct {
 
 	mu        sync.RWMutex
 	tasks     map[a2a.TaskID]*persistedTask
-	taskLocks keyedLock
+	taskLocks keyedLock[a2a.TaskID]
 }
 
 type persistedTask struct {
@@ -141,7 +141,7 @@ func (s *fileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.T
 		return taskstore.TaskVersionMissing, err
 	}
 
-	unlock := s.taskLocks.lockUninterruptible(string(taskCopy.ID))
+	unlock := s.taskLocks.lockUninterruptible(taskCopy.ID)
 	defer unlock()
 
 	s.mu.RLock()
@@ -164,7 +164,7 @@ func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 		return taskstore.TaskVersionMissing, err
 	}
 
-	unlock := s.taskLocks.lockUninterruptible(string(taskCopy.ID))
+	unlock := s.taskLocks.lockUninterruptible(taskCopy.ID)
 	defer unlock()
 
 	s.mu.RLock()

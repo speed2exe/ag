@@ -6,11 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/speed2exe/ag/agentsmd"
 	"github.com/speed2exe/ag/core"
@@ -115,10 +115,17 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		return nil, err
 	}
 
-	rt.Instructions = buildInstructions(rt.logFn, settings.InstructionPath, rt.Skills, rt.A2aClients)
-	rt.bgWg.Go(func() {
-		removeOldContexts(rt.Store, settings.ContextTtl)
-	})
+	rt.Instructions = rt.buildInstructions()
+	if settings.ContextTtl > 0 {
+		rt.bgWg.Go(func() {
+			removed, err := rt.Store.RemoveOldContexts(settings.ContextTtl)
+			if err != nil {
+				log.Warnf("failed to remove old contexts: %v", err)
+			} else if removed > 0 {
+				log.Infof("removed %d old context(s)", removed)
+			}
+		})
+	}
 
 	ok = true
 	return rt, nil
@@ -165,15 +172,20 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
 	}
 
-	subagentAllowed, agentExcluded := filterSubagentTools(toolsByName, opts.SubagentExcludedTools)
+	subagentAllowed := toolsByName
+	if len(opts.SubagentExcludedTools) > 0 {
+		subagentAllowed = maps.Clone(toolsByName)
+		for _, name := range opts.SubagentExcludedTools {
+			delete(subagentAllowed, name)
+		}
+	}
 	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
-	if !agentExcluded {
+	toolsByName[models.AgentToolName] = agentTool
+	if len(opts.SubagentExcludedTools) > 0 && !slices.Contains(opts.SubagentExcludedTools, models.AgentToolName) {
 		subagentAllowed[models.AgentToolName] = agentTool
 	}
-	toolsByName[models.AgentToolName] = agentTool
 
-	instructions := slices.Clone(r.Instructions)
-	instructions = append(instructions, opts.ExtraInstructions...)
+	instructions := slices.Concat(r.Instructions, opts.ExtraInstructions)
 
 	return r.buildCoreAgent(tool.SortedListFromMap(toolsByName), instructions)
 }
@@ -223,22 +235,22 @@ func (r *Runtime) Close() {
 
 // buildInstructions assembles the ordered system prompt sections from the user
 // instruction file, discovered AGENTS.md files, skills, and A2A agent cards.
-func buildInstructions(logFn func(string), instructionPath string, skills *skill.Skills, a2aClients *a2a.Clients) []string {
+func (r *Runtime) buildInstructions() []string {
 	var instructions []string
-	if content := loadInstructionFile(logFn, instructionPath); content != "" {
+	if content := r.loadInstructionFile(r.Settings.InstructionPath); content != "" {
 		instructions = append(instructions, content)
 	}
-	if s := agentsmd.Load(logFn, "."); s != "" {
+	if s := agentsmd.Load(r.logFn, "."); s != "" {
 		instructions = append(instructions, s)
 	}
-	instructions = append(instructions, skills.BuildInstructions()...)
-	if s := a2aClients.BuildInstructions(); s != "" {
+	instructions = append(instructions, r.Skills.BuildInstructions()...)
+	if s := r.A2aClients.BuildInstructions(); s != "" {
 		instructions = append(instructions, s)
 	}
 	return instructions
 }
 
-func loadInstructionFile(logFn func(string), path string) string {
+func (r *Runtime) loadInstructionFile(path string) string {
 	if path == "" {
 		return ""
 	}
@@ -253,22 +265,6 @@ func loadInstructionFile(logFn func(string), path string) string {
 	if content == "" {
 		return ""
 	}
-	if logFn != nil {
-		logFn(fmt.Sprintf("loaded %s\n", path))
-	}
+	r.logf("loaded %s\n", path)
 	return content
-}
-
-func removeOldContexts(st *store.Store, contextTtl time.Duration) {
-	if st == nil || contextTtl <= 0 {
-		return
-	}
-	removed, err := st.RemoveOldContexts(contextTtl)
-	if err != nil {
-		log.Warnf("failed to remove old contexts: %v", err)
-		return
-	}
-	if removed > 0 {
-		log.Infof("removed %d old context(s)", removed)
-	}
 }

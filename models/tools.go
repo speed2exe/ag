@@ -39,6 +39,16 @@ type AgentOutput struct {
 	Error                      *string `json:"error,omitempty"`
 }
 
+// TokenUsage returns the subagent's aggregate token counts as a TokenUsage.
+func (o AgentOutput) TokenUsage() TokenUsage {
+	return TokenUsage{
+		InputTokens:           o.TotalInputTokens,
+		InputTokensCached:     o.TotalInputTokensCached,
+		OutputTokens:          o.TotalOutputTokens,
+		OutputTokensReasoning: o.TotalOutputTokensReasoning,
+	}
+}
+
 // LuaInput is the JSON input schema for the lua built-in tool.
 type LuaInput struct {
 	Name   string `json:"name"`

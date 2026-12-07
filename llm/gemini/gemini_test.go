@@ -41,21 +41,26 @@ func TestThoughtCacheRingBufferEviction(t *testing.T) {
 	}
 }
 
-func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
-	c := &Client{}
-	state := newStreamState()
+func runSSE(t *testing.T, c *Client, stream []*interactions.InteractionSSEStreamEvent) ([]models.Event, *streamState) {
+	t.Helper()
+	var state streamState
 	var events []models.Event
 	emit := func(ev models.Event) bool {
 		events = append(events, ev)
 		return true
 	}
-
-	// Nil event should not panic.
-	if ok, err := c.handleSSEEvent(nil, emit, state); !ok || err != nil {
-		t.Fatalf("nil event: ok=%v err=%v", ok, err)
+	for i, ev := range stream {
+		if ok, err := c.handleSSEEvent(ev, emit, &state); !ok || err != nil {
+			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
+		}
 	}
+	return events, &state
+}
 
+func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
+	c := &Client{}
 	stream := []*interactions.InteractionSSEStreamEvent{
+		nil, // Nil event should not panic.
 		// Hop 1: index 0 has both start args and arguments_delta.
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
 			Index: 0,
@@ -108,12 +113,7 @@ func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
 		})),
 	}
 
-	for i, ev := range stream {
-		ok, err := c.handleSSEEvent(ev, emit, state)
-		if !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
-		}
-	}
+	events, state := runSSE(t, c, stream)
 
 	if !state.terminalCompleted {
 		t.Fatal("expected terminalCompleted=true")
@@ -142,13 +142,6 @@ func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
 
 func TestGeminiParallelInterleavedFnCalls(t *testing.T) {
 	c := &Client{}
-	state := newStreamState()
-	var events []models.Event
-	emit := func(ev models.Event) bool {
-		events = append(events, ev)
-		return true
-	}
-
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
 			Index: 0,
@@ -174,11 +167,7 @@ func TestGeminiParallelInterleavedFnCalls(t *testing.T) {
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 0})),
 	}
 
-	for i, ev := range stream {
-		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
-		}
-	}
+	events, _ := runSSE(t, c, stream)
 
 	if len(events) != 4 {
 		t.Fatalf("got %d events (%#v), want 4", len(events), events)
@@ -198,27 +187,18 @@ func TestGeminiParallelInterleavedFnCalls(t *testing.T) {
 }
 
 func TestGeminiModelOutputStepOnStepStart(t *testing.T) {
-	c := &Client{}
-	state := newStreamState()
-	var events []models.Event
-	emit := func(ev models.Event) bool {
-		events = append(events, ev)
-		return true
-	}
-
-	ev := sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
-		Index: 0,
-		Step: interactions.NewStep(interactions.ModelOutputStep{
-			Content: []interactions.Content{
-				interactions.NewContent(interactions.TextContent{Text: ""}),
-				interactions.NewContent(interactions.TextContent{Text: "hello "}),
-				interactions.NewContent(interactions.TextContent{Text: "world"}),
-			},
-		}),
-	}))
-	if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
-		t.Fatalf("handleSSEEvent: ok=%v err=%v", ok, err)
-	}
+	events, _ := runSSE(t, &Client{}, []*interactions.InteractionSSEStreamEvent{
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 0,
+			Step: interactions.NewStep(interactions.ModelOutputStep{
+				Content: []interactions.Content{
+					interactions.NewContent(interactions.TextContent{Text: ""}),
+					interactions.NewContent(interactions.TextContent{Text: "hello "}),
+					interactions.NewContent(interactions.TextContent{Text: "world"}),
+				},
+			}),
+		})),
+	})
 	if len(events) != 2 {
 		t.Fatalf("got %d events (%#v), want 2", len(events), events)
 	}
@@ -229,13 +209,6 @@ func TestGeminiModelOutputStepOnStepStart(t *testing.T) {
 
 func TestGeminiStatusUpdateRequiresContinuationUsageAndReset(t *testing.T) {
 	c := &Client{}
-	state := newStreamState()
-	var events []models.Event
-	emit := func(ev models.Event) bool {
-		events = append(events, ev)
-		return true
-	}
-
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
 			Index: 0,
@@ -279,11 +252,7 @@ func TestGeminiStatusUpdateRequiresContinuationUsageAndReset(t *testing.T) {
 		})),
 	}
 
-	for i, ev := range stream {
-		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
-		}
-	}
+	events, state := runSSE(t, c, stream)
 
 	if len(events) != 4 {
 		t.Fatalf("got %d events (%#v), want 4", len(events), events)
@@ -452,7 +421,7 @@ func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
 	want := `{"alpha":2,"nested":{"a":1,"b":2,"c":3},"zeta":1}`
 
 	for i := range 50 {
-		state := newStreamState()
+		state := &streamState{}
 		var gotArgs string
 		emit := func(ev models.Event) bool {
 			if a, ok := ev.(*models.OutputFnArgs); ok {
@@ -491,8 +460,6 @@ func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
 
 func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T) {
 	c := &Client{}
-	state := newStreamState()
-	emit := func(models.Event) bool { return true }
 	hop1Usage := &interactions.Usage{
 		TotalInputTokens:   new(100),
 		TotalCachedTokens:  new(20),
@@ -531,11 +498,7 @@ func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T
 			},
 		})),
 	}
-	for i, ev := range stream {
-		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
-		}
-	}
+	_, state := runSSE(t, c, stream)
 	got := state.totalUsage()
 	if got == nil || got.InputTokens != 150 || got.InputTokensCached != 20 || got.OutputTokens != 40 || got.OutputTokensReasoning != 5 {
 		t.Fatalf("got usage %+v, want in=150 cached=20 out=40 reasoning=5", got)
@@ -544,13 +507,6 @@ func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T
 
 func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T) {
 	c := &Client{}
-	state := newStreamState()
-	var events []models.Event
-	emit := func(ev models.Event) bool {
-		events = append(events, ev)
-		return true
-	}
-
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
 			Index: 0,
@@ -580,11 +536,7 @@ func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 3})),
 	}
 
-	for i, ev := range stream {
-		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
-		}
-	}
+	events, _ := runSSE(t, c, stream)
 	if len(events) != 2 {
 		t.Fatalf("got %d events (%#v), want 2", len(events), events)
 	}
@@ -606,14 +558,12 @@ func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T
 }
 
 func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
-	c := &Client{}
-	state := newStreamState()
-	emit := func(models.Event) bool { return true }
-
-	if got := state.totalUsage(); got != nil {
+	var zero streamState
+	if got := zero.totalUsage(); got != nil {
 		t.Fatalf("initial totalUsage = %+v, want nil", got)
 	}
 
+	c := &Client{}
 	stream := []*interactions.InteractionSSEStreamEvent{
 		// Hop 1: status_update reports partial usage, then completed updates it (latest wins).
 		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
@@ -656,11 +606,7 @@ func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
 		})),
 	}
 
-	for i, ev := range stream {
-		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
-		}
-	}
+	_, state := runSSE(t, c, stream)
 	got := state.totalUsage()
 	if got == nil || got.InputTokens != 200 || got.OutputTokens != 40 {
 		t.Fatalf("got usage %+v, want Input=200 Output=40", got)

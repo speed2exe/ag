@@ -111,7 +111,7 @@ func ParseToolArgsMap(raw string) map[string]any {
 // string, falling back to "{}" if raw is empty or malformed.
 func NormalizeToolArgsJSON(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed != "" && jsontext.Value(trimmed).Kind() == '{' && jsontext.Value(trimmed).IsValid() {
+	if v := jsontext.Value(trimmed); v.Kind() == '{' && v.IsValid() {
 		return trimmed
 	}
 	return "{}"
@@ -129,18 +129,14 @@ type MessageHandler struct {
 	ToolCalls          func(items []*models.ToolCall)
 }
 
-// EmitFnCall emits an OutputFnCall followed by its resolved OutputFnArgs (if
-// non-empty). It is a no-op (returning true) when callID or name is empty.
-func EmitFnCall(callID, name, deltaArgs, fallbackArgs string, emit func(models.Event) bool) bool {
+// EmitFnCall emits an OutputFnCall followed by its OutputFnArgs (if non-empty).
+// It is a no-op (returning true) when callID or name is empty.
+func EmitFnCall(callID, name, args string, emit func(models.Event) bool) bool {
 	if callID == "" || name == "" {
 		return true
 	}
 	if !emit(&models.OutputFnCall{CallId: callID, Name: name}) {
 		return false
-	}
-	args := deltaArgs
-	if args == "" {
-		args = fallbackArgs
 	}
 	if args != "" {
 		return emit(&models.OutputFnArgs{Args: args})

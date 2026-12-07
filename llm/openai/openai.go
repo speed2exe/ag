@@ -47,58 +47,55 @@ type pendingFnCall struct {
 	emitted   bool
 }
 
-// fnCallTracker reconciles function-call streaming events across both item ID
-// and output index so a missing item.id on output_item.added followed by a
-// present item.id on delta/done events updates the same pendingFnCall entry.
-type fnCallTracker struct {
-	byID  map[string]*pendingFnCall
-	byIdx map[int64]*pendingFnCall
-	order []*pendingFnCall
-}
-
-func (t *fnCallTracker) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
-	if itemID != "" {
-		if call, ok := t.byID[itemID]; ok {
-			return call
-		}
-	}
-	if call, ok := t.byIdx[outputIndex]; ok && (itemID == "" || call.itemID == "") {
-		if itemID != "" {
-			call.itemID = itemID
-			t.byID[itemID] = call
-		}
-		return call
-	}
-	call := &pendingFnCall{itemID: itemID}
-	if itemID != "" {
-		t.byID[itemID] = call
-	}
-	t.byIdx[outputIndex] = call
-	t.order = append(t.order, call)
-	return call
-}
-
 func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(models.Event) bool) bool {
 	if call == nil || call.emitted || call.callID == "" || call.name == "" {
 		return true
 	}
 	call.emitted = true
-	return provider.EmitFnCall(call.callID, call.name, call.deltaArgs.String(), cmp.Or(fallbackArgs, call.addedArgs), emit)
+	return provider.EmitFnCall(call.callID, call.name, cmp.Or(call.deltaArgs.String(), fallbackArgs, call.addedArgs), emit)
 }
 
+// streamState tracks streaming refusal text, completion state, and in-flight
+// function calls reconciled across both item ID and output index (so a missing
+// item.id on output_item.added followed by a present item.id on delta/done
+// events updates the same pendingFnCall entry).
 type streamState struct {
 	refusal   strings.Builder
 	completed bool
-	fnCallTracker
+	byID      map[string]*pendingFnCall
+	byIdx     map[int64]*pendingFnCall
+	order     []*pendingFnCall
 }
 
-func newStreamState() *streamState {
-	return &streamState{
-		fnCallTracker: fnCallTracker{
-			byID:  make(map[string]*pendingFnCall),
-			byIdx: make(map[int64]*pendingFnCall),
-		},
+func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
+	if itemID != "" {
+		if call, ok := s.byID[itemID]; ok {
+			return call
+		}
 	}
+	if call, ok := s.byIdx[outputIndex]; ok && (itemID == "" || call.itemID == "") {
+		if itemID != "" {
+			call.itemID = itemID
+			if s.byID == nil {
+				s.byID = make(map[string]*pendingFnCall)
+			}
+			s.byID[itemID] = call
+		}
+		return call
+	}
+	call := &pendingFnCall{itemID: itemID}
+	if itemID != "" {
+		if s.byID == nil {
+			s.byID = make(map[string]*pendingFnCall)
+		}
+		s.byID[itemID] = call
+	}
+	if s.byIdx == nil {
+		s.byIdx = make(map[int64]*pendingFnCall)
+	}
+	s.byIdx[outputIndex] = call
+	s.order = append(s.order, call)
+	return call
 }
 
 func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
@@ -140,12 +137,9 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 		}
 	case "response.function_call_arguments.done":
 		call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
-		if call.callID != "" && call.name != "" {
-			if !emitPendingFnCall(call, ev.Arguments, emit) {
-				return false, nil
-			}
-		} else {
-			call.addedArgs = cmp.Or(ev.Arguments, call.addedArgs)
+		call.addedArgs = cmp.Or(ev.Arguments, call.addedArgs)
+		if !emitPendingFnCall(call, "", emit) {
+			return false, nil
 		}
 	case "response.output_item.done":
 		if ev.Item.Type == "function_call" {
@@ -180,8 +174,7 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 		}
 		return false, fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
 	case "error":
-		e := ev.AsError()
-		return false, fmt.Errorf("response error: %s", cmp.Or(e.Message, e.Code, "unknown error"))
+		return false, fmt.Errorf("response error: %s", cmp.Or(ev.Message, ev.Code, "unknown error"))
 	}
 	return true, nil
 }
@@ -216,7 +209,7 @@ func (c *Client) GenerateStream(
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		state := newStreamState()
+		var state streamState
 		for stream.Next() {
 			cont, err := state.handleEvent(stream.Current(), emit)
 			if err != nil {

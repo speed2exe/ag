@@ -2,7 +2,6 @@ package render
 
 import (
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -104,7 +103,14 @@ func (ep *EventPrinter) stopSpinner() {
 }
 
 func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
-	ep.printer.Print(slices.Concat([]string{bgColor, " ", printer.Reset, " "}, trailing)...)
+	if len(trailing) == 0 {
+		ep.printer.Print(bgColor, " ", printer.Reset, " ")
+		return
+	}
+	args := make([]string, 0, 4+len(trailing))
+	args = append(args, bgColor, " ", printer.Reset, " ")
+	args = append(args, trailing...)
+	ep.printer.Print(args...)
 }
 
 func (ep *EventPrinter) enterOutput(next outputKind) bool {
@@ -224,7 +230,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 			ep.printer.Print("\n")
 		} else {
 			ep.replaceOutput(text, termWidth, leftOffset, badgeWidth+leftOffset,
-				printer.BgWhite, " ", printer.Reset, " ", rendered, printer.Reset)
+				rendered, printer.BgWhite, " ", printer.Reset, " ")
 		}
 	case outputFnArgs:
 		ep.finishFnArgs()

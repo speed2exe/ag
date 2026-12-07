@@ -2,6 +2,7 @@
 package anthropic
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -161,10 +162,8 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 			return nil
 		}
 		s.toolBlocks[anEvent.Index] = true
-		if len(s.pendingThoughts) > 0 {
-			s.thoughts.Put(anEvent.ContentBlock.ID, s.pendingThoughts)
-			s.pendingThoughts = nil
-		}
+		s.thoughts.Put(anEvent.ContentBlock.ID, s.pendingThoughts)
+		s.pendingThoughts = nil
 		return &models.OutputFnCall{
 			CallId: anEvent.ContentBlock.ID,
 			Name:   anEvent.ContentBlock.Name,
@@ -277,17 +276,19 @@ func canEnableThinking(msgs []anthropic.MessageParam) bool {
 				return true
 			}
 		case anthropic.MessageParamRoleAssistant:
-			if len(msgs[i].Content) > 0 &&
+			if !hasLeadingThought(msgs[i].Content) &&
 				slices.ContainsFunc(msgs[i].Content, func(b anthropic.ContentBlockParamUnion) bool {
 					return b.OfToolUse != nil
-				}) &&
-				msgs[i].Content[0].OfThinking == nil &&
-				msgs[i].Content[0].OfRedactedThinking == nil {
+				}) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func hasLeadingThought(blocks []anthropic.ContentBlockParamUnion) bool {
+	return len(blocks) > 0 && (blocks[0].OfThinking != nil || blocks[0].OfRedactedThinking != nil)
 }
 
 func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) []anthropic.MessageParam {
@@ -345,12 +346,8 @@ func appendFlattenedToolCalls(res []anthropic.MessageParam, items []*models.Tool
 		useBlocks = append(useBlocks, anthropic.NewTextBlock(
 			fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
 		))
-		resultText := tc.Result
-		if resultText == "" {
-			resultText = "(empty)"
-		}
 		resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
-			fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, resultText),
+			fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
 		))
 	}
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
@@ -363,7 +360,7 @@ func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall
 	resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 	var leadingThoughts []anthropic.ContentBlockParamUnion
 	for i, tc := range items {
-		if cached, ok := thoughts.Get(tc.CallId); ok && len(cached) > 0 {
+		if cached, ok := thoughts.Get(tc.CallId); ok {
 			if i == 0 {
 				leadingThoughts = cached
 			} else {
@@ -379,8 +376,7 @@ func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall
 	// appear at the beginning of the assistant turn preceding any text or
 	// tool_use blocks.
 	if len(leadingThoughts) > 0 {
-		if n := len(res); n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant &&
-			res[n-1].Content[0].OfThinking == nil && res[n-1].Content[0].OfRedactedThinking == nil {
+		if n := len(res); n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[n-1].Content) {
 			res[n-1].Content = slices.Concat(leadingThoughts, res[n-1].Content)
 		} else {
 			useBlocks = slices.Concat(leadingThoughts, useBlocks)

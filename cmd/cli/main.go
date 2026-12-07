@@ -51,8 +51,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		runner.runInteractive(ctx)
 	} else {
 		ctxId := resolveInitialContextId(settings)
-		nextCtxId, persisted := runner.processPrompt(ctx, ctxId, settings.UserInput, false)
-		if persisted {
+		if nextCtxId := runner.processPrompt(ctx, ctxId, settings.UserInput, false); nextCtxId != "" {
 			persistSessionIfEnabled(settings, nextCtxId)
 		}
 	}

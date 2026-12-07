@@ -21,7 +21,7 @@ func LoadStringMap(path string) (map[string]string, error) {
 	if len(data) == 0 {
 		return map[string]string{}, nil
 	}
-	m := map[string]string{}
+	var m map[string]string
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}

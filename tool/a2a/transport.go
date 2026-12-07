@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -168,18 +169,11 @@ func validateInterfaceHost(iface *a2acore.AgentInterface, requireTLS bool) (stri
 
 func parseGRPCTarget(rawURL string) (string, credentials.TransportCredentials) {
 	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-		host := u.Host
 		switch strings.ToLower(u.Scheme) {
 		case "http", "grpc":
-			if u.Port() == "" {
-				host = net.JoinHostPort(u.Hostname(), "80")
-			}
-			return host, insecure.NewCredentials()
+			return net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), insecure.NewCredentials()
 		case "https", "grpcs":
-			if u.Port() == "" {
-				host = net.JoinHostPort(u.Hostname(), "443")
-			}
-			return host, credentials.NewTLS(&tls.Config{})
+			return net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), credentials.NewTLS(&tls.Config{})
 		}
 	}
 	host, _, err := net.SplitHostPort(rawURL)
@@ -201,15 +195,9 @@ func isLoopbackHost(host string) bool {
 }
 
 func isValidSchemelessGRPCHost(host string) bool {
-	if host == "" {
-		return false
-	}
-	for _, r := range host {
-		if r == '/' || unicode.IsSpace(r) || unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
+	return host != "" && !strings.ContainsFunc(host, func(r rune) bool {
+		return r == '/' || unicode.IsSpace(r) || unicode.IsControl(r)
+	})
 }
 
 func isValidPort(port string) bool {

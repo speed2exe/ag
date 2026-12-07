@@ -53,16 +53,15 @@ type turnContextScope struct {
 	allowed map[string]struct{}
 }
 
-func newTurnContextScope() *turnContextScope {
-	return &turnContextScope{allowed: make(map[string]struct{})}
-}
-
 func (s *turnContextScope) allow(contextId string) {
 	if s == nil || contextId == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.allowed == nil {
+		s.allowed = make(map[string]struct{})
+	}
 	s.allowed[contextId] = struct{}{}
 }
 
@@ -119,7 +118,7 @@ type turnRunner struct {
 	agent      *Agent
 	events     chan<- models.Event
 	priorCtxId string
-	ctxScope   *turnContextScope
+	ctxScope   turnContextScope
 	messages   []models.Message
 	recorded   []models.Message
 	compactReq compactRequest
@@ -163,7 +162,7 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 	}
 	r.priorCtxId = ctxId
 	r.ctxScope.allow(ctxId)
-	allowSubagentContextsFromMessages(r.ctxScope, messages)
+	allowSubagentContextsFromMessages(&r.ctxScope, messages)
 	r.messages = dropLeadingNonUserMessages(messages)
 	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
 }
@@ -195,10 +194,10 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 			return
 		}
 
-		runner := &turnRunner{agent: a, events: events, ctxScope: newTurnContextScope()}
+		runner := &turnRunner{agent: a, events: events}
 		runner.loadHistory(ctx, ctxId)
 
-		if !runner.maybeSummarizeBeforeUserPrompt(ctx) || ctx.Err() != nil {
+		if !runner.maybeSummarizeBeforeUserPrompt(ctx) {
 			return
 		}
 
@@ -223,7 +222,7 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 // produces a turn with no tool calls or ctx is cancelled.
 func (r *turnRunner) runToolLoop(ctx context.Context) {
 	ctx = context.WithValue(ctx, compactRequestKey{}, &r.compactReq)
-	ctx = context.WithValue(ctx, turnContextScopeKey{}, r.ctxScope)
+	ctx = context.WithValue(ctx, turnContextScopeKey{}, &r.ctxScope)
 
 	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
 	for _, t := range r.agent.Tools {
@@ -261,15 +260,12 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 
 		step++
-		callMessages := appendStepReminder(
-			r.messages,
-			r.priorCtxId,
-			step,
-			nextAutoCompactStep,
-			lastInputTokens,
-			time.Now(),
-			hasCompactTool,
-		)
+		// Append an ephemeral SystemReminder at the tail so the agent knows the
+		// current date/time, prior context ID, context size, and step budget
+		// without mutating the cached prompt prefix or persisted history.
+		callMessages := append(slices.Clip(r.messages), &models.SystemReminder{
+			Text: formatStepReminder(r.priorCtxId, step, nextAutoCompactStep, lastInputTokens, time.Now(), hasCompactTool),
+		})
 
 		collector, ok := r.runModelStep(ctx, callMessages)
 		if !ok {
@@ -290,9 +286,6 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 				return
 			}
 			toolCall.Result = executeToolCall(ctx, toolsByName, toolCall)
-		}
-		if ctx.Err() != nil {
-			return
 		}
 
 		toolCalls := &models.ToolCalls{Items: collector.toolCalls}
@@ -317,17 +310,6 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 	}
 	collector.finalize()
 	return collector, true
-}
-
-// appendStepReminder returns a copy of messages with an ephemeral
-// SystemReminder appended at the tail so the agent knows the current date/time,
-// prior context ID (when continuing a stored conversation), approximate context
-// size, step, and checkpoint budget without mutating the cached prompt prefix
-// or persisted conversation history.
-func appendStepReminder(messages []models.Message, priorCtxId string, step, maxSteps, contextTokens int, now time.Time, hasCompactTool bool) []models.Message {
-	return append(slices.Clip(messages), &models.SystemReminder{
-		Text: formatStepReminder(priorCtxId, step, maxSteps, contextTokens, now, hasCompactTool),
-	})
 }
 
 // compactReminderThreshold is the remaining-step count at or below which the

@@ -1,7 +1,6 @@
 package a2aserver
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -30,10 +29,6 @@ func (c authConfig) enabled() bool {
 	return c.bearerToken != "" || c.apiKey != ""
 }
 
-func (c authConfig) effectiveAPIKeyHeader() string {
-	return cmp.Or(strings.TrimSpace(c.apiKeyHeader), defaultAPIKeyHeader)
-}
-
 func (c authConfig) securitySchemes() a2a.NamedSecuritySchemes {
 	if !c.enabled() {
 		return nil
@@ -48,7 +43,7 @@ func (c authConfig) securitySchemes() a2a.NamedSecuritySchemes {
 	if c.apiKey != "" {
 		schemes[schemeNameAPIKeyAuth] = a2a.APIKeySecurityScheme{
 			Location:    a2a.APIKeySecuritySchemeLocationHeader,
-			Name:        c.effectiveAPIKeyHeader(),
+			Name:        c.apiKeyHeader,
 			Description: "API key authentication via HTTP header or gRPC metadata.",
 		}
 	}
@@ -108,7 +103,7 @@ func (a *authInterceptor) authenticate(params *a2asrv.ServiceParams) (string, a2
 		}
 	}
 	if a.cfg.apiKey != "" {
-		vals, _ := params.Get(a.cfg.effectiveAPIKeyHeader())
+		vals, _ := params.Get(a.cfg.apiKeyHeader)
 		for _, raw := range vals {
 			if constantTimeEqual(strings.TrimSpace(raw), a.cfg.apiKey) {
 				return authUserNameAPIKey, schemeNameAPIKeyAuth, true

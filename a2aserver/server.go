@@ -67,7 +67,7 @@ func New(rt *app.Runtime) (*Server, error) {
 	authCfg := authConfig{
 		bearerToken:  strings.TrimSpace(s.A2aServerBearerToken),
 		apiKey:       strings.TrimSpace(s.A2aServerApiKey),
-		apiKeyHeader: s.A2aServerApiKeyHeader,
+		apiKeyHeader: cmp.Or(strings.TrimSpace(s.A2aServerApiKeyHeader), defaultAPIKeyHeader),
 	}
 
 	taskStore, pushStore, contextMap, err := initStores(s.A2aServerDataDir, authCfg.enabled())
@@ -132,7 +132,7 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 
 	httpSrv := &http.Server{
-		Handler:           maxBodyBytesMiddleware(maxHTTPRequestBodyBytes, buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...)),
+		Handler:           http.MaxBytesHandler(buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...), maxHTTPRequestBodyBytes),
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 		IdleTimeout:       httpIdleTimeout,
 		// WriteTimeout is intentionally 0 so SSE streams are not terminated.

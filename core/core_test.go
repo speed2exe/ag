@@ -203,12 +203,7 @@ func TestAgentRunStepReminderPriorContextID(t *testing.T) {
 		}
 	}
 	lastReminder := func(callIdx int) string {
-		msgs := model.calls[callIdx].messages
-		rem, ok := msgs[len(msgs)-1].(*models.SystemReminder)
-		if !ok {
-			t.Fatalf("call %d last message = %T, want *models.SystemReminder", callIdx, msgs[len(msgs)-1])
-		}
-		return rem.Text
+		return lastSystemReminder(t, model.calls[callIdx].messages)
 	}
 
 	// 1. Fresh turn: no prior context ID.
@@ -328,12 +323,7 @@ func TestRunToolLoopStepReminderTracksAndResetsContextSize(t *testing.T) {
 	}
 
 	reminderText := func(callIdx int) string {
-		msgs := model.calls[callIdx].messages
-		rem, ok := msgs[len(msgs)-1].(*models.SystemReminder)
-		if !ok {
-			t.Fatalf("call %d last message = %T, want *models.SystemReminder", callIdx, msgs[len(msgs)-1])
-		}
-		return rem.Text
+		return lastSystemReminder(t, model.calls[callIdx].messages)
 	}
 
 	step1 := reminderText(0)
@@ -867,13 +857,18 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 		if len(model.calls) != 4 {
 			t.Fatalf("expected 4 model calls, got %d", len(model.calls))
 		}
-		lastMsgs := model.calls[3].messages
-		rem, ok := lastMsgs[len(lastMsgs)-1].(*models.SystemReminder)
-		if !ok {
-			t.Fatalf("last call message = %T, want *models.SystemReminder", lastMsgs[len(lastMsgs)-1])
-		}
-		if !strings.Contains(rem.Text, "Agent loop step 3/5") || strings.Contains(rem.Text, "You MUST call") {
-			t.Fatalf("expected backed-off step 3/5 reminder without MUST compact, got %q", rem.Text)
+		remText := lastSystemReminder(t, model.calls[3].messages)
+		if !strings.Contains(remText, "Agent loop step 3/5") || strings.Contains(remText, "You MUST call") {
+			t.Fatalf("expected backed-off step 3/5 reminder without MUST compact, got %q", remText)
 		}
 	})
+}
+
+func lastSystemReminder(t *testing.T, msgs []models.Message) string {
+	t.Helper()
+	rem, ok := msgs[len(msgs)-1].(*models.SystemReminder)
+	if !ok {
+		t.Fatalf("last message = %T, want *models.SystemReminder", msgs[len(msgs)-1])
+	}
+	return rem.Text
 }

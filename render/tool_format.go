@@ -3,7 +3,6 @@ package render
 import (
 	"encoding/json/v2"
 	"fmt"
-	"slices"
 	"strings"
 	"unicode"
 
@@ -91,12 +90,7 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
 			// Subagent output was already streamed interactively via SubagentObserver;
 			// only roll its token usage into the parent total.
-			ep.totalTokens.Add(models.TokenUsage{
-				InputTokens:           out.TotalInputTokens,
-				InputTokensCached:     out.TotalInputTokensCached,
-				OutputTokens:          out.TotalOutputTokens,
-				OutputTokensReasoning: out.TotalOutputTokensReasoning,
-			})
+			ep.totalTokens.Add(out.TokenUsage())
 			return
 		}
 	}
@@ -138,7 +132,6 @@ func (ep *EventPrinter) renderCodeArgs(lang, toolName, rawArgs, code string, hea
 		log.Errorf("failed to render %s code block: %v", lang, err)
 		return false
 	}
-	ep.replaceOutput(sanitizeTerminal(rawArgs), termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName),
-		slices.Concat(header, []string{rendered, printer.Reset})...)
+	ep.replaceOutput(sanitizeTerminal(rawArgs), termWidth, leftOffset, badgeWidth+leftOffset+runewidth.StringWidth(toolName), rendered, header...)
 	return true
 }

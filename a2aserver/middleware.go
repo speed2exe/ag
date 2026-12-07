@@ -3,7 +3,6 @@ package a2aserver
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"runtime/debug"
 	"slices"
 
@@ -140,13 +139,4 @@ func (c *cappedReferencedTasksLoader) Intercept(ctx context.Context, execCtx *a2
 		execCtx.RelatedTasks = tasks
 	}
 	return ctx, nil
-}
-
-func maxBodyBytesMiddleware(limit int64, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, limit)
-		}
-		next.ServeHTTP(w, r)
-	})
 }

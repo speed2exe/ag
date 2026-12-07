@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 	"sync/atomic"
 
@@ -39,20 +38,6 @@ func (s *subagentContextStore) SaveContext(contextId string, messages []models.M
 	s.saved.Store(true)
 	core.AllowTurnContext(s.parentCtx, contextId)
 	return nil
-}
-
-func filterSubagentTools(toolsByName map[string]*tool.Tool, excludedNames []string) (allowed map[string]*tool.Tool, agentExcluded bool) {
-	if len(excludedNames) == 0 {
-		return toolsByName, false
-	}
-	allowed = maps.Clone(toolsByName)
-	for _, name := range excludedNames {
-		delete(allowed, name)
-		if name == models.AgentToolName {
-			agentExcluded = true
-		}
-	}
-	return allowed, agentExcluded
 }
 
 func (r *Runtime) newAgentTool(

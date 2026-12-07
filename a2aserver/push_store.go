@@ -29,7 +29,7 @@ type filePushConfigStore struct {
 	dir       string
 	mu        sync.RWMutex
 	configs   map[a2a.TaskID]map[string]*a2a.PushConfig
-	taskLocks keyedLock
+	taskLocks keyedLock[a2a.TaskID]
 }
 
 var _ push.ConfigStore = (*filePushConfigStore)(nil)
@@ -94,7 +94,7 @@ func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 }
 
 func (s *filePushConfigStore) saveTaskConfig(taskID a2a.TaskID, toSave *a2a.PushConfig) error {
-	unlock := s.taskLocks.lockUninterruptible(string(taskID))
+	unlock := s.taskLocks.lockUninterruptible(taskID)
 	defer unlock()
 
 	s.mu.RLock()
@@ -153,7 +153,7 @@ func (s *filePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a
 
 // Delete implements push.ConfigStore.
 func (s *filePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, configID string) error {
-	unlock := s.taskLocks.lockUninterruptible(string(taskID))
+	unlock := s.taskLocks.lockUninterruptible(taskID)
 	defer unlock()
 
 	s.mu.RLock()
@@ -174,7 +174,7 @@ func (s *filePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, confi
 
 // DeleteAll implements push.ConfigStore.
 func (s *filePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) error {
-	unlock := s.taskLocks.lockUninterruptible(string(taskID))
+	unlock := s.taskLocks.lockUninterruptible(taskID)
 	defer unlock()
 	return s.removeAllForTask(taskID)
 }

@@ -15,8 +15,7 @@ type flagDef struct {
 	required   bool
 	isBool     bool
 	additive   bool // when true, CLI values append to env values instead of overriding them
-	reset      func()
-	parse      func(string) error
+	apply      func(values ...string) error
 }
 
 func (f flagDef) withShort(short string) flagDef {
@@ -31,18 +30,6 @@ func (f flagDef) asRequired() flagDef {
 
 func (f flagDef) envName() string {
 	return "AG_" + strings.ToUpper(strings.ReplaceAll(f.name, "-", "_"))
-}
-
-func (f flagDef) applyCLI(values []string) error {
-	if f.reset != nil {
-		f.reset()
-	}
-	for _, raw := range values {
-		if err := f.parse(raw); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Settings) flagDefsForMode(m mode) []flagDef {
@@ -174,12 +161,14 @@ func parsedFlag[T any](dst *T, name, desc, defDisplay string, parse func(string)
 		name:       name,
 		desc:       desc,
 		defDisplay: defDisplay,
-		parse: func(v string) error {
-			parsed, err := parse(v)
-			if err != nil {
-				return err
+		apply: func(values ...string) error {
+			for _, v := range values {
+				parsed, err := parse(v)
+				if err != nil {
+					return err
+				}
+				*dst = parsed
 			}
-			*dst = parsed
 			return nil
 		},
 	}
@@ -212,19 +201,21 @@ func boolFlag(dst *bool, name, desc string) flagDef {
 // otherwise values are appended.
 func sliceFlag(dst *[]string, name string, replace bool, desc string) flagDef {
 	defDisplay := ""
-	var reset func()
 	if replace {
 		defDisplay = strings.Join(*dst, ",")
-		reset = func() { *dst = nil }
 	}
 	return flagDef{
 		name:       name,
 		desc:       desc,
 		defDisplay: defDisplay,
 		additive:   !replace,
-		reset:      reset,
-		parse: func(v string) error {
-			*dst = append(*dst, splitCommaList(v)...)
+		apply: func(values ...string) error {
+			if replace {
+				*dst = nil
+			}
+			for _, v := range values {
+				*dst = append(*dst, splitCommaList(v)...)
+			}
 			return nil
 		},
 	}

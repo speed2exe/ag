@@ -108,7 +108,7 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
 	}
-	override, err := a2acompat.NewCompatCardParser()(data)
+	override, err := a2acompat.ParseAgentCard(data)
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
 	}

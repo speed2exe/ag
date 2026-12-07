@@ -43,15 +43,19 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 		return true
 	}
 
-	var walkRoot func(root string, count *int)
-	walkRoot = func(root string, count *int) {
+	var walkRoot func(root string)
+	walkRoot = func(root string) {
 		_ = filepath.WalkDir(root, func(leaf string, d fs.DirEntry, err error) error {
 			if err != nil {
 				logf("warning: walking skill path %q: %v\n", leaf, err)
 				return nil
 			}
-			isDir := d.IsDir()
-			isSymlinkDir := false
+			if d.IsDir() {
+				if !markVisited(leaf) {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			if d.Type()&fs.ModeSymlink != 0 {
 				info, statErr := os.Stat(leaf)
 				if statErr != nil {
@@ -59,31 +63,21 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 					return nil
 				}
 				if info.IsDir() {
-					isDir = true
-					isSymlinkDir = true
-				}
-			}
-			if !isDir && d.Name() != "SKILL.md" {
-				return nil
-			}
-			if !markVisited(leaf) {
-				if isDir && !isSymlinkDir {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if isSymlinkDir {
-				entries, readErr := os.ReadDir(leaf)
-				if readErr != nil {
-					logf("warning: walking skill path %q: %v\n", leaf, readErr)
+					if !markVisited(leaf) {
+						return nil
+					}
+					entries, readErr := os.ReadDir(leaf)
+					if readErr != nil {
+						logf("warning: walking skill path %q: %v\n", leaf, readErr)
+						return nil
+					}
+					for _, entry := range entries {
+						walkRoot(filepath.Join(leaf, entry.Name()))
+					}
 					return nil
 				}
-				for _, entry := range entries {
-					walkRoot(filepath.Join(leaf, entry.Name()), count)
-				}
-				return nil
 			}
-			if isDir {
+			if d.Name() != "SKILL.md" || !markVisited(leaf) {
 				return nil
 			}
 			v, err := parse(leaf)
@@ -92,15 +86,14 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 				return nil
 			}
 			result[leaf] = v
-			*count++
 			return nil
 		})
 	}
 
 	for _, root := range roots {
-		count := 0
-		walkRoot(root, &count)
-		logf("%s %d skills from %s\n", verb, count, root)
+		before := len(result)
+		walkRoot(root)
+		logf("%s %d skills from %s\n", verb, len(result)-before, root)
 	}
 	return result
 }
@@ -125,7 +118,7 @@ func loadSkillFile(filePath string) (*Skill, error) {
 		Frontmatter: fm,
 		FilePath:    filePath,
 	}
-	if _, err := json.Marshal(sk, json.Deterministic(true)); err != nil {
+	if _, err := json.Marshal(sk); err != nil {
 		return nil, fmt.Errorf("SKILL.md is not JSON-serializable: %w", err)
 	}
 

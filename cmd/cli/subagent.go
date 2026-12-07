@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"slices"
 	"sync"
 
@@ -14,7 +13,6 @@ import (
 // root agent and any nested subagents running during a turn.
 type subagentObserver struct {
 	p          *printer.Printer
-	rootEP     *render.EventPrinter
 	mu         sync.Mutex
 	stack      []*render.EventPrinter
 	nextTurn   uint64
@@ -22,11 +20,9 @@ type subagentObserver struct {
 }
 
 func newSubagentObserver(p *printer.Printer) *subagentObserver {
-	rootEP := render.NewEventPrinter(p)
 	return &subagentObserver{
-		p:      p,
-		rootEP: rootEP,
-		stack:  []*render.EventPrinter{rootEP},
+		p:     p,
+		stack: []*render.EventPrinter{render.NewEventPrinter(p)},
 	}
 }
 
@@ -65,13 +61,13 @@ func (o *subagentObserver) beginTurn() func() {
 func (o *subagentObserver) printRoot(ev models.Event) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.rootEP.Print(ev)
+	o.stack[0].Print(ev)
 }
 
 func (o *subagentObserver) finishRoot() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.rootEP.FinishCurrentOutput()
+	o.stack[0].FinishCurrentOutput()
 }
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
@@ -106,7 +102,7 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 		done = true
 		ep.FinishCurrentOutput()
 		if ctxID != "" {
-			o.p.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s", ctxID), printer.Reset, "\n")
+			o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
 		}
 		o.p.UnIndent()
 		if idx := slices.Index(o.stack[1:], ep); idx >= 0 {

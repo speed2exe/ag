@@ -22,7 +22,7 @@ type ThoughtCache[T any] struct {
 // Put stores a clone of items under callID, evicting the oldest entry once
 // MaxCachedThoughts is reached.
 func (c *ThoughtCache[T]) Put(callID string, items []T) {
-	if c == nil || callID == "" {
+	if c == nil || callID == "" || len(items) == 0 {
 		return
 	}
 	cloned := slices.Clone(items)

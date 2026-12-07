@@ -84,14 +84,15 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		tail := r.messages[len(r.messages)-maxMsgs:]
 		trimmed := dropLeadingNonUserMessages(tail)
 		if len(trimmed) == 0 {
-			if idx := lastUserOrSummaryIndex(r.messages); idx != -1 {
-				trimmed = make([]models.Message, 0, 1+len(tail))
-				trimmed = append(trimmed, r.messages[idx])
-				trimmed = append(trimmed, tail...)
+			if idx := lastMessageIndex(r.messages, isUserTurn); idx != -1 {
+				r.messages = slices.Concat(r.messages[idx:idx+1], tail)
+			} else {
+				r.messages = nil
 			}
+		} else {
+			r.messages = slices.Clone(trimmed)
 		}
-		r.messages = slices.Clone(trimmed)
-		r.recorded = slices.Clone(trimmed)
+		r.recorded = slices.Clone(r.messages)
 		return true
 	}
 
@@ -196,22 +197,20 @@ func dropLeadingNonUserMessages(messages []models.Message) []models.Message {
 	return nil
 }
 
-func lastUserPromptIndex(messages []models.Message) int {
+func lastMessageIndex(messages []models.Message, match func(models.Message) bool) int {
 	for i, msg := range slices.Backward(messages) {
-		if _, ok := msg.(*models.UserPrompt); ok {
+		if match(msg) {
 			return i
 		}
 	}
 	return -1
 }
 
-func lastUserOrSummaryIndex(messages []models.Message) int {
-	for i, msg := range slices.Backward(messages) {
-		if isUserTurn(msg) {
-			return i
-		}
-	}
-	return -1
+func lastUserPromptIndex(messages []models.Message) int {
+	return lastMessageIndex(messages, func(msg models.Message) bool {
+		_, ok := msg.(*models.UserPrompt)
+		return ok
+	})
 }
 
 func (r *turnRunner) summarizeMessagesWithPrompt(
@@ -252,17 +251,14 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 			continue
 		}
 		switch ev := e.(type) {
-		case *models.OutputText:
+		case *models.OutputText, *models.TokenUsage, *models.OutputReasoning:
 			if !r.emit(ctx, ev) {
 				sumErr = ctx.Err()
 				cancel()
 				continue
 			}
-			sb.WriteString(ev.Text)
-		case *models.TokenUsage, *models.OutputReasoning:
-			if !r.emit(ctx, ev) {
-				sumErr = ctx.Err()
-				cancel()
+			if ot, ok := ev.(*models.OutputText); ok {
+				sb.WriteString(ot.Text)
 			}
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)

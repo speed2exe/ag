@@ -196,15 +196,14 @@ func trimANSISpace(s string, left, right bool) string {
 	if start == 0 && end == len(s) {
 		return s
 	}
+	if leadingANSI.Len() == 0 && trailingANSI.Len() == 0 {
+		return s[start:end]
+	}
 	var b strings.Builder
-	b.Grow(len(s))
-	if left && leadingANSI.Len() > 0 {
-		b.WriteString(leadingANSI.String())
-	}
+	b.Grow(leadingANSI.Len() + (end - start) + trailingANSI.Len())
+	b.WriteString(leadingANSI.String())
 	b.WriteString(s[start:end])
-	if right && trailingANSI.Len() > 0 {
-		b.WriteString(trailingANSI.String())
-	}
+	b.WriteString(trailingANSI.String())
 	return b.String()
 }
 

@@ -109,19 +109,14 @@ func TestSubagentObserverConcurrentEndTurnRace(t *testing.T) {
 		onEvent, onDone := obs.Observe()
 
 		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 10 {
 				onEvent(&models.Spin{})
 				onEvent(&models.OutputText{Text: "chunk"})
 			}
 			onDone("ctx-race")
-		}()
-		go func() {
-			defer wg.Done()
-			endTurn()
-		}()
+		})
+		wg.Go(endTurn)
 		wg.Wait()
 	}
 	p.Flush()
@@ -154,11 +149,9 @@ func TestSaveSessionConcurrentAndLockSessionFile(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
 	for i := range workers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			errs[idx] = saveSession(sessionPath, fmt.Sprintf("key-%d", idx), fmt.Sprintf("ctx-%d", idx))
-		}(i)
+		wg.Go(func() {
+			errs[i] = saveSession(sessionPath, fmt.Sprintf("key-%d", i), fmt.Sprintf("ctx-%d", i))
+		})
 	}
 	wg.Wait()
 

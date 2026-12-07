@@ -46,20 +46,16 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]string, error) {
 
 		rawKey, isLong := strings.CutPrefix(first[1:], "-")
 		key, inlineVal, hasInline := strings.Cut(rawKey, "=")
-		var def flagDef
 		if !isLong {
 			longName, ok := longByShort[key]
 			if !ok {
 				return nil, fmt.Errorf("unknown short option: -%s", key)
 			}
 			key = longName
-			def = defByLong[key]
-		} else {
-			var ok bool
-			def, ok = defByLong[key]
-			if !ok {
-				return nil, fmt.Errorf("unknown option: --%s", key)
-			}
+		}
+		def, ok := defByLong[key]
+		if !ok {
+			return nil, fmt.Errorf("unknown option: --%s", key)
 		}
 
 		var raw string

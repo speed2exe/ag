@@ -139,12 +139,7 @@ func addNestedSubagentTokens(dst *models.TokenUsage, items []*models.ToolCall) {
 		}
 		var subOut models.AgentOutput
 		if err := json.Unmarshal([]byte(tc.Result), &subOut); err == nil {
-			dst.Add(models.TokenUsage{
-				InputTokens:           subOut.TotalInputTokens,
-				InputTokensCached:     subOut.TotalInputTokensCached,
-				OutputTokens:          subOut.TotalOutputTokens,
-				OutputTokensReasoning: subOut.TotalOutputTokensReasoning,
-			})
+			dst.Add(subOut.TokenUsage())
 		}
 	}
 }

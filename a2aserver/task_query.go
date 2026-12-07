@@ -37,14 +37,8 @@ func (s *fileTaskStore) filterTasks(userName string, req *a2a.ListTasksRequest) 
 		if req.Status != a2a.TaskStateUnspecified && rec.Task.Status.State != req.Status {
 			continue
 		}
-		if req.StatusTimestampAfter != nil {
-			ts := rec.Task.Status.Timestamp
-			if ts == nil {
-				ts = &rec.LastUpdated
-			}
-			if ts.Before(*req.StatusTimestampAfter) {
-				continue
-			}
+		if req.StatusTimestampAfter != nil && cmp.Or(rec.Task.Status.Timestamp, &rec.LastUpdated).Before(*req.StatusTimestampAfter) {
+			continue
 		}
 		filtered = append(filtered, rec)
 	}

@@ -7,8 +7,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 )
 
-func TestNewCompatCardParser(t *testing.T) {
-	parse := NewCompatCardParser()
+func TestParseAgentCard(t *testing.T) {
+	parse := ParseAgentCard
 
 	t.Run("dual v1.0 and v0.3 card preserves supportedInterfaces without synthesizing", func(t *testing.T) {
 		body := []byte(`{

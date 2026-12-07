@@ -13,15 +13,15 @@ type lockEntry struct {
 // keyedLock provides per-key mutual exclusion (optionally context-aware) so
 // operations on the same key are serialized without blocking unrelated keys.
 // The zero value is ready for use.
-type keyedLock struct {
+type keyedLock[K comparable] struct {
 	mu      sync.Mutex
-	entries map[string]*lockEntry
+	entries map[K]*lockEntry
 }
 
-func (k *keyedLock) acquireEntry(key string) *lockEntry {
+func (k *keyedLock[K]) acquireEntry(key K) *lockEntry {
 	k.mu.Lock()
 	if k.entries == nil {
-		k.entries = make(map[string]*lockEntry)
+		k.entries = make(map[K]*lockEntry)
 	}
 	entry := k.entries[key]
 	if entry == nil {
@@ -33,7 +33,7 @@ func (k *keyedLock) acquireEntry(key string) *lockEntry {
 	return entry
 }
 
-func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
+func (k *keyedLock[K]) lock(ctx context.Context, key K) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -51,15 +51,15 @@ func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
 	}
 }
 
-func (k *keyedLock) lockUninterruptible(key string) func() {
+func (k *keyedLock[K]) lockUninterruptible(key K) func() {
 	unlock, _ := k.lock(context.Background(), key)
 	return unlock
 }
 
-func (k *keyedLock) release(key string, entry *lockEntry) {
+func (k *keyedLock[K]) release(key K, entry *lockEntry) {
 	k.mu.Lock()
 	entry.refs--
-	if entry.refs == 0 && k.entries[key] == entry {
+	if entry.refs == 0 {
 		delete(k.entries, key)
 	}
 	k.mu.Unlock()
