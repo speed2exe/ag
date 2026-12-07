@@ -1,7 +1,10 @@
 package skill
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -89,5 +92,42 @@ func TestSkillMetadataAndSubsetClonesPreload(t *testing.T) {
 	sub.PreloadSkillByFilePath["/preload/SKILL.md"] = "mutated"
 	if s.PreloadSkillByFilePath["/preload/SKILL.md"] != "preloaded" {
 		t.Fatalf("Subset shared mutable PreloadSkillByFilePath map with parent")
+	}
+}
+
+func TestLoadSkillSkipsNonUTF8FilePath(t *testing.T) {
+	dir := t.TempDir()
+	validDir := filepath.Join(dir, "good")
+	badDir := filepath.Join(dir, "bad\xffdir")
+	if err := os.MkdirAll(validDir, 0o755); err != nil {
+		t.Fatalf("mkdir valid: %v", err)
+	}
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Skipf("filesystem does not allow non-UTF-8 paths: %v", err)
+	}
+	content := []byte("---\nname: demo\ndescription: test\n---\nbody\n")
+	goodPath := filepath.Join(validDir, "SKILL.md")
+	badPath := filepath.Join(badDir, "SKILL.md")
+	if err := os.WriteFile(goodPath, content, 0o600); err != nil {
+		t.Fatalf("write good skill: %v", err)
+	}
+	if err := os.WriteFile(badPath, content, 0o600); err != nil {
+		t.Skipf("filesystem rejected non-UTF-8 file: %v", err)
+	}
+
+	var logs []string
+	skills := New(func(s string) { logs = append(logs, s) }, []string{dir}, nil)
+	if _, ok := skills.SkillByFilePath[goodPath]; !ok {
+		t.Fatalf("expected valid skill %q to be loaded", goodPath)
+	}
+	if _, ok := skills.SkillByFilePath[badPath]; ok {
+		t.Fatalf("expected non-UTF-8 skill %q to be skipped", badPath)
+	}
+	instructions := skills.BuildInstructions()
+	if len(instructions) != 1 || !strings.Contains(instructions[0], goodPath) {
+		t.Fatalf("BuildInstructions() = %v, want valid skill instructions", instructions)
+	}
+	if !strings.Contains(strings.Join(logs, ""), "warning:") {
+		t.Fatalf("expected warning log for skipped non-UTF-8 skill, got %v", logs)
 	}
 }

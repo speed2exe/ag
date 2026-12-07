@@ -332,3 +332,26 @@ func TestOpenAISkipsEmptyMessagesAndIncompleteFnCalls(t *testing.T) {
 		t.Fatalf("expected incomplete call to be skipped, got emitted=%v flag=%v", emitted, call.emitted)
 	}
 }
+
+func TestGenerateStreamArgumentsDoneOverridesStaleAddedArgs(t *testing.T) {
+	srv, _ := serveSSE(t, []string{
+		`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"","name":"","arguments":"{}"}}`,
+		`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"cmd\":\"ls\"}"}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
+		`{"type":"response.completed","response":{"id":"resp_1"}}`,
+	})
+	c := newTestClient(srv.URL)
+
+	evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+		&models.UserPrompt{Text: "list files"},
+	}))
+	if len(evs) != 2 {
+		t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
+	}
+	if fc, ok := evs[0].(*models.OutputFnCall); !ok || fc.CallId != "call_1" || fc.Name != "bash" {
+		t.Fatalf("evs[0] = %#v, want call_1/bash", evs[0])
+	}
+	if args, ok := evs[1].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"ls"}` {
+		t.Fatalf("evs[1] = %#v, want final arguments from arguments.done", evs[1])
+	}
+}

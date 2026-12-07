@@ -15,7 +15,7 @@ import (
 func resolveInitialContextId(settings *setting.Settings) string {
 	ctxId := settings.ContextId
 	if settings.SessionKey != "" {
-		if sessions, err := loadSessions(settings.SessionPath); err != nil {
+		if sessions, err := fileutil.LoadStringMap(settings.SessionPath); err != nil {
 			log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
 		} else if sessCtxId, exists := sessions[settings.SessionKey]; exists {
 			ctxId = sessCtxId
@@ -35,10 +35,6 @@ func persistSessionIfEnabled(settings *setting.Settings, ctxId string) {
 	}
 }
 
-func loadSessions(path string) (map[string]string, error) {
-	return fileutil.LoadStringMap(path)
-}
-
 func saveSession(path, key, ctxId string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("session file path must not be empty")
@@ -52,7 +48,7 @@ func saveSession(path, key, ctxId string) error {
 	}
 	defer unlock()
 
-	sessions, err := loadSessions(path)
+	sessions, err := fileutil.LoadStringMap(path)
 	if err != nil {
 		return fmt.Errorf("load existing sessions: %w", err)
 	}

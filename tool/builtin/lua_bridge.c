@@ -47,7 +47,7 @@ static int ag_lua_is_cancelled(lua_State *state) {
 
 static int ag_lua_install_hook(lua_State *state) {
 	lua_State *co = lua_tothread(state, 1);
-	if (co != NULL) {
+	if (co != NULL && lua_gethook(state) != NULL) {
 		lua_sethook(co, ag_cancel_hook, LUA_MASKCOUNT, 10000);
 	}
 	return 0;

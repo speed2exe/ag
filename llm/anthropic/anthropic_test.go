@@ -23,7 +23,7 @@ func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 			{CallId: "c1", Name: "bash", Args: `{"command":"echo 1"}`, Result: "1"},
 			{CallId: "c2", Name: "bash", Args: "", Result: "2"},
 		}},
-	})
+	}, nil, true)
 
 	// Expect: user(hello + step 1), assistant(text + 2 tool_use), user(2 tool_result).
 	if len(msgs) != 3 {
@@ -65,7 +65,7 @@ func TestToAnthropicMessagesSkipsAssistantAfterEmptyLeadingUser(t *testing.T) {
 		&models.UserPrompt{Text: ""},
 		&models.AgentResponse{Text: "orphan assistant"},
 		&models.UserPrompt{Text: "real prompt"},
-	})
+	}, nil, true)
 	if len(msgs) != 1 || msgs[0].Role != anthropic.MessageParamRoleUser {
 		t.Fatalf("msgs = %#v, want single user message", msgs)
 	}
@@ -77,7 +77,7 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c1", Name: "bash", Args: `{}`, Result: ""},
 		}},
-	})
+	}, nil, true)
 	if len(msgs) != 3 {
 		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
 	}
@@ -92,13 +92,13 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	var tc thoughtCache
 	tc.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
 	tc.Put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
-	msgsWithThoughts := toAnthropicMessagesWithThoughts([]models.Message{
+	msgsWithThoughts := toAnthropicMessages([]models.Message{
 		&models.UserPrompt{Text: "run"},
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c1", Name: "bash", Args: `{}`, Result: "ok"},
 			{CallId: "c2", Name: "lua", Args: `{}`, Result: "ok"},
 		}},
-	}, &tc)
+	}, &tc, true)
 	if !canEnableThinking(msgsWithThoughts) {
 		t.Fatal("expected canEnableThinking=true when active-loop tool_use starts with thinking")
 	}
@@ -121,7 +121,7 @@ func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T)
 	// Without cached thinking block, trailing SystemReminder coalesces into the
 	// tool_result user message; canEnableThinking must still inspect the active
 	// tool-use loop and return false.
-	msgsWithoutThinking := toAnthropicMessages(history)
+	msgsWithoutThinking := toAnthropicMessages(history, nil, true)
 	if len(msgsWithoutThinking) != 3 {
 		t.Fatalf("len(msgs) = %d, want 3", len(msgsWithoutThinking))
 	}
@@ -135,7 +135,7 @@ func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T)
 	// With cached thinking block present, canEnableThinking must return true.
 	var tc thoughtCache
 	tc.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
-	msgsWithThinking := toAnthropicMessagesWithThoughts(history, &tc)
+	msgsWithThinking := toAnthropicMessages(history, &tc, true)
 	if !canEnableThinking(msgsWithThinking) {
 		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing SystemReminder")
 	}
@@ -278,7 +278,7 @@ func TestToAnthropicMessagesFlattensToolCallsWhenNoToolsDeclared(t *testing.T) {
 		&models.UserPrompt{Text: "summarize without tools"},
 	}
 
-	msgs := toAnthropicMessagesWithOptions(history, nil, false)
+	msgs := toAnthropicMessages(history, nil, false)
 	// Expect alternating user / assistant / user / assistant / user with no tool_use or tool_result blocks.
 	if len(msgs) != 5 {
 		t.Fatalf("len(msgs) = %d, want 5", len(msgs))
@@ -311,5 +311,51 @@ func TestToAnthropicMessagesFlattensToolCallsWhenNoToolsDeclared(t *testing.T) {
 	}
 	if !canEnableThinking(msgs) {
 		t.Fatal("expected canEnableThinking=true when tool calls are flattened to text")
+	}
+}
+
+func TestGenerateStreamIgnoresOrphanInputJSONDelta(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		events := []struct{ name, data string }{
+			{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":0,"output_tokens":0}}}`},
+			// Orphan delta with no active tool_use block.
+			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"orphan\":1}"}}`},
+			// Invalid tool_use (empty id) followed by delta.
+			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"","name":"bash","input":{}}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"bad\":true}"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+			// Valid tool_use: delta emitted while active, ignored after stop.
+			{"content_block_start", `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"bash","input":{}}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":2}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"stale\":true}"}}`},
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":0}}`},
+			{"message_stop", `{"type":"message_stop"}`},
+		}
+		for _, ev := range events {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		client: anthropic.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(srv.URL)),
+		model:  "claude-sonnet-4-5",
+	}
+
+	var got []models.Event
+	for ev := range c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}}) {
+		got = append(got, ev)
+	}
+	// Expect only OutputFnCall + OutputFnArgs for call_1 (no orphan args, no zero TokenUsage).
+	if len(got) != 2 {
+		t.Fatalf("got %d events (%#v), want 2", len(got), got)
+	}
+	if fc, ok := got[0].(*models.OutputFnCall); !ok || fc.CallId != "call_1" || fc.Name != "bash" {
+		t.Fatalf("got[0] = %#v, want call_1/bash", got[0])
+	}
+	if args, ok := got[1].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"ls"}` {
+		t.Fatalf("got[1] = %#v, want valid tool args", got[1])
 	}
 }

@@ -58,12 +58,12 @@ func (f flagDef) applyCLI(values []cliVal) error {
 	return nil
 }
 
-func (s *Settings) flagDefsForMode(mode Mode) []flagDef {
+func (s *Settings) flagDefsForMode(m mode) []flagDef {
 	defs := s.commonFlagDefs()
-	switch mode {
-	case ModeCLI:
+	switch m {
+	case modeCLI:
 		defs = append(defs, s.cliFlagDefs()...)
-	case ModeA2AServer:
+	case modeA2AServer:
 		defs = append(defs, s.a2aServerFlagDefs()...)
 	}
 	return defs

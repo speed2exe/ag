@@ -27,6 +27,9 @@ func TestCountTextLines(t *testing.T) {
 		{name: "ANSI escapes have zero display width", text: "\x1b[31m12345678\x1b[0m", termWidth: 10, leftOffset: 0, initialCol: 2, want: 0},
 		{name: "carriage return resets column", text: "12345678\r12345678", termWidth: 10, leftOffset: 0, initialCol: 0, want: 0},
 		{name: "tab advances to next 8-column stop", text: "a\t123", termWidth: 10, leftOffset: 0, initialCol: 0, want: 1},
+		{name: "initialCol past termWidth normalizes wraps", text: "ab", termWidth: 10, leftOffset: 0, initialCol: 12, want: 1},
+		{name: "initialCol past termWidth then wraps again", text: "123456789", termWidth: 10, leftOffset: 0, initialCol: 12, want: 2},
+		{name: "leftOffset past termWidth normalizes after newline", text: "a\nb", termWidth: 5, leftOffset: 7, initialCol: 0, want: 2},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -293,5 +296,48 @@ func TestSanitizeRenderedANSIRawC1ST(t *testing.T) {
 	in := "a" + string([]byte{0x9d}) + "0;title" + string([]byte{0x9c}) + "b"
 	if got := sanitizeRenderedANSI(in); got != "ab" {
 		t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", in, got, "ab")
+	}
+}
+
+func TestSanitizeTerminalC1Sequences(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+	}{
+		{"UTF-8 C1 CSI", "a\u009b2Jb", "ab"},
+		{"UTF-8 C1 OSC", "a\u009d52;c;Zm9v\u009cb", "ab"},
+		{"UTF-8 C1 DCS", "a\u0090payload\u009cb", "ab"},
+		{"raw 8-bit C1 CSI", "a" + string([]byte{0x9b}) + "2Jb", "ab"},
+		{"raw 8-bit C1 OSC", "a" + string([]byte{0x9d}) + "0;title" + string([]byte{0x9c}) + "b", "ab"},
+		{"raw 8-bit C1 control", "a" + string([]byte{0x85}) + "b", "ab"},
+		{"strips SGR too", "\x1b[31mred\x1b[0m", "red"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeTerminal(tc.in); got != tc.want {
+				t.Fatalf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeUTF8Continuation0x9CInStringEscape(t *testing.T) {
+	// "М" (U+041C = 0xd0 0x9c) and "东" (U+4E1C = 0xe4 0xb8 0x9c) contain 0x9c
+	// continuation bytes that must not terminate OSC/DCS skipping early.
+	cases := []struct {
+		name, in, want string
+	}{
+		{"OSC with Cyrillic and CJK 0x9c bytes", "a\x1b]0;М东hidden\x07b", "ab"},
+		{"DCS with Cyrillic and CJK 0x9c bytes", "a\x1bPМ东hidden\x1b\\b", "ab"},
+		{"C1 OSC with Cyrillic and CJK 0x9c bytes", "a\u009d0;М东hidden\u009cb", "ab"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeRenderedANSI(tc.in); got != tc.want {
+				t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if got := sanitizeTerminal(tc.in); got != tc.want {
+				t.Fatalf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }

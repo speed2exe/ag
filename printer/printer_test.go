@@ -50,10 +50,7 @@ func TestPrinterIndentAndCRLF(t *testing.T) {
 		t.Fatalf("IndentWidth() = %d, want 0", got)
 	}
 	buf.Reset()
-	n, err := p.Write([]byte("x\r\ny"))
-	if err != nil || n != 4 {
-		t.Fatalf("Write returned (%d, %v), want (4, nil)", n, err)
-	}
+	p.Print("x\r\ny")
 	p.Flush()
 	if got := buf.String(); got != "x\r\ny" {
 		t.Fatalf("got %q, want %q", got, "x\r\ny")

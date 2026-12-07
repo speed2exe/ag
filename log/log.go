@@ -27,9 +27,8 @@ func Init(path string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	_ = closeLocked()
 	if path == "" {
-		return nil
+		return closeLocked()
 	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -40,9 +39,13 @@ func Init(path string) error {
 	if err != nil {
 		return fmt.Errorf("failed to open log file: %w", err)
 	}
+	oldFile := logFile
 	logFile = f
 	logger.SetOutput(f)
 	enabled.Store(true)
+	if oldFile != nil {
+		_ = oldFile.Close()
+	}
 	return nil
 }
 

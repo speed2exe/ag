@@ -54,21 +54,22 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 }
 
 func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe TurnObserver) (*models.AgentOutput, error) {
-	defer func() {
-		for range turn.Events {
-		}
-	}()
-
 	var (
 		onEvent        func(models.Event)
 		onDone         func(string)
 		persistedCtxId string
 	)
+	defer func() {
+		if onDone != nil {
+			onDone(persistedCtxId)
+		}
+	}()
+	defer func() {
+		for range turn.Events {
+		}
+	}()
 	if observe != nil {
 		onEvent, onDone = observe()
-	}
-	if onDone != nil {
-		defer func() { onDone(persistedCtxId) }()
 	}
 
 	var (

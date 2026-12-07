@@ -62,20 +62,6 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
 			}
 		}
 
-		if key == helpFlagDef.name {
-			if hasInline {
-				showHelp, err := strconv.ParseBool(inlineVal)
-				if err != nil {
-					return nil, fmt.Errorf("invalid value for --help: %w", err)
-				}
-				if !showHelp {
-					i++
-					continue
-				}
-			}
-			return nil, errHelp
-		}
-
 		var val cliVal
 		i++
 		if hasInline {
@@ -84,15 +70,27 @@ func parseCliArgs(argv []string, defs []flagDef) (map[string][]cliVal, error) {
 			val = cliVal{raw: argv[i], hasVal: true}
 			i++
 		}
+		if key == helpFlagDef.name {
+			if val.hasVal {
+				showHelp, err := strconv.ParseBool(val.raw)
+				if err != nil {
+					return nil, fmt.Errorf("invalid value for --help: %w", err)
+				}
+				if !showHelp {
+					continue
+				}
+			}
+			return nil, errHelp
+		}
 		args[key] = append(args[key], val)
 	}
 	return args, nil
 }
 
-func printHelp(out io.Writer, progName string, defs []flagDef, mode Mode) {
+func printHelp(out io.Writer, progName string, defs []flagDef, m mode) {
 	fmt.Fprintf(out, "Usage: %s [options]\n\n", progName)
-	switch mode {
-	case ModeA2AServer:
+	switch m {
+	case modeA2AServer:
 		fmt.Fprintln(out, "Description:\n  Run ag as an A2A (Agent2Agent) protocol server.\n\nOptions:")
 	default:
 		fmt.Fprintln(out, "Input:\n  Read the user message from stdin.\n\nOptions:")

@@ -147,9 +147,17 @@ func validateInterfaceHost(iface *a2acore.AgentInterface, requireTLS bool) (stri
 		return "", false
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "https", "grpcs":
-	case "http", "grpc":
+	case "https":
+	case "http":
 		if requireTLS {
+			return "", false
+		}
+	case "grpcs":
+		if iface.ProtocolBinding != a2acore.TransportProtocolGRPC {
+			return "", false
+		}
+	case "grpc":
+		if requireTLS || iface.ProtocolBinding != a2acore.TransportProtocolGRPC {
 			return "", false
 		}
 	default:

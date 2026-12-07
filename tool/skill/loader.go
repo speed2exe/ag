@@ -16,29 +16,14 @@ import (
 
 const maxFrontmatterLineBytes = 1024 * 1024 // 1 MiB
 
-func loadSkills(log func(string), roots []string) map[string]*Skill {
-	return loadFromPaths(log, roots, "loaded", loadSkillFile)
-}
-
-func preloadSkills(log func(string), roots []string) map[string]string {
-	return loadFromPaths(log, roots, "preloaded", func(path string) (string, error) {
-		contents, err := os.ReadFile(path)
-		return string(contents), err
-	})
-}
-
-func normalizePath(p string) string {
+func canonicalKey(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
 	if abs, err := filepath.Abs(p); err == nil {
 		return abs
 	}
 	return filepath.Clean(p)
-}
-
-func canonicalKey(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return normalizePath(resolved)
-	}
-	return normalizePath(p)
 }
 
 func loadFromPaths[T any](log func(string), roots []string, verb string, parse func(string) (T, error)) map[string]T {
@@ -136,14 +121,15 @@ func loadSkillFile(filePath string) (*Skill, error) {
 	if len(fm) == 0 {
 		return nil, errors.New("SKILL.md frontmatter must be a non-empty YAML mapping")
 	}
-	if _, err := json.Marshal(fm, json.Deterministic(true)); err != nil {
-		return nil, fmt.Errorf("SKILL.md frontmatter is not JSON-serializable: %w", err)
-	}
-
-	return &Skill{
+	sk := &Skill{
 		Frontmatter: fm,
 		FilePath:    filePath,
-	}, nil
+	}
+	if _, err := json.Marshal(sk, json.Deterministic(true)); err != nil {
+		return nil, fmt.Errorf("SKILL.md is not JSON-serializable: %w", err)
+	}
+
+	return sk, nil
 }
 
 func readFrontmatter(filePath string) ([]byte, error) {

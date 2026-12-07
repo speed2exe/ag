@@ -48,10 +48,6 @@ func luaPop(state *C.lua_State, count C.int) {
 	C.lua_settop(state, -count-1)
 }
 
-func luaNumber(state *C.lua_State, index C.int) float64 {
-	return float64(C.lua_tonumberx(state, index, nil))
-}
-
 func luaString(state *C.lua_State, index C.int, budget *luaResultBudget) (string, error) {
 	var length C.size_t
 	text := C.lua_tolstring(state, index, &length)
@@ -66,6 +62,9 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 	resultCount := int(C.lua_gettop(state))
 	if resultCount == 0 {
 		return nil, nil
+	}
+	if resultCount > luaMaxResultNodes {
+		return nil, errLuaResultTooLarge
 	}
 
 	seen := make(map[unsafe.Pointer]bool)
@@ -111,7 +110,11 @@ func readLuaJSONValue(
 		if C.lua_isinteger(state, index) != 0 {
 			return int64(C.lua_tointegerx(state, index, nil)), nil
 		}
-		return validateLuaNumber(luaNumber(state, index))
+		number := float64(C.lua_tonumberx(state, index, nil))
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			return 0, errLuaNonFinite
+		}
+		return number, nil
 	case C.LUA_TSTRING:
 		return luaString(state, index, budget)
 	case C.LUA_TTABLE:
@@ -211,11 +214,4 @@ func readLuaTable(
 		values[i] = value
 	}
 	return values, nil
-}
-
-func validateLuaNumber(number float64) (float64, error) {
-	if math.IsNaN(number) || math.IsInf(number, 0) {
-		return 0, errLuaNonFinite
-	}
-	return number, nil
 }

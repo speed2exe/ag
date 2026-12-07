@@ -50,19 +50,11 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 	}
 	oldState := *termios
 
-	wakeR, wakeW, err := os.Pipe()
-	if err != nil {
-		log.Warnf("failed to create focus watcher pipe: %v", err)
-		return nil
-	}
-
 	newState := *termios
 	newState.Lflag &^= unix.ICANON | unix.ECHO
 	newState.Cc[unix.VMIN] = 0
 	newState.Cc[unix.VTIME] = 0
 	if err := unix.IoctlSetTermios(stdinFd, ioctlWriteTermios, &newState); err != nil {
-		_ = wakeR.Close()
-		_ = wakeW.Close()
 		log.Warnf("failed to configure terminal for focus tracking: %v", err)
 		return nil
 	}
@@ -77,21 +69,24 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 		}
 	}
 
+	ft, err := startFocusWatcher(stdinFd, true, beforeStop, afterStop)
+	if err != nil {
+		afterStop()
+		log.Warnf("failed to start focus watcher: %v", err)
+		return nil
+	}
+
 	p.Print(enableFocusReporting)
 	p.Flush()
 
-	return launchFocusWatcher(stdinFd, true, wakeR, wakeW, beforeStop, afterStop)
+	return ft
 }
 
-func startFocusWatcher(fd int, beforeStop, afterStop func()) (*focusTracker, error) {
+func startFocusWatcher(fd int, isTTY bool, beforeStop, afterStop func()) (*focusTracker, error) {
 	wakeR, wakeW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	return launchFocusWatcher(fd, false, wakeR, wakeW, beforeStop, afterStop), nil
-}
-
-func launchFocusWatcher(fd int, isTTY bool, wakeR, wakeW *os.File, beforeStop, afterStop func()) *focusTracker {
 	ft := &focusTracker{
 		fd:         fd,
 		isTTY:      isTTY,
@@ -102,7 +97,7 @@ func launchFocusWatcher(fd int, isTTY bool, wakeR, wakeW *os.File, beforeStop, a
 	}
 	ft.focused.Store(true)
 	ft.wg.Go(ft.watch)
-	return ft
+	return ft, nil
 }
 
 func pollRetry(fds []unix.PollFd, timeout int) (int, error) {
@@ -165,6 +160,9 @@ func (ft *focusTracker) watch() {
 			return
 		}
 		if pollFds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			if pollFds[0].Revents&unix.POLLHUP != 0 {
+				drain()
+			}
 			return
 		}
 	}

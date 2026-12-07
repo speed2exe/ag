@@ -112,14 +112,12 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 // It returns ok=false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, autoCompactStep int) (compactOutcome, bool) {
 	var (
-		next     []models.Message
-		err      error
-		action   string
-		isManual bool
+		next   []models.Message
+		err    error
+		action string
 	)
 	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
-		isManual = true
 		next, err = r.compactMessages(ctx, r.messages, compactInstructions)
 	} else if autoCompactStep > 0 && completedSteps >= autoCompactStep {
 		action = "summarize"
@@ -133,10 +131,10 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, a
 			return compactNotNeeded, false
 		}
 		r.warnf(ctx, "failed to %s messages: %v", action, err)
-		if isManual {
-			return compactNotNeeded, true
+		if autoCompactStep > 0 && completedSteps >= autoCompactStep-1 {
+			return compactAutoFailed, true
 		}
-		return compactAutoFailed, true
+		return compactNotNeeded, true
 	}
 
 	r.messages = next

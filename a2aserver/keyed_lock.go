@@ -52,12 +52,8 @@ func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
 }
 
 func (k *keyedLock) lockUninterruptible(key string) func() {
-	entry := k.acquireEntry(key)
-	entry.sem <- struct{}{}
-	return sync.OnceFunc(func() {
-		<-entry.sem
-		k.release(key, entry)
-	})
+	unlock, _ := k.lock(context.Background(), key)
+	return unlock
 }
 
 func (k *keyedLock) release(key string, entry *lockEntry) {

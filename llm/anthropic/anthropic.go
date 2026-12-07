@@ -47,7 +47,6 @@ func New(s *setting.Settings) *Client {
 // TokenUsage.InputTokens reports total input tokens consistently with OpenAI
 // and Gemini.
 type usageAccumulator struct {
-	seen                  bool
 	inputTokens           int
 	cacheCreationTokens   int
 	cacheReadTokens       int
@@ -58,26 +57,21 @@ type usageAccumulator struct {
 func (u *usageAccumulator) updateInput(input, cacheCreate, cacheRead int64) {
 	if input > 0 {
 		u.inputTokens = int(input)
-		u.seen = true
 	}
 	if cacheCreate > 0 {
 		u.cacheCreationTokens = int(cacheCreate)
-		u.seen = true
 	}
 	if cacheRead > 0 {
 		u.cacheReadTokens = int(cacheRead)
-		u.seen = true
 	}
 }
 
 func (u *usageAccumulator) updateOutput(output, reasoning int64) {
 	if output > 0 {
 		u.outputTokens = int(output)
-		u.seen = true
 	}
 	if reasoning > 0 {
 		u.outputTokensReasoning = int(reasoning)
-		u.seen = true
 	}
 }
 
@@ -101,6 +95,7 @@ type streamState struct {
 	stopReason      anthropic.StopReason
 	sawMessageStop  bool
 	thinkingBlocks  map[int64]*thinkingBlockBuf
+	toolBlocks      map[int64]bool
 	pendingThoughts []anthropic.ContentBlockParamUnion
 }
 
@@ -108,6 +103,7 @@ func newStreamState(thoughts *thoughtCache) *streamState {
 	return &streamState{
 		thoughts:       thoughts,
 		thinkingBlocks: make(map[int64]*thinkingBlockBuf),
+		toolBlocks:     make(map[int64]bool),
 	}
 }
 
@@ -128,6 +124,7 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 			}
 			delete(s.thinkingBlocks, anEvent.Index)
 		}
+		delete(s.toolBlocks, anEvent.Index)
 	case "message_delta":
 		u := anEvent.Usage
 		s.usage.updateInput(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens)
@@ -163,6 +160,7 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 		if anEvent.ContentBlock.ID == "" || anEvent.ContentBlock.Name == "" {
 			return nil
 		}
+		s.toolBlocks[anEvent.Index] = true
 		if len(s.pendingThoughts) > 0 {
 			s.thoughts.Put(anEvent.ContentBlock.ID, s.pendingThoughts)
 			s.pendingThoughts = nil
@@ -194,7 +192,7 @@ func (s *streamState) handleBlockDelta(anEvent anthropic.MessageStreamEventUnion
 			return &models.OutputText{Text: delta.Text}
 		}
 	case "input_json_delta":
-		if delta.PartialJSON != "" {
+		if delta.PartialJSON != "" && s.toolBlocks[anEvent.Index] {
 			return &models.OutputFnArgs{Args: delta.PartialJSON}
 		}
 	}
@@ -208,7 +206,7 @@ func (c *Client) GenerateStream(
 	tools []*tool.Tool,
 	messages []models.Message,
 ) <-chan models.Event {
-	anthropicMsgs := toAnthropicMessagesWithOptions(messages, &c.thoughts, len(tools) > 0)
+	anthropicMsgs := toAnthropicMessages(messages, &c.thoughts, len(tools) > 0)
 	if len(anthropicMsgs) == 0 {
 		return provider.ErrorStream(errors.New("no non-empty messages to send to Anthropic API"))
 	}
@@ -239,16 +237,14 @@ func (c *Client) GenerateStream(
 			}
 		}
 
-		if err := stream.Err(); err != nil {
-			if state.usage.seen {
-				_ = emit(state.usage.toModel())
-			}
-			return fmt.Errorf("stream error: %w", err)
-		}
-		if state.usage.seen {
-			if !emit(state.usage.toModel()) {
+		err := stream.Err()
+		if u := state.usage.toModel(); !u.IsZero() {
+			if !emit(u) && err == nil {
 				return nil
 			}
+		}
+		if err != nil {
+			return fmt.Errorf("stream error: %w", err)
 		}
 		if !state.sawMessageStop && state.stopReason == "" {
 			return errors.New("stream truncated: ended before message completion")
@@ -341,15 +337,7 @@ func newToolResultBlock(callID, result string) anthropic.ContentBlockParamUnion 
 	return anthropic.NewToolResultBlock(callID, result, false)
 }
 
-func toAnthropicMessages(messages []models.Message) []anthropic.MessageParam {
-	return toAnthropicMessagesWithOptions(messages, nil, true)
-}
-
-func toAnthropicMessagesWithThoughts(messages []models.Message, thoughts *thoughtCache) []anthropic.MessageParam {
-	return toAnthropicMessagesWithOptions(messages, thoughts, true)
-}
-
-func toAnthropicMessagesWithOptions(messages []models.Message, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
+func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
 		RequireLeadingUser: true,

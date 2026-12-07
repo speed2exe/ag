@@ -89,15 +89,9 @@ func (r *cliRunner) processPrompt(
 	endTurn()
 	r.subObs.finishRoot()
 
-	persisted := true
-	if r.runtime.Store != nil {
-		exists, err := r.runtime.Store.HasContext(nextCtxId)
-		if err != nil {
-			log.Warnf("failed to check whether context %s was persisted: %v", nextCtxId, err)
-			persisted = false
-		} else if !exists {
-			persisted = false
-		}
+	persisted, err := r.runtime.Store.HasContext(nextCtxId)
+	if err != nil {
+		log.Warnf("failed to check whether context %s was persisted: %v", nextCtxId, err)
 	}
 	if persisted {
 		r.printer.Print(printer.ColorPurple, fmt.Sprintf("--context-id %s", nextCtxId), printer.Reset, "\n")

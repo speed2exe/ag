@@ -27,11 +27,12 @@ func NewCompatCardParser() agentcard.Parser {
 			return nil, err
 		}
 		var legacy struct {
-			URL                string                  `json:"url"`
-			PreferredTransport string                  `json:"preferredTransport"`
-			ProtocolVersion    a2acore.ProtocolVersion `json:"protocolVersion"`
+			URL                 string                  `json:"url"`
+			PreferredTransport  string                  `json:"preferredTransport"`
+			ProtocolVersion     a2acore.ProtocolVersion `json:"protocolVersion"`
+			SupportedInterfaces []any                   `json:"supportedInterfaces"`
 		}
-		if err := json.Unmarshal(body, &legacy); err == nil && legacy.URL != "" && legacy.PreferredTransport == "" {
+		if err := json.Unmarshal(body, &legacy); err == nil && len(legacy.SupportedInterfaces) == 0 && legacy.URL != "" && legacy.PreferredTransport == "" {
 			hasPrimary := slices.ContainsFunc(card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
 				return iface != nil && iface.URL == legacy.URL
 			})

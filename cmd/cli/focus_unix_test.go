@@ -20,6 +20,7 @@ func TestFocusWatcherLifecycle(t *testing.T) {
 	var beforeCalls, afterCalls atomic.Int32
 	ft, err := startFocusWatcher(
 		int(r.Fd()),
+		false,
 		func() { beforeCalls.Add(1) },
 		func() { afterCalls.Add(1) },
 	)
@@ -64,7 +65,7 @@ func TestFocusWatcherDrainsQueuedEventOnStop(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	ft, err := startFocusWatcher(int(r.Fd()), nil, nil)
+	ft, err := startFocusWatcher(int(r.Fd()), false, nil, nil)
 	if err != nil {
 		t.Fatalf("startFocusWatcher: %v", err)
 	}

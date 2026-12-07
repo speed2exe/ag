@@ -144,7 +144,7 @@ func buildDSN(dbPath string) (string, string, error) {
 		return "", "", errors.New("sqlite database path must not be empty")
 	}
 	if dbPath == ":memory:" {
-		return "file::memory:?_foreign_keys=on&_busy_timeout=5000&_txlock=immediate", "", nil
+		dbPath = "file::memory:"
 	}
 	if strings.HasPrefix(dbPath, "file:") {
 		u, err := url.Parse(dbPath)

@@ -86,6 +86,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 		httpListener: ln,
 		httpServer:   httpSrv,
 		executor:     exec,
+		closed:       make(chan struct{}),
 	}
 
 	serveCtx, cancelServe := context.WithCancel(t.Context())
@@ -302,10 +303,10 @@ func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
 	// Simulate long TTFT exceeding artifactFlushInterval before first token arrives.
 	time.Sleep(artifactFlushInterval + 25*time.Millisecond)
 
-	if !sink.writeText("hello ", true) {
+	if !sink.writeText("hello ") {
 		t.Fatal("writeText 1 returned false")
 	}
-	if !sink.writeText("world", true) {
+	if !sink.writeText("world") {
 		t.Fatal("writeText 2 returned false")
 	}
 	if len(emitted) != 0 {
@@ -369,9 +370,9 @@ func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
 		},
 	}
 
-	sink.writeText(`{"answer":42}`, true)
+	sink.writeText(`{"answer":42}`)
 	sink.onToolCalls()
-	sink.writeText("  \n\t ", true)
+	sink.writeText("  \n\t ")
 	sink.onToolCalls()
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
@@ -428,8 +429,8 @@ func TestCappedReferencedTasksLoaderDoesNotMutateMessage(t *testing.T) {
 	origRefs := slices.Clone(refs)
 
 	loader := &cappedReferencedTasksLoader{
-		loader: &a2asrv.ReferencedTasksLoader{Store: store},
-		limit:  maxReferenceTasks,
+		store: store,
+		limit: maxReferenceTasks,
 	}
 	execCtx := &a2asrv.ExecutorContext{
 		Message: &a2a.Message{
@@ -466,5 +467,93 @@ func TestExecutorShutdownBeforeSubmitYieldsError(t *testing.T) {
 	}
 	if gotEvent != nil || !errors.Is(gotErr, errServerShuttingDown) {
 		t.Fatalf("Execute after shutdown = (%v, %v), want (nil, errServerShuttingDown)", gotEvent, gotErr)
+	}
+}
+
+func TestServeAndCloseDoNotDeadlock(t *testing.T) {
+	newMinimalServer := func(t *testing.T) *Server {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		return &Server{
+			httpListener: ln,
+			httpServer:   &http.Server{Handler: http.NewServeMux()},
+			closed:       make(chan struct{}),
+		}
+	}
+
+	t.Run("close before serve", func(t *testing.T) {
+		srv := newMinimalServer(t)
+		if err := srv.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(t.Context()) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Serve: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve deadlocked when Close was called before Serve")
+		}
+	})
+
+	t.Run("close during serve", func(t *testing.T) {
+		srv := newMinimalServer(t)
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(t.Context()) }()
+		time.Sleep(20 * time.Millisecond)
+		if err := srv.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Serve: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve deadlocked when Close was called during Serve")
+		}
+	})
+}
+
+func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
+	for _, mediaType := range []string{defaultOutputMimeType, jsonOutputMimeType} {
+		t.Run(mediaType, func(t *testing.T) {
+			inputReq := &inputRequest{}
+			inputReq.set("Need confirmation", nil)
+
+			ch := make(chan models.Event, 2)
+			ch <- &models.OutputText{Text: `{"ignored": true}`}
+			ch <- &models.OutputText{Text: "more ignored text"}
+			close(ch)
+
+			var artifacts []*a2a.TaskArtifactUpdateEvent
+			sink := &artifactSink{
+				execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"},
+				outputMediaType: mediaType,
+				yield: func(ev a2a.Event, _ error) bool {
+					if aev, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok {
+						artifacts = append(artifacts, aev)
+					}
+					return true
+				},
+			}
+
+			lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
+			if lastErr != "" || stopped {
+				t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
+			}
+			if len(artifacts) != 0 || sink.artifactID != "" {
+				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(artifacts), sink.artifactID)
+			}
+			if sink.pendingBuf.Len() != 0 || sink.fullText.Len() != 0 {
+				t.Fatalf("expected zero buffered text after inputReq, got pendingBuf=%d fullText=%d",
+					sink.pendingBuf.Len(), sink.fullText.Len())
+			}
+		})
 	}
 }

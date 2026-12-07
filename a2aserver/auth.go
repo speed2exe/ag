@@ -83,15 +83,8 @@ type authInterceptor struct {
 	cfg authConfig
 }
 
-func newAuthInterceptor(cfg authConfig) *authInterceptor {
-	return &authInterceptor{cfg: cfg}
-}
-
 // Before implements a2asrv.CallInterceptor.
 func (a *authInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
-	if !a.cfg.enabled() {
-		return ctx, nil, nil
-	}
 	if callCtx == nil || callCtx.ServiceParams() == nil {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}

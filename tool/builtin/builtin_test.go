@@ -89,6 +89,7 @@ func TestLuaCaptureErrors(t *testing.T) {
 		{name: "cyclic table", script: "local t = {}; t.self = t; return t", want: errLuaCyclicTable},
 		{name: "non-finite number", script: "return 0/0", want: errLuaNonFinite},
 		{name: "invalid key", script: "return {[true] = 1}", want: errLuaInvalidKey},
+		{name: "too many return values", script: "local t = {}; for i = 1, 100001 do t[i] = 1 end; return table.unpack(t)", want: errLuaResultTooLarge},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -555,5 +556,76 @@ func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 	}
 	if observedCtxID != "" {
 		t.Fatalf("observer ctxID = %q, want empty", observedCtxID)
+	}
+}
+
+func TestCollectSubagentOutputDrainsBeforeOnDoneOnPanic(t *testing.T) {
+	ch := make(chan models.Event)
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		ch <- &models.OutputText{Text: "first"}
+		ch <- &models.OutputText{Text: "second"}
+		ch <- &models.OutputText{Text: "third"}
+		close(ch)
+	}()
+
+	drainedBeforeOnDone := false
+	onDoneCalled := false
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = collectSubagentOutput(t.Context(), &SubagentTurn{Events: ch}, func() (func(models.Event), func(string)) {
+			return func(models.Event) {
+					panic("observer boom")
+				}, func(string) {
+					onDoneCalled = true
+					// Channel must already be closed/drained before onDone executes.
+					select {
+					case _, ok := <-ch:
+						drainedBeforeOnDone = !ok
+					default:
+						drainedBeforeOnDone = false
+					}
+				}
+		})
+	}()
+
+	<-producerDone
+	if recovered != "observer boom" {
+		t.Fatalf("recovered = %v, want %q", recovered, "observer boom")
+	}
+	if !onDoneCalled {
+		t.Fatal("expected onDone to be called on panic")
+	}
+	if !drainedBeforeOnDone {
+		t.Fatal("expected turn.Events to be completely drained before onDone ran")
+	}
+}
+
+func TestLuaCoroutineWithUncancellableContext(t *testing.T) {
+	luaTool := Lua()
+	args, _ := json.Marshal(models.LuaInput{
+		Name: "coro_bg.lua",
+		Script: `
+			local co = coroutine.create(function()
+				local sum = 0
+				for i = 1, 20000 do sum = sum + i end
+				return sum
+			end)
+			local ok, res = coroutine.resume(co)
+			return ok and res or -1
+		`,
+	})
+	raw, err := luaTool.Call(context.Background(), args)
+	if err != nil {
+		t.Fatalf("lua coroutine with context.Background() failed: %v", err)
+	}
+	var out models.LuaOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Result != float64(200010000) {
+		t.Fatalf("Result = %#v, want 200010000", out.Result)
 	}
 }

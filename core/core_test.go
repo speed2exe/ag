@@ -726,3 +726,154 @@ func TestExecuteToolCallRecoversPanic(t *testing.T) {
 		t.Fatalf("executeToolCall = %q, want panic error message", got)
 	}
 }
+
+type funcModel func(ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) <-chan models.Event
+
+func (f funcModel) GenerateStream(ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) <-chan models.Event {
+	return f(ctx, instructions, tools, messages)
+}
+
+func TestRunModelStepCanceledStreamDiscardsPartial(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	events := make(chan models.Event)
+	emitted := make(chan struct{})
+	go func() {
+		<-events
+		cancel()
+		close(emitted)
+	}()
+
+	model := funcModel(func(callCtx context.Context, _ []string, _ []*tool.Tool, _ []models.Message) <-chan models.Event {
+		ch := make(chan models.Event)
+		go func() {
+			defer close(ch)
+			ch <- &models.OutputText{Text: "partial"}
+			<-emitted
+			<-callCtx.Done()
+		}()
+		return ch
+	})
+
+	runner := &turnRunner{
+		agent:  &Agent{Model: model},
+		events: events,
+	}
+	collector, ok := runner.runModelStep(ctx, []models.Message{&models.UserPrompt{Text: "hi"}})
+	if ok {
+		t.Fatalf("runModelStep returned ok=true after cancellation, want false (messages=%+v)", collector.messages)
+	}
+	if len(collector.messages) != 0 {
+		t.Fatalf("expected no finalized messages after cancellation, got %+v", collector.messages)
+	}
+}
+
+func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	store := &memStore{loadErr: errors.New("not found")}
+	model := &fakeModel{events: []models.Event{&models.OutputText{Text: "unexpected"}}}
+	agent := &Agent{Model: model, Store: store}
+
+	// LoadContext error emits LogWarn into the 1-buffered events channel,
+	// causing the subsequent initial Spin emit to block until cancelled.
+	newCtxID, stream := agent.Run(ctx, "missing", "hello")
+	deadline := time.Now().Add(time.Second)
+	for len(stream) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(5 * time.Millisecond)
+	cancel()
+
+	var gotWarn, gotSpin bool
+	for ev := range stream {
+		switch ev.(type) {
+		case *models.Log:
+			gotWarn = true
+		case *models.Spin:
+			gotSpin = true
+		}
+	}
+	if !gotWarn {
+		t.Fatal("expected LogWarn before cancellation")
+	}
+	if gotSpin {
+		t.Fatal("expected initial Spin not to be emitted after cancellation")
+	}
+	if _, saved := store.contexts[newCtxID]; saved {
+		t.Fatalf("unexpectedly persisted context %s on cancellation during initial Spin", newCtxID)
+	}
+	if len(model.calls) != 0 {
+		t.Fatalf("expected 0 model calls, got %d", len(model.calls))
+	}
+}
+
+func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
+	t.Run("maybeCompactMessages outcome", func(t *testing.T) {
+		makeRunner := func() *turnRunner {
+			return &turnRunner{
+				agent: &Agent{
+					Model: &fakeModel{events: []models.Event{&models.OutputErr{Err: "compact failed"}}},
+				},
+				events:     make(chan models.Event, 16),
+				messages:   []models.Message{&models.UserPrompt{Text: "task"}},
+				compactReq: compactRequest{requested: true},
+			}
+		}
+
+		if outcome, ok := makeRunner().maybeCompactMessages(t.Context(), 4, 5); !ok || outcome != compactAutoFailed {
+			t.Fatalf("at threshold: got (%v, %v), want (%v, true)", outcome, ok, compactAutoFailed)
+		}
+		if outcome, ok := makeRunner().maybeCompactMessages(t.Context(), 2, 5); !ok || outcome != compactNotNeeded {
+			t.Fatalf("before threshold: got (%v, %v), want (%v, true)", outcome, ok, compactNotNeeded)
+		}
+	})
+
+	t.Run("runToolLoop backs off reminder instead of looping MUST compact", func(t *testing.T) {
+		noopTool := &tool.Tool{
+			Name: "noop",
+			Call: func(context.Context, []byte) ([]byte, error) { return []byte("ok"), nil },
+		}
+		compactTool := &tool.Tool{
+			Name: models.CompactToolName,
+			Call: func(ctx context.Context, _ []byte) ([]byte, error) {
+				RequestCompact(ctx, "")
+				return []byte("scheduled"), nil
+			},
+		}
+		model := &fakeModel{
+			callEvents: [][]models.Event{
+				// Step 1/3: noop
+				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},
+				// Step 2/3 (MUST compact): calls compact
+				{&models.OutputFnCall{CallId: "c2", Name: models.CompactToolName}},
+				// Manual compaction fails
+				{&models.OutputErr{Err: "compact boom"}},
+				// Step 3/5 (backed off): finishes turn
+				{&models.OutputText{Text: "done"}},
+			},
+		}
+		runner := &turnRunner{
+			agent: &Agent{
+				Model:                   model,
+				Tools:                   []*tool.Tool{noopTool, compactTool},
+				MaxStepsAfterUserPrompt: 3,
+			},
+			events:   make(chan models.Event, 64),
+			messages: []models.Message{&models.UserPrompt{Text: "go"}},
+		}
+		runner.runToolLoop(t.Context())
+
+		if len(model.calls) != 4 {
+			t.Fatalf("expected 4 model calls, got %d", len(model.calls))
+		}
+		lastMsgs := model.calls[3].messages
+		rem, ok := lastMsgs[len(lastMsgs)-1].(*models.SystemReminder)
+		if !ok {
+			t.Fatalf("last call message = %T, want *models.SystemReminder", lastMsgs[len(lastMsgs)-1])
+		}
+		if !strings.Contains(rem.Text, "Agent loop step 3/5") || strings.Contains(rem.Text, "You MUST call") {
+			t.Fatalf("expected backed-off step 3/5 reminder without MUST compact, got %q", rem.Text)
+		}
+	})
+}

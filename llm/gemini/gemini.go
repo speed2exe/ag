@@ -55,8 +55,7 @@ type streamState struct {
 	pendingThoughts   []interactions.Step
 	committedUsage    models.TokenUsage
 	hopUsage          *models.TokenUsage
-	hopCommitted      bool
-	hasUsage          bool
+	hopEnded          bool
 	terminalCompleted bool
 
 	// Buffers per-index function calls until step.stop (or conflicting step /
@@ -81,25 +80,26 @@ func (s *streamState) recordHopUsage(u *interactions.Usage) {
 		return
 	}
 	s.hopUsage = tu
-	s.hasUsage = true
 }
 
-func (s *streamState) commitHopUsage() {
-	if s.hopUsage == nil {
+func (s *streamState) beginHopIfEnded() {
+	if !s.hopEnded {
 		return
 	}
-	s.committedUsage.Add(*s.hopUsage)
-	s.hopUsage = nil
-	s.hopCommitted = true
+	if s.hopUsage != nil {
+		s.committedUsage.Add(*s.hopUsage)
+		s.hopUsage = nil
+	}
+	s.hopEnded = false
 }
 
 func (s *streamState) totalUsage() *models.TokenUsage {
-	if !s.hasUsage {
-		return nil
-	}
 	tot := s.committedUsage
 	if s.hopUsage != nil {
 		tot.Add(*s.hopUsage)
+	}
+	if tot.IsZero() {
+		return nil
 	}
 	return &tot
 }
@@ -137,10 +137,8 @@ func (s *streamState) handleInteractionStatus(status string, u *interactions.Usa
 		if !s.flushAllFnCalls(emit) {
 			return false, nil
 		}
-		if !s.hopCommitted {
-			s.recordHopUsage(u)
-			s.commitHopUsage()
-		}
+		s.recordHopUsage(u)
+		s.hopEnded = true
 		s.terminalCompleted = false
 	case string(interactions.InteractionSseEventInteractionStatusFailed),
 		string(interactions.InteractionSseEventInteractionStatusCancelled),
@@ -227,9 +225,6 @@ func (c *Client) GenerateStream(
 			emitUsage()
 			return errors.New("stream truncated: ended before interaction.completed")
 		}
-		if !state.flushAllFnCalls(emit) {
-			return nil
-		}
 		emitUsage()
 		return nil
 	})
@@ -244,16 +239,18 @@ func (c *Client) handleSSEEvent(
 		return true, nil
 	}
 	switch ev.Data.Type {
+	case interactions.InteractionSSEEventTypeInteractionCreated:
+		state.beginHopIfEnded()
 	case interactions.InteractionSSEEventTypeStepStart:
-		state.hopCommitted = false
+		state.beginHopIfEnded()
 		return c.handleStepStart(ev.GetDataStepStart(), emit, state)
 	case interactions.InteractionSSEEventTypeStepDelta:
-		state.hopCommitted = false
+		state.beginHopIfEnded()
 		if out := translateStepDelta(ev.GetDataStepDelta(), state); out != nil && !emit(out) {
 			return false, nil
 		}
 	case interactions.InteractionSSEEventTypeStepStop:
-		state.hopCommitted = false
+		state.beginHopIfEnded()
 		if stop := ev.GetDataStepStop(); stop != nil {
 			if !state.flushFnCall(stop.Index, emit) {
 				return false, nil
@@ -319,7 +316,7 @@ func (c *Client) handleStepStart(
 		}
 	}
 	fc := start.GetStepFunctionCall()
-	if fc == nil {
+	if fc == nil || fc.ID == "" || fc.Name == "" {
 		return true, nil
 	}
 	if len(state.pendingThoughts) > 0 {

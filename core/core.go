@@ -208,6 +208,10 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 			return
 		}
 
+		if !runner.emit(ctx, &models.Spin{}) {
+			return
+		}
+
 		userPrompt := &models.UserPrompt{Text: prompt}
 		runner.recorded = append(runner.recorded, userPrompt)
 		runner.messages = append(runner.messages, userPrompt)
@@ -215,9 +219,6 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 			defer runner.saveHistory(ctx, newCtxId)
 		}
 
-		if !runner.emit(ctx, &models.Spin{}) {
-			return
-		}
 		runner.runToolLoop(ctx)
 	}()
 
@@ -284,14 +285,13 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		if collector.inputTokens > 0 {
 			lastInputTokens = collector.inputTokens
 		}
-		r.recorded = append(r.recorded, collector.recorded...)
-		r.messages = append(r.messages, collector.model...)
-
-		if collector.hasErr || len(collector.toolCalls.Items) == 0 {
+		r.recorded = append(r.recorded, collector.messages...)
+		if collector.hasErr || len(collector.toolCalls) == 0 {
 			return
 		}
+		r.messages = append(r.messages, collector.messages...)
 
-		for _, toolCall := range collector.toolCalls.Items {
+		for _, toolCall := range collector.toolCalls {
 			if ctx.Err() != nil {
 				return
 			}
@@ -301,7 +301,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			return
 		}
 
-		toolCalls := &collector.toolCalls
+		toolCalls := &models.ToolCalls{Items: collector.toolCalls}
 		if !r.emit(ctx, toolCalls) {
 			return
 		}
@@ -311,23 +311,19 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 }
 
 func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) (stepCollector, bool) {
-	stepCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	var collector stepCollector
 	aborted := false
-	for ev := range r.agent.Model.GenerateStream(stepCtx, r.agent.Instructions, r.agent.Tools, callMessages) {
+	for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
 		if aborted {
 			continue
 		}
 		if !r.emit(ctx, ev) {
 			aborted = true
-			cancel()
 			continue
 		}
 		collector.collect(ev)
 	}
-	if aborted {
+	if aborted || ctx.Err() != nil {
 		return stepCollector{}, false
 	}
 	collector.finalize()

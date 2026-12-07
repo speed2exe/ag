@@ -26,42 +26,37 @@ type Printer struct {
 	mu          sync.Mutex
 	output      *bufio.Writer
 	autoFlush   bool
-	isTTY       bool
 	ttyFD       int
 	flushTimer  *time.Timer
-	indent      int
 	indentStr   string
 	atLineStart bool
 }
 
 // New creates a Printer writing to w.
 func New(w io.Writer) *Printer {
-	isTTY := false
 	ttyFD := -1
 	if f, ok := w.(*os.File); ok {
 		fd := int(f.Fd())
 		if term.IsTerminal(fd) {
-			isTTY = true
 			ttyFD = fd
 		}
 	}
 	return &Printer{
 		output:    bufio.NewWriter(w),
 		autoFlush: w != io.Discard,
-		isTTY:     isTTY,
 		ttyFD:     ttyFD,
 	}
 }
 
 // IsTTY reports whether the Printer's underlying writer is an interactive terminal.
 func (p *Printer) IsTTY() bool {
-	return p.isTTY
+	return p.ttyFD >= 0
 }
 
 // Width returns the terminal width in columns for this Printer's writer, or 0
 // if the writer is not a terminal or its width cannot be determined.
 func (p *Printer) Width() int {
-	if !p.isTTY || p.ttyFD < 0 {
+	if p.ttyFD < 0 {
 		return 0
 	}
 	if w, _, err := term.GetSize(p.ttyFD); err == nil && w > 0 {
@@ -77,18 +72,7 @@ func (p *Printer) scheduleFlushLocked() {
 	p.flushTimer = time.AfterFunc(flushInterval, p.Flush)
 }
 
-// Write implements io.Writer, inserting two spaces per indentation level at
-// the start of each line following a line break (\r\n, \r, or \n) when indented.
-func (p *Printer) Write(data []byte) (int, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	n, err := p.writeStringLocked(string(data))
-	p.scheduleFlushLocked()
-	return n, err
-}
-
-func (p *Printer) writeStringLocked(s string) (int, error) {
-	total := 0
+func (p *Printer) writeStringLocked(s string) error {
 	for len(s) > 0 {
 		idx := strings.IndexAny(s, "\r\n")
 		chunk := s
@@ -96,51 +80,45 @@ func (p *Printer) writeStringLocked(s string) (int, error) {
 			chunk = s[:idx]
 		}
 		if len(chunk) > 0 {
-			if p.atLineStart && p.indent > 0 {
+			if p.atLineStart && p.indentStr != "" {
 				if _, err := p.output.WriteString(p.indentStr); err != nil {
-					return total, err
+					return err
 				}
 			}
 			p.atLineStart = false
-			n, err := p.output.WriteString(chunk)
-			total += n
-			if err != nil {
-				return total, err
+			if _, err := p.output.WriteString(chunk); err != nil {
+				return err
 			}
 		}
 		if idx == -1 {
-			return total, nil
+			return nil
 		}
 		end := idx + 1
 		if s[idx] == '\r' && end < len(s) && s[end] == '\n' {
 			end++
 		}
-		n, err := p.output.WriteString(s[idx:end])
-		total += n
-		if err != nil {
-			return total, err
+		if _, err := p.output.WriteString(s[idx:end]); err != nil {
+			return err
 		}
 		p.atLineStart = true
 		s = s[end:]
 	}
-	return total, nil
+	return nil
 }
 
 // Indent increases the left indentation level by one (2 spaces).
 func (p *Printer) Indent() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.indent++
-	p.indentStr = strings.Repeat("  ", p.indent)
+	p.indentStr += "  "
 }
 
 // UnIndent decreases the left indentation level by one, down to a minimum of 0.
 func (p *Printer) UnIndent() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.indent > 0 {
-		p.indent--
-		p.indentStr = strings.Repeat("  ", p.indent)
+	if len(p.indentStr) >= 2 {
+		p.indentStr = p.indentStr[:len(p.indentStr)-2]
 	}
 }
 
@@ -148,7 +126,6 @@ func (p *Printer) UnIndent() {
 func (p *Printer) ResetIndent() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.indent = 0
 	p.indentStr = ""
 }
 
@@ -203,7 +180,7 @@ func (p *Printer) Print(strs ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, s := range strs {
-		if _, err := p.writeStringLocked(s); err != nil {
+		if err := p.writeStringLocked(s); err != nil {
 			break
 		}
 	}

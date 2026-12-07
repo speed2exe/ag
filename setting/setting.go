@@ -22,14 +22,14 @@ import (
 // StdinIsTerm reports whether standard input is connected to an interactive terminal.
 var StdinIsTerm = term.IsTerminal(int(os.Stdin.Fd()))
 
-// Mode selects which set of CLI flags and defaults to register.
-type Mode int
+// mode selects which set of CLI flags and defaults to register.
+type mode int
 
 const (
-	// ModeCLI registers common flags plus interactive/piped CLI flags.
-	ModeCLI Mode = iota
-	// ModeA2AServer registers common flags plus A2A HTTP/gRPC server flags.
-	ModeA2AServer
+	// modeCLI registers common flags plus interactive/piped CLI flags.
+	modeCLI mode = iota
+	// modeA2AServer registers common flags plus A2A HTTP/gRPC server flags.
+	modeA2AServer
 )
 
 // LlmProvider identifies a supported LLM backend.
@@ -61,7 +61,7 @@ type Settings struct {
 	MaxMessagesBeforeUserPrompt int
 	MaxStepsAfterUserPrompt     int
 
-	// Piped stdin prompt populated in ModeCLI when StdinIsTerm is false.
+	// Piped stdin prompt populated in modeCLI when StdinIsTerm is false.
 	UserInput string
 
 	// LLM provider selection and per-provider credentials/models.
@@ -78,7 +78,7 @@ type Settings struct {
 	GeminiApiKey  string
 	GeminiModel   string
 
-	// A2A server settings (used in ModeA2AServer by cmd/a2a).
+	// A2A server settings (used in modeA2AServer by cmd/a2a).
 	A2aServerAddr              string
 	A2aServerGrpcAddr          string
 	A2aServerPublicURL         string
@@ -142,20 +142,19 @@ func defaultSettings() Settings {
 
 // Init parses CLI flags, environment variables, and (when piped) stdin for CLI mode.
 func Init() (*Settings, error) {
-	return initWithMode(ModeCLI)
+	return initWithMode(modeCLI)
 }
 
 // InitA2AServer parses CLI flags and environment variables for A2A server mode.
 func InitA2AServer() (*Settings, error) {
-	return initWithMode(ModeA2AServer)
+	return initWithMode(modeA2AServer)
 }
 
-func initWithMode(mode Mode) (*Settings, error) {
+func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
-	defs := p.flagDefsForMode(mode)
-	s, err := parseConfigWithDefs(mode, &p, defs, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
+	s, err := parseConfigWithDefs(m, &p, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin)
 	if errors.Is(err, errHelp) {
-		printHelp(os.Stdout, os.Args[0], defs, mode)
+		printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(m), m)
 		os.Exit(0)
 	}
 	return s, err
@@ -164,25 +163,25 @@ func initWithMode(mode Mode) (*Settings, error) {
 // parseConfig resolves Settings from explicit inputs so configuration parsing
 // can be tested deterministically without mutating process globals.
 func parseConfig(
-	mode Mode,
+	m mode,
 	argv []string,
 	lookupEnv func(string) (string, bool),
 	stdinIsTerm bool,
 	stdin io.Reader,
 ) (*Settings, error) {
 	p := defaultSettings()
-	return parseConfigWithDefs(mode, &p, p.flagDefsForMode(mode), argv, lookupEnv, stdinIsTerm, stdin)
+	return parseConfigWithDefs(m, &p, argv, lookupEnv, stdinIsTerm, stdin)
 }
 
 func parseConfigWithDefs(
-	mode Mode,
+	m mode,
 	p *Settings,
-	defs []flagDef,
 	argv []string,
 	lookupEnv func(string) (string, bool),
 	stdinIsTerm bool,
 	stdin io.Reader,
 ) (*Settings, error) {
+	defs := p.flagDefsForMode(m)
 	cliArgs, err := parseCliArgs(argv, defs)
 	if err != nil {
 		if errors.Is(err, errHelp) {
@@ -217,7 +216,7 @@ func parseConfigWithDefs(
 		}
 	}
 
-	if mode == ModeCLI {
+	if m == modeCLI {
 		if p.SessionKey != "" && p.ContextId != "" {
 			return nil, fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 		}
@@ -232,7 +231,7 @@ func parseConfigWithDefs(
 			p.UserInput = string(bs)
 		}
 	}
-	if mode == ModeA2AServer {
+	if m == modeA2AServer {
 		if strings.TrimSpace(p.A2aServerDataDir) == "" {
 			return nil, fmt.Errorf("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
 		}

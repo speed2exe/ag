@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 )
@@ -21,8 +22,11 @@ type Skills struct {
 // New loads on-demand and preloaded skills from the configured paths.
 func New(log func(string), skillPaths, preloadSkillPaths []string) *Skills {
 	return &Skills{
-		SkillByFilePath:        loadSkills(log, skillPaths),
-		PreloadSkillByFilePath: preloadSkills(log, preloadSkillPaths),
+		SkillByFilePath: loadFromPaths(log, skillPaths, "loaded", loadSkillFile),
+		PreloadSkillByFilePath: loadFromPaths(log, preloadSkillPaths, "preloaded", func(path string) (string, error) {
+			contents, err := os.ReadFile(path)
+			return string(contents), err
+		}),
 	}
 }
 

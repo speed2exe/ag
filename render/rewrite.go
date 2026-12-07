@@ -21,14 +21,23 @@ func clearLines(count int) string {
 func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 	lines := 0
 	col := initialCol
+	normalize := func() {
+		if termWidth > 0 && col > termWidth {
+			lines += (col - 1) / termWidth
+			col = ((col - 1) % termWidth) + 1
+		}
+	}
+	normalize()
 	for _, r := range xansi.Strip(text) {
 		switch r {
 		case '\n':
 			lines++
 			col = leftOffset
+			normalize()
 			continue
 		case '\r':
 			col = leftOffset
+			normalize()
 			continue
 		case '\t':
 			nextStop := ((col / 8) + 1) * 8

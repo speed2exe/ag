@@ -178,10 +178,6 @@ func (e *agentExecutor) executeTurn(
 		tr.taskSubmitted = true
 	}
 
-	if tr.aborted() {
-		return
-	}
-
 	// Serialize turns per context before transitioning from submitted to working.
 	contextKey := scopedContextKey(ctx, execCtx.ContextID)
 	unlock, err := e.ctxLocks.lock(runCtx, contextKey)
@@ -199,7 +195,6 @@ func (e *agentExecutor) executeTurn(
 	}
 
 	streamCtx, cancelStream := context.WithCancel(runCtx)
-	defer cancelStream()
 
 	inputReq := &inputRequest{}
 	genCtx := withInputRequest(streamCtx, inputReq)
@@ -232,9 +227,6 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	if tr.aborted() {
-		return
-	}
 	if e.hasContext == nil || e.hasContext(nextAgCtxID) {
 		if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
 			log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
@@ -257,7 +249,7 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	if tr.aborted() || !sink.finish(false) {
+	if !sink.finish(false) {
 		return
 	}
 	tr.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
@@ -270,11 +262,7 @@ func consumeEventStream(
 	sink *artifactSink,
 	inputReq *inputRequest,
 ) (lastErr string, safeClientErr bool, stopped bool) {
-	var abortStream bool
 	defer func() {
-		if !abortStream {
-			return
-		}
 		cancelStream()
 		// Drain synchronously so core.Agent.Run finishes persisting and
 		// exits before the per-context lock is released or shutdown events are yielded.
@@ -287,29 +275,20 @@ func consumeEventStream(
 	for {
 		select {
 		case <-runCtx.Done():
-			abortStream = true
 			return "", false, true
 		case rawEv, ok := <-eventStream:
 			if !ok {
 				return lastErr, false, false
 			}
 			if runCtx.Err() != nil {
-				abortStream = true
 				return "", false, true
 			}
 			switch ev := rawEv.(type) {
 			case *models.Log:
 				switch ev.Kind {
-				case models.LogSummaryStart:
-					inSummary = true
+				case models.LogSummaryStart, models.LogSummaryEnd:
+					inSummary = ev.Kind == models.LogSummaryStart
 					if !sink.heartbeat() {
-						abortStream = true
-						return "", false, true
-					}
-				case models.LogSummaryEnd:
-					inSummary = false
-					if !sink.heartbeat() {
-						abortStream = true
 						return "", false, true
 					}
 				}
@@ -317,14 +296,12 @@ func consumeEventStream(
 				if inSummary || ev.Text == "" {
 					continue
 				}
-				allowFlush := true
 				if inputReq != nil && sink.artifactID == "" {
 					if requested, _, _ := inputReq.get(); requested {
-						allowFlush = false
+						continue
 					}
 				}
-				if !sink.writeText(ev.Text, allowFlush) {
-					abortStream = true
+				if !sink.writeText(ev.Text) {
 					if sink.err != nil {
 						return sink.err.Error(), true, false
 					}
@@ -336,7 +313,6 @@ func consumeEventStream(
 				// Emit a lightweight working heartbeat (nil message avoids polluting
 				// task.History) to keep long tool loops alive under inactivity timeouts.
 				if !sink.heartbeat() {
-					abortStream = true
 					return "", false, true
 				}
 			case *models.OutputErr:

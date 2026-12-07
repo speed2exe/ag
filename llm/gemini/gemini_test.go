@@ -541,3 +541,128 @@ func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T
 		t.Fatalf("got usage %+v, want in=150 cached=20 out=40 reasoning=5", got)
 	}
 }
+
+func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T) {
+	c := &Client{}
+	state := newStreamState()
+	var events []models.Event
+	emit := func(ev models.Event) bool {
+		events = append(events, ev)
+		return true
+	}
+
+	stream := []*interactions.InteractionSSEStreamEvent{
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 0,
+			Step:  interactions.NewStep(interactions.ThoughtStep{Signature: new("sig-keep")}),
+		})),
+		// Missing ID.
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 1,
+			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "", Name: "bash"}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepDelta{
+			Index: 1,
+			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`{"ignored":1}`)}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 1})),
+		// Missing Name.
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 2,
+			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "bad", Name: ""}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 2})),
+		// Valid call should inherit preserved pendingThoughts.
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 3,
+			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "c1", Name: "bash", Arguments: map[string]any{"cmd": "ls"}}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 3})),
+	}
+
+	for i, ev := range stream {
+		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
+			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events (%#v), want 2", len(events), events)
+	}
+	if fc := events[0].(*models.OutputFnCall); fc.CallId != "c1" || fc.Name != "bash" {
+		t.Fatalf("events[0] = %+v, want c1/bash", fc)
+	}
+	if args := events[1].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
+		t.Fatalf("events[1] = %+v", args)
+	}
+	if _, ok := c.thoughts.Get(""); ok {
+		t.Fatal("unexpected thought cached under empty call ID")
+	}
+	if _, ok := c.thoughts.Get("bad"); ok {
+		t.Fatal("unexpected thought cached under nameless call ID")
+	}
+	if cached, ok := c.thoughts.Get("c1"); !ok || len(cached) != 1 {
+		t.Fatalf("expected preserved thought cached under c1, got ok=%v len=%d", ok, len(cached))
+	}
+}
+
+func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
+	c := &Client{}
+	state := newStreamState()
+	emit := func(models.Event) bool { return true }
+
+	if got := state.totalUsage(); got != nil {
+		t.Fatalf("initial totalUsage = %+v, want nil", got)
+	}
+
+	stream := []*interactions.InteractionSSEStreamEvent{
+		// Hop 1: status_update reports partial usage, then completed updates it (latest wins).
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.StepStart{
+			Index: 0,
+			Step:  interactions.NewStep(interactions.ModelOutputStep{Content: textContent("hop1")}),
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionStatusUpdate{
+			InteractionID: "int_1",
+			Status:        interactions.InteractionStatusUpdateStatusRequiresContinuation,
+			Usage:         &interactions.Usage{TotalInputTokens: new(10), TotalOutputTokens: new(2)},
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCompletedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{
+				ID:     "int_1",
+				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
+				Usage:  &interactions.Usage{TotalInputTokens: new(100), TotalOutputTokens: new(20)},
+			},
+		})),
+		// Hop 2: no step.* events, delimited by interaction.created -> requires_continuation.
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCreatedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{ID: "int_2"},
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCompletedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{
+				ID:     "int_2",
+				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
+				Usage:  &interactions.Usage{TotalInputTokens: new(60), TotalOutputTokens: new(15)},
+			},
+		})),
+		// Hop 3: terminal completed hop.
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCreatedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{ID: "int_3"},
+		})),
+		sseEvent(interactions.NewInteractionSSEEvent(interactions.InteractionCompletedEvent{
+			Interaction: interactions.InteractionSseEventInteraction{
+				ID:     "int_3",
+				Status: interactions.InteractionSseEventInteractionStatusCompleted,
+				Usage:  &interactions.Usage{TotalInputTokens: new(40), TotalOutputTokens: new(5)},
+			},
+		})),
+	}
+
+	for i, ev := range stream {
+		if ok, err := c.handleSSEEvent(ev, emit, state); !ok || err != nil {
+			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	got := state.totalUsage()
+	if got == nil || got.InputTokens != 200 || got.OutputTokens != 40 {
+		t.Fatalf("got usage %+v, want Input=200 Output=40", got)
+	}
+}

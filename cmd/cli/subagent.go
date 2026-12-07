@@ -32,19 +32,24 @@ func newSubagentObserver(p *printer.Printer, rootEP *render.EventPrinter) *subag
 	}
 }
 
+func (o *subagentObserver) resetSubagentsLocked() {
+	if len(o.stack) <= 1 {
+		return
+	}
+	for _, ep := range o.stack[1:] {
+		ep.FinishCurrentOutput()
+	}
+	o.stack = []*render.EventPrinter{o.rootEP}
+	o.p.ResetIndent()
+}
+
 func (o *subagentObserver) beginTurn() func() {
 	ts := &turnState{active: true}
 	o.mu.Lock()
 	if o.curTurn != nil {
 		o.curTurn.active = false
 	}
-	if len(o.stack) > 1 {
-		for _, ep := range o.stack[1:] {
-			ep.FinishCurrentOutput()
-		}
-		o.stack = []*render.EventPrinter{o.rootEP}
-		o.p.ResetIndent()
-	}
+	o.resetSubagentsLocked()
 	o.curTurn = ts
 	o.mu.Unlock()
 
@@ -53,11 +58,7 @@ func (o *subagentObserver) beginTurn() func() {
 		ts.active = false
 		if o.curTurn == ts {
 			o.curTurn = nil
-			for _, ep := range o.stack[1:] {
-				ep.FinishCurrentOutput()
-			}
-			o.stack = []*render.EventPrinter{o.rootEP}
-			o.p.ResetIndent()
+			o.resetSubagentsLocked()
 		}
 		o.mu.Unlock()
 	}

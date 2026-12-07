@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
 )
 
 func TestFilterSafeInterfaces(t *testing.T) {
@@ -134,6 +135,74 @@ func TestFilterSafeInterfaces(t *testing.T) {
 			t.Fatal("expected error when all interfaces are rejected, got nil")
 		}
 	})
+
+	t.Run("rejects grpc/grpcs schemes for non-gRPC bindings while allowing http/https for gRPC", func(t *testing.T) {
+		card := &a2acore.AgentCard{
+			SupportedInterfaces: []*a2acore.AgentInterface{
+				{URL: "grpc://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
+				{URL: "grpcs://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolHTTPJSON},
+				{URL: "grpc://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
+				{URL: "grpcs://agent.example.com:50052", ProtocolBinding: a2acore.TransportProtocolGRPC},
+				{URL: "http://agent.example.com:50053", ProtocolBinding: a2acore.TransportProtocolGRPC},
+				{URL: "https://agent.example.com:50054", ProtocolBinding: a2acore.TransportProtocolGRPC},
+			},
+		}
+		if err := filterSafeInterfaces("http://agent.example.com", card); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(card.SupportedInterfaces) != 4 {
+			t.Fatalf("got %d interfaces (%+v), want 4 gRPC interfaces", len(card.SupportedInterfaces), card.SupportedInterfaces)
+		}
+		for _, iface := range card.SupportedInterfaces {
+			if iface.ProtocolBinding != a2acore.TransportProtocolGRPC {
+				t.Fatalf("unexpected non-gRPC interface kept: %+v", iface)
+			}
+		}
+	})
+}
+
+func TestResolveClient(t *testing.T) {
+	c1 := new(a2aclient.Client)
+	c2 := new(a2aclient.Client)
+	clients := &Clients{
+		agents: []*agent{
+			{
+				URL: "https://one.example.com/",
+				Card: &a2acore.AgentCard{
+					Name: " Alpha ",
+					SupportedInterfaces: []*a2acore.AgentInterface{
+						{URL: "https://one.example.com/rpc/"},
+					},
+				},
+				client: c1,
+			},
+			{
+				URL:    "https://two.example.com",
+				Card:   &a2acore.AgentCard{Name: "Beta"},
+				client: c2,
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		target string
+		want   *a2aclient.Client
+	}{
+		{"https://one.example.com", c1},
+		{" https://one.example.com/rpc ", c1},
+		{"Alpha", c1},
+		{"Beta", c2},
+	} {
+		got, err := clients.resolveClient(tc.target)
+		if err != nil || got != tc.want {
+			t.Fatalf("resolveClient(%q) = (%p, %v), want (%p, nil)", tc.target, got, err, tc.want)
+		}
+	}
+
+	clients.agents[1].Card.Name = "Alpha"
+	if _, err := clients.resolveClient("Alpha"); err == nil {
+		t.Fatal("expected ambiguity error for duplicate agent name, got nil")
+	}
 }
 
 func TestSafeRedirectPolicy(t *testing.T) {

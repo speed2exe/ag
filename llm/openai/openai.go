@@ -56,14 +56,7 @@ type fnCallTracker struct {
 	order []*pendingFnCall
 }
 
-func newFnCallTracker() *fnCallTracker {
-	return &fnCallTracker{
-		byID:  make(map[string]*pendingFnCall),
-		byIdx: make(map[int64]*pendingFnCall),
-	}
-}
-
-func (t *fnCallTracker) lookup(itemID string, outputIndex int64) *pendingFnCall {
+func (t *fnCallTracker) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
 	if itemID != "" {
 		if call, ok := t.byID[itemID]; ok {
 			return call
@@ -77,13 +70,6 @@ func (t *fnCallTracker) lookup(itemID string, outputIndex int64) *pendingFnCall 
 			}
 			return call
 		}
-	}
-	return nil
-}
-
-func (t *fnCallTracker) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
-	if call := t.lookup(itemID, outputIndex); call != nil {
-		return call
 	}
 	call := &pendingFnCall{itemID: itemID}
 	if itemID != "" {
@@ -105,15 +91,20 @@ func emitPendingFnCall(call *pendingFnCall, fallbackArgs string, emit func(model
 type streamState struct {
 	refusal   strings.Builder
 	completed bool
-	tracker   *fnCallTracker
+	fnCallTracker
 }
 
 func newStreamState() *streamState {
-	return &streamState{tracker: newFnCallTracker()}
+	return &streamState{
+		fnCallTracker: fnCallTracker{
+			byID:  make(map[string]*pendingFnCall),
+			byIdx: make(map[int64]*pendingFnCall),
+		},
+	}
 }
 
 func (s *streamState) flushAllFnCalls(emit func(models.Event) bool) bool {
-	for _, call := range s.tracker.order {
+	for _, call := range s.order {
 		if !emitPendingFnCall(call, "", emit) {
 			return false
 		}
@@ -139,28 +130,28 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 		}
 	case "response.output_item.added":
 		if ev.Item.Type == "function_call" {
-			call := s.tracker.getOrCreate(ev.Item.ID, ev.OutputIndex)
+			call := s.getOrCreate(ev.Item.ID, ev.OutputIndex)
 			call.callID = cmp.Or(call.callID, ev.Item.CallID)
 			call.name = cmp.Or(call.name, ev.Item.Name)
 			call.addedArgs = cmp.Or(call.addedArgs, ev.Item.Arguments)
 		}
 	case "response.function_call_arguments.delta":
 		if ev.Delta.OfString != "" {
-			call := s.tracker.getOrCreate(ev.ItemID, ev.OutputIndex)
+			call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
 			call.deltaArgs.WriteString(ev.Delta.OfString)
 		}
 	case "response.function_call_arguments.done":
-		call := s.tracker.getOrCreate(ev.ItemID, ev.OutputIndex)
+		call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
 		if call.callID != "" && call.name != "" {
 			if !emitPendingFnCall(call, ev.Arguments, emit) {
 				return false, nil
 			}
 		} else {
-			call.addedArgs = cmp.Or(call.addedArgs, ev.Arguments)
+			call.addedArgs = cmp.Or(ev.Arguments, call.addedArgs)
 		}
 	case "response.output_item.done":
 		if ev.Item.Type == "function_call" {
-			call := s.tracker.getOrCreate(ev.Item.ID, ev.OutputIndex)
+			call := s.getOrCreate(ev.Item.ID, ev.OutputIndex)
 			call.callID = cmp.Or(call.callID, ev.Item.CallID)
 			call.name = cmp.Or(call.name, ev.Item.Name)
 			if !emitPendingFnCall(call, ev.Item.Arguments, emit) {

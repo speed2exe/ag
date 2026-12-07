@@ -53,6 +53,7 @@ type Server struct {
 	executor     *agentExecutor
 
 	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 // New initializes persistent stores, binds network listeners, constructs the
@@ -118,7 +119,7 @@ func New(rt *app.Runtime) (*Server, error) {
 	}
 	executor := newAgentExecutor(agent, contextMap, effectiveCard.DefaultOutputModes, hasContext)
 
-	reqHandler, err := buildRequestHandler(s, executor, publicCard, extendedCard, authCfg, taskStore, pushStore)
+	reqHandler, err := buildRequestHandler(s, executor, effectiveCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +160,7 @@ func New(rt *app.Runtime) (*Server, error) {
 		grpcListener: grpcLn,
 		grpcServer:   grpcSrv,
 		executor:     executor,
+		closed:       make(chan struct{}),
 	}, nil
 }
 
@@ -221,13 +223,13 @@ func defaultGRPCURL(listenAddr string) string {
 func buildRequestHandler(
 	s *setting.Settings,
 	executor *agentExecutor,
-	publicCard *a2a.AgentCard,
+	effectiveCard *a2a.AgentCard,
 	extendedCard *a2a.AgentCard,
 	authCfg authConfig,
 	taskStore *fileTaskStore,
 	pushStore *filePushConfigStore,
 ) (a2asrv.RequestHandler, error) {
-	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(cmp.Or(extendedCard, publicCard))
+	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(effectiveCard)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
 	}
@@ -236,7 +238,7 @@ func buildRequestHandler(
 		a2asrv.NewErrorSanitizer(),
 	}
 	if authCfg.enabled() {
-		interceptors = append(interceptors, newAuthInterceptor(authCfg))
+		interceptors = append(interceptors, &authInterceptor{cfg: authCfg})
 	}
 	interceptors = append(interceptors,
 		cardEnforcer,
@@ -252,8 +254,8 @@ func buildRequestHandler(
 		a2asrv.WithTaskStore(taskStore),
 		a2asrv.WithPushNotifications(pushStore, pushSender),
 		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{
-			loader: &a2asrv.ReferencedTasksLoader{Store: taskStore},
-			limit:  maxReferenceTasks,
+			store: taskStore,
+			limit: maxReferenceTasks,
 		}),
 		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
@@ -366,7 +368,10 @@ func (s *Server) Serve(ctx context.Context) error {
 		})
 	}
 
-	<-serveCtx.Done()
+	select {
+	case <-serveCtx.Done():
+	case <-s.closed:
+	}
 	s.shutdown()
 	wg.Wait()
 	close(errCh)
@@ -386,6 +391,11 @@ func (s *Server) Close() error {
 
 func (s *Server) shutdown() {
 	s.closeOnce.Do(func() {
+		defer func() {
+			if s.closed != nil {
+				close(s.closed)
+			}
+		}()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 

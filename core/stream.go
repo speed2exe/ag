@@ -8,19 +8,17 @@ import (
 )
 
 // stepCollector coalesces streaming events from a single model step into:
-//   - AgentResponse and AgentReasoning messages (for both model context and recorded history),
-//   - interleaved OutputErr events (for recorded history),
-//   - a batched models.ToolCalls value, and
+//   - AgentResponse, AgentReasoning, and interleaved OutputErr messages,
+//   - collected tool calls for the step, and
 //   - the latest reported input token count.
 type stepCollector struct {
 	reasoning       strings.Builder
 	text            strings.Builder
-	model           []models.Message
-	recorded        []models.Message
+	messages        []models.Message
 	currentCallId   string
 	currentToolName string
 	currentArgs     strings.Builder
-	toolCalls       models.ToolCalls
+	toolCalls       []*models.ToolCall
 	inputTokens     int
 	hasErr          bool
 }
@@ -46,7 +44,7 @@ func (c *stepCollector) collect(event models.Event) {
 	case *models.OutputErr:
 		c.flushOutput()
 		c.discardToolCall()
-		c.recorded = append(c.recorded, e)
+		c.messages = append(c.messages, e)
 		c.hasErr = true
 	case *models.TokenUsage:
 		if e.InputTokens > 0 {
@@ -69,7 +67,7 @@ func (c *stepCollector) flushText() {
 	if c.text.Len() == 0 {
 		return
 	}
-	c.recordMessage(&models.AgentResponse{Text: c.text.String()})
+	c.messages = append(c.messages, &models.AgentResponse{Text: c.text.String()})
 	c.text.Reset()
 }
 
@@ -77,13 +75,8 @@ func (c *stepCollector) flushReasoning() {
 	if c.reasoning.Len() == 0 {
 		return
 	}
-	c.recordMessage(&models.AgentReasoning{Reasoning: c.reasoning.String()})
+	c.messages = append(c.messages, &models.AgentReasoning{Reasoning: c.reasoning.String()})
 	c.reasoning.Reset()
-}
-
-func (c *stepCollector) recordMessage(msg models.Message) {
-	c.model = append(c.model, msg)
-	c.recorded = append(c.recorded, msg)
 }
 
 func (c *stepCollector) flushToolCall() {
@@ -92,7 +85,7 @@ func (c *stepCollector) flushToolCall() {
 		// take no parameters instead of "{}". Default to an empty JSON object so
 		// downstream JSON decoding does not fail and the call is not dropped.
 		args := cmp.Or(strings.TrimSpace(c.currentArgs.String()), "{}")
-		c.toolCalls.Items = append(c.toolCalls.Items, &models.ToolCall{
+		c.toolCalls = append(c.toolCalls, &models.ToolCall{
 			CallId: c.currentCallId,
 			Name:   c.currentToolName,
 			Args:   args,

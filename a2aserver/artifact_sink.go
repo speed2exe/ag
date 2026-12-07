@@ -45,7 +45,7 @@ func (a *artifactSink) onToolCalls() {
 	}
 }
 
-func (a *artifactSink) writeText(chunk string, allowFlush bool) bool {
+func (a *artifactSink) writeText(chunk string) bool {
 	if chunk == "" {
 		return true
 	}
@@ -59,7 +59,7 @@ func (a *artifactSink) writeText(chunk string, allowFlush bool) bool {
 	}
 	if a.pendingBuf.Len() == 0 {
 		a.lastFlush = time.Now()
-	} else if allowFlush && (a.pendingBuf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval) {
+	} else if a.pendingBuf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval {
 		flushed := a.pendingBuf.String()
 		a.pendingBuf.Reset()
 		a.lastFlush = time.Now()

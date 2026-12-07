@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,30 +25,9 @@ import (
 var errInvalidAgentCard = errors.New("agent card has no supported interfaces")
 
 type agent struct {
-	URL         string             `json:"url"`
-	Card        *a2acore.AgentCard `json:"agent_card"`
-	client      *a2aclient.Client
-	primaryKey  string
-	urlKeys     []string
-	trimmedName string
-}
-
-func newAgent(rawURL string, card *a2acore.AgentCard, client *a2aclient.Client) *agent {
-	primaryKey := strings.TrimRight(rawURL, "/")
-	urlKeys := make([]string, 0, len(card.SupportedInterfaces))
-	for _, iface := range card.SupportedInterfaces {
-		if iface != nil && iface.URL != "" {
-			urlKeys = append(urlKeys, strings.TrimRight(iface.URL, "/"))
-		}
-	}
-	return &agent{
-		URL:         rawURL,
-		Card:        card,
-		client:      client,
-		primaryKey:  primaryKey,
-		urlKeys:     urlKeys,
-		trimmedName: strings.TrimSpace(card.Name),
-	}
+	URL    string             `json:"url"`
+	Card   *a2acore.AgentCard `json:"agent_card"`
+	client *a2aclient.Client
 }
 
 // Clients manages a collection of initialized A2A agent clients.
@@ -109,7 +87,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 				logs[i] = fmt.Sprintf("warning: failed to create A2A client for %q (%s): %v; skipping\n", rawURL, card.Name, err)
 				return
 			}
-			results[i] = newAgent(rawURL, card, client)
+			results[i] = &agent{URL: rawURL, Card: card, client: client}
 			logs[i] = fmt.Sprintf("loaded A2A agent %q from %s (%d skills)\n", card.Name, rawURL, len(card.Skills))
 		})
 	}
@@ -166,18 +144,26 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	trimmed := strings.TrimSpace(target)
 	key := strings.TrimRight(trimmed, "/")
 	for _, a := range c.agents {
-		if a.primaryKey == key {
+		if strings.TrimRight(a.URL, "/") == key {
 			return a.client, nil
 		}
 	}
 	for _, a := range c.agents {
-		if slices.Contains(a.urlKeys, key) {
-			return a.client, nil
+		if a.Card == nil {
+			continue
+		}
+		for _, iface := range a.Card.SupportedInterfaces {
+			if iface != nil && iface.URL != "" && strings.TrimRight(iface.URL, "/") == key {
+				return a.client, nil
+			}
 		}
 	}
 	var matched *agent
 	for _, a := range c.agents {
-		if a.trimmedName != "" && a.trimmedName == trimmed {
+		if a.Card == nil {
+			continue
+		}
+		if name := strings.TrimSpace(a.Card.Name); name != "" && name == trimmed {
 			if matched != nil {
 				return nil, fmt.Errorf("A2A agent name %q is ambiguous; specify one of: %s", target, c.summary())
 			}

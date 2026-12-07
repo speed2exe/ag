@@ -137,25 +137,21 @@ func ReadLine(prompt string) (string, error) {
 
 	C.setup_signal_handlers()
 	line := C.readline(promptCStr)
+	if line != nil {
+		defer C.free(unsafe.Pointer(line))
+	}
 	// Restore previous handlers before checking atomic flags so signals arriving
 	// between readline returning and handler restoration are still observed.
 	C.restore_signal_handlers()
 	if C.readline_was_terminated() != 0 {
-		if line != nil {
-			C.free(unsafe.Pointer(line))
-		}
 		return "", io.EOF
 	}
 	if C.readline_was_interrupted() != 0 {
-		if line != nil {
-			C.free(unsafe.Pointer(line))
-		}
 		return "", ErrInterrupt
 	}
 	if line == nil {
 		return "", io.EOF
 	}
-	defer C.free(unsafe.Pointer(line))
 
 	return C.GoString(line), nil
 }

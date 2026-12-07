@@ -76,28 +76,14 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var (
-		ok         bool
-		ownsLog    bool
-		st         *store.Store
-		a2aClients *a2a.Clients
-		mcpClients *mcp.Clients
-	)
+	rt := &Runtime{
+		Settings: settings,
+		logFn:    synchronizedLogger(opts.Log),
+	}
+	ok := false
 	defer func() {
-		if ok {
-			return
-		}
-		if a2aClients != nil {
-			a2aClients.Close()
-		}
-		if mcpClients != nil {
-			mcpClients.Close()
-		}
-		if st != nil {
-			_ = st.Close()
-		}
-		if ownsLog {
-			_ = log.Close()
+		if !ok {
+			rt.Close()
 		}
 	}()
 
@@ -105,48 +91,33 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (*Runti
 		if err := log.Init(settings.LogFilePath); err != nil {
 			return nil, fmt.Errorf("failed to initialize log: %w", err)
 		}
-		ownsLog = true
+		rt.ownsLog = true
 	}
 
 	var err error
-	st, err = store.Open(settings.DBPath)
+	rt.Store, err = store.Open(settings.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize sqlite store: %w", err)
 	}
 
-	model, err := llm.New(settings)
+	rt.Model, err = llm.New(settings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
-	logFn := synchronizedLogger(opts.Log)
-
-	var (
-		skills *skill.Skills
-		initWg sync.WaitGroup
-	)
-	initWg.Go(func() { skills = skill.New(logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
-	initWg.Go(func() { a2aClients = a2a.New(ctx, logFn, settings.A2aUrls) })
-	initWg.Go(func() { mcpClients = mcp.New(ctx, logFn, settings.McpConfPaths) })
+	var initWg sync.WaitGroup
+	initWg.Go(func() { rt.Skills = skill.New(rt.logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
+	initWg.Go(func() { rt.A2aClients = a2a.New(ctx, rt.logFn, settings.A2aUrls) })
+	initWg.Go(func() { rt.McpClients = mcp.New(ctx, rt.logFn, settings.McpConfPaths) })
 	initWg.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	rt := &Runtime{
-		Settings:     settings,
-		Model:        model,
-		Skills:       skills,
-		A2aClients:   a2aClients,
-		McpClients:   mcpClients,
-		Store:        st,
-		Instructions: buildInstructions(logFn, settings.InstructionPath, skills, a2aClients),
-		logFn:        logFn,
-		ownsLog:      ownsLog,
-	}
+	rt.Instructions = buildInstructions(rt.logFn, settings.InstructionPath, rt.Skills, rt.A2aClients)
 	rt.bgWg.Go(func() {
-		removeOldContexts(st, settings.ContextTtl)
+		removeOldContexts(rt.Store, settings.ContextTtl)
 	})
 
 	ok = true

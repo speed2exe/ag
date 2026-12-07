@@ -77,8 +77,8 @@ func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
 func assemblePrompt(execCtx *a2asrv.ExecutorContext, msgText string) (string, error) {
 	var sections []string
 
-	if len(execCtx.RelatedTasks) > 0 {
-		sections = append(sections, formatRelatedTasks(execCtx.RelatedTasks))
+	if rel := formatRelatedTasks(execCtx.RelatedTasks); rel != "" {
+		sections = append(sections, rel)
 	}
 	if msgText != "" {
 		sections = append(sections, msgText)
@@ -188,6 +188,9 @@ const (
 )
 
 func formatRelatedTasks(tasks []*a2a.Task) string {
+	if len(tasks) == 0 {
+		return ""
+	}
 	var sb strings.Builder
 	sb.WriteString("[Referenced Tasks]")
 	seen := make(map[a2a.TaskID]bool, len(tasks))
@@ -211,13 +214,20 @@ func formatRelatedTasks(tasks []*a2a.Task) string {
 			}
 		}
 		for _, art := range t.Artifacts {
-			if art == nil || sb.Len() >= maxRelatedTasksBytes {
+			if art == nil {
 				continue
+			}
+			if sb.Len() >= maxRelatedTasksBytes {
+				sb.WriteString("\n  ... (artifacts truncated)")
+				break
 			}
 			if txt, err := formatMessageParts(art.Parts); err == nil && txt != "" {
 				writeCapped(&sb, fmt.Sprintf("\n  Artifact %s (%s): %s", art.ID, art.Name, txt), maxRelatedTasksBytes)
 			}
 		}
+	}
+	if count == 0 {
+		return ""
 	}
 	return sb.String()
 }

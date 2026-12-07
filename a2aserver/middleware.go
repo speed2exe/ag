@@ -9,6 +9,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/log"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -102,52 +103,43 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	return ctx, nil, nil
 }
 
-// cappedReferencedTasksLoader wraps a2asrv.ReferencedTasksLoader to deduplicate
-// and cap referenced task IDs without mutating execCtx.Message.ReferenceTasks.
+// cappedReferencedTasksLoader implements a2asrv.ExecutorContextInterceptor to
+// deduplicate and load up to limit referenced tasks into execCtx.RelatedTasks
+// without mutating execCtx.Message.ReferenceTasks.
 type cappedReferencedTasksLoader struct {
-	loader *a2asrv.ReferencedTasksLoader
-	limit  int
+	store taskstore.Store
+	limit int
 }
 
 var _ a2asrv.ExecutorContextInterceptor = (*cappedReferencedTasksLoader)(nil)
 
 func (c *cappedReferencedTasksLoader) Intercept(ctx context.Context, execCtx *a2asrv.ExecutorContext) (context.Context, error) {
-	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 {
+	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 || c.store == nil || c.limit <= 0 {
 		return ctx, nil
 	}
-	dedup := dedupReferenceTasks(execCtx.Message.ReferenceTasks, c.limit)
-	if len(dedup) == 0 {
-		return ctx, nil
-	}
-	msgCopy := *execCtx.Message
-	msgCopy.ReferenceTasks = dedup
-	ctxCopy := *execCtx
-	ctxCopy.Message = &msgCopy
-	nextCtx, err := c.loader.Intercept(ctx, &ctxCopy)
-	if err != nil {
-		return nextCtx, err
-	}
-	execCtx.RelatedTasks = ctxCopy.RelatedTasks
-	return nextCtx, nil
-}
-
-func dedupReferenceTasks(ids []a2a.TaskID, limit int) []a2a.TaskID {
-	if len(ids) == 0 || limit <= 0 {
-		return nil
-	}
-	seen := make(map[a2a.TaskID]bool, min(len(ids), limit))
-	dedup := make([]a2a.TaskID, 0, min(len(ids), limit))
-	for _, id := range ids {
+	capHint := min(len(execCtx.Message.ReferenceTasks), c.limit)
+	seen := make(map[a2a.TaskID]bool, capHint)
+	tasks := make([]*a2a.Task, 0, capHint)
+	for _, id := range execCtx.Message.ReferenceTasks {
 		if id == "" || seen[id] {
 			continue
 		}
-		seen[id] = true
-		dedup = append(dedup, id)
-		if len(dedup) >= limit {
+		if len(seen) >= c.limit {
 			break
 		}
+		seen[id] = true
+		stored, err := c.store.Get(ctx, id)
+		if err != nil {
+			continue
+		}
+		if stored != nil && stored.Task != nil {
+			tasks = append(tasks, stored.Task)
+		}
 	}
-	return dedup
+	if len(tasks) > 0 {
+		execCtx.RelatedTasks = tasks
+	}
+	return ctx, nil
 }
 
 func maxBodyBytesMiddleware(limit int64, next http.Handler) http.Handler {

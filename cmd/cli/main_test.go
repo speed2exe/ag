@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/speed2exe/ag/internal/fileutil"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/render"
@@ -170,9 +171,9 @@ func TestSaveSessionConcurrentAndLockSessionFile(t *testing.T) {
 		}
 	}
 
-	sessions, err := loadSessions(sessionPath)
+	sessions, err := fileutil.LoadStringMap(sessionPath)
 	if err != nil {
-		t.Fatalf("loadSessions: %v", err)
+		t.Fatalf("LoadStringMap: %v", err)
 	}
 	if len(sessions) != workers {
 		t.Fatalf("len(sessions) = %d, want %d (sessions=%v)", len(sessions), workers, sessions)
