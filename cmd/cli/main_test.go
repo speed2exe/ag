@@ -70,14 +70,6 @@ func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
 	}
 }
 
-func TestNilFocusTrackerStop(t *testing.T) {
-	var nilTracker *focusTracker
-	focused, typeahead := nilTracker.Stop()
-	if !focused || len(typeahead) != 0 {
-		t.Fatalf("(*focusTracker)(nil).Stop() = (%v, %q), want (true, %q)", focused, typeahead, "")
-	}
-}
-
 func TestSaveSessionConcurrentAndLockSessionFile(t *testing.T) {
 	sessionPath := filepath.Join(t.TempDir(), "sessions.json")
 

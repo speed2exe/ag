@@ -99,7 +99,7 @@ func (s *Settings) cliFlagDefs() []flagDef {
 		intFlag(&s.HistoryMaxCount, "history-max-count",
 			"Maximum number of historical user input to keep"),
 		boolFlag(&s.BellOnDone, "bell-on-done",
-			"Ring the terminal bell when an interactive response finishes while the terminal is unfocused"),
+			"Ring the terminal bell when an interactive response finishes"),
 	}
 }
 

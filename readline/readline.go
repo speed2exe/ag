@@ -9,7 +9,6 @@ package readline
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <signal.h>
@@ -21,61 +20,6 @@ static atomic_int got_sigwinch = 0;
 
 static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
 static struct sigaction old_actions[4];
-
-static unsigned char *typeahead_buf = NULL;
-static size_t typeahead_pos = 0;
-static size_t typeahead_len = 0;
-
-static void clear_typeahead(void) {
-	free(typeahead_buf);
-	typeahead_buf = NULL;
-	typeahead_pos = 0;
-	typeahead_len = 0;
-	rl_input_available_hook = NULL;
-}
-
-static void push_typeahead(const unsigned char *data, size_t n) {
-	size_t unread = typeahead_len - typeahead_pos;
-	if (n == 0 || n > (size_t)-1 - unread) {
-		return;
-	}
-	unsigned char *next = malloc(unread + n);
-	if (next == NULL) {
-		return;
-	}
-	if (unread > 0) {
-		memcpy(next, typeahead_buf + typeahead_pos, unread);
-	}
-	memcpy(next + unread, data, n);
-	free(typeahead_buf);
-	typeahead_buf = next;
-	typeahead_pos = 0;
-	typeahead_len = unread + n;
-}
-
-static int typeahead_input_available(void) {
-	return typeahead_pos < typeahead_len ? 1 : 0;
-}
-
-static int typeahead_getc(FILE *stream) {
-	if (typeahead_pos < typeahead_len) {
-		if (!got_sigint && !got_sigterm) {
-			int c = typeahead_buf[typeahead_pos++];
-			if (typeahead_pos == typeahead_len) {
-				clear_typeahead();
-			}
-			return c;
-		}
-		clear_typeahead();
-	}
-	return rl_getc(stream);
-}
-
-static void init_readline(void) {
-	rl_catch_signals = 0;  // don't install handlers for SIGINT/SIGTERM/SIGQUIT etc.
-	rl_catch_sigwinch = 0; // don't install readline's SIGWINCH handler
-	rl_getc_function = typeahead_getc;
-}
 
 static void native_signal_handler(int signo) {
 	if (signo == SIGINT) {
@@ -122,10 +66,6 @@ static void setup_signal_handlers(void) {
 		sigaction(handled_signals[i], &action, &old_actions[i]);
 	}
 	rl_event_hook = signal_event_hook;
-	// Only install rl_input_available_hook while buffered typeahead exists so
-	// readline falls back to its own select/FIONREAD check on live stdin once
-	// the buffer drains.
-	rl_input_available_hook = (typeahead_pos < typeahead_len) ? typeahead_input_available : NULL;
 }
 
 // Restores previous handlers before reading sticky signal flags so signals
@@ -133,15 +73,10 @@ static void setup_signal_handlers(void) {
 // Returns 2 for SIGTERM/SIGHUP, 1 for SIGINT, or 0 if no signal fired.
 static int restore_signal_handlers(void) {
 	rl_event_hook = NULL;
-	rl_input_available_hook = NULL;
 	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	int sig = got_sigterm ? 2 : (got_sigint ? 1 : 0);
-	if (sig != 0) {
-		clear_typeahead();
-	}
-	return sig;
+	return got_sigterm ? 2 : (got_sigint ? 1 : 0);
 }
 
 */
@@ -163,25 +98,8 @@ var mu sync.Mutex
 // already the terminal. Stop readline from installing its own signal handlers;
 // SIGINT/SIGTERM/SIGHUP are handled by setup_signal_handlers instead.
 func init() {
-	C.init_readline()
-}
-
-// PushInput queues raw terminal input bytes to be consumed by subsequent
-// ReadLine calls before reading live bytes from stdin.
-func PushInput(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	C.push_typeahead((*C.uchar)(unsafe.Pointer(&data[0])), C.size_t(len(data)))
-}
-
-// ClearInput discards any queued input bytes previously added via PushInput.
-func ClearInput() {
-	mu.Lock()
-	defer mu.Unlock()
-	C.clear_typeahead()
+	C.rl_catch_signals = 0  /* don't install handlers for SIGINT/SIGTERM/SIGQUIT etc. */
+	C.rl_catch_sigwinch = 0 /* don't install readline's SIGWINCH handler */
 }
 
 // ReadLine calls GNU readline with the given prompt string. ANSI escape codes

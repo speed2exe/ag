@@ -43,8 +43,7 @@ go build ./... && go vet ./... && go test -race ./...
 
 - `cmd/cli/` — Interactive/piped CLI entrypoint (`main.go`), REPL loop & prompt
   execution (`repl.go`), session persistence (`session.go`, `session_lock*.go`),
-  subagent render coordination (`subagent.go`), and terminal focus tracking
-  (`focus*.go`).
+  and subagent render coordination (`subagent.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
 - `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,

@@ -59,17 +59,11 @@ func (r *cliRunner) processPrompt(
 	ctx context.Context,
 	contextId string,
 	userPrompt string,
-	notifyWhenUnfocused bool,
+	bellOnDone bool,
 ) string {
 	// Cancel only the active turn on Ctrl+C without exiting the REPL.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
-
-	var focus *focusTracker
-	if notifyWhenUnfocused {
-		focus = startFocusTracker(r.printer)
-		defer focus.Stop()
-	}
 
 	eventStream, getCtxId := r.agent.Run(ctx, contextId, userPrompt)
 	for ev := range eventStream {
@@ -77,14 +71,8 @@ func (r *cliRunner) processPrompt(
 	}
 	nextCtxId := getCtxId()
 	r.subObs.finishRoot(nextCtxId)
-	focused, typeahead := focus.Stop()
-	if ctx.Err() != nil {
-		readline.ClearInput()
-	} else {
-		if !focused {
-			r.printer.Print(printer.Bell)
-		}
-		readline.PushInput(typeahead)
+	if ctx.Err() == nil && bellOnDone {
+		r.printer.Print(printer.Bell)
 	}
 	return nextCtxId
 }
