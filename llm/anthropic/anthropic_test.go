@@ -49,8 +49,8 @@ func collectEvents(ch <-chan models.Event) []models.Event {
 
 func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 	msgs := toAnthropicMessages([]models.Message{
+		&models.Summary{Text: "prev summary"},
 		&models.UserPrompt{Text: "hello"},
-		&models.SystemReminder{Text: "step 1"},
 		&models.AgentResponse{Text: "calling tools"},
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c1", Name: "bash", Args: `{"command":"echo 1"}`, Result: "1"},
@@ -58,7 +58,7 @@ func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 		}},
 	}, nil, true)
 
-	// Expect: user(hello + step 1), assistant(text + 2 tool_use), user(2 tool_result).
+	// Expect: user(prev summary + hello), assistant(text + 2 tool_use), user(2 tool_result).
 	if len(msgs) != 3 {
 		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
 	}
@@ -140,16 +140,16 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	}
 }
 
-func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T) {
+func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 	history := []models.Message{
 		&models.UserPrompt{Text: "run bash"},
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c1", Name: "bash", Args: `{"cmd":"ls"}`, Result: "file.go"},
 		}},
-		&models.SystemReminder{Text: "Agent loop step 2/32."},
+		&models.UserPrompt{Text: "continue"},
 	}
 
-	// Without cached thinking block, trailing SystemReminder coalesces into the
+	// Without cached thinking block, trailing user text coalesces into the
 	// tool_result user message; canEnableThinking must still inspect the active
 	// tool-use loop and return false.
 	msgsWithoutThinking := toAnthropicMessages(history, nil, true)
@@ -157,10 +157,10 @@ func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T)
 		t.Fatalf("len(msgs) = %d, want 3", len(msgsWithoutThinking))
 	}
 	if len(msgsWithoutThinking[2].Content) != 2 {
-		t.Fatalf("expected coalesced tool_result + reminder text, got %d blocks", len(msgsWithoutThinking[2].Content))
+		t.Fatalf("expected coalesced tool_result + user text, got %d blocks", len(msgsWithoutThinking[2].Content))
 	}
 	if canEnableThinking(msgsWithoutThinking) {
-		t.Fatal("expected canEnableThinking=false when active tool_use lacks thinking despite trailing SystemReminder")
+		t.Fatal("expected canEnableThinking=false when active tool_use lacks thinking despite trailing user text")
 	}
 
 	// With cached thinking block present, canEnableThinking must return true.
@@ -168,7 +168,7 @@ func TestCanEnableThinkingWithTrailingSystemReminderAfterToolCalls(t *testing.T)
 	tc.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
 	msgsWithThinking := toAnthropicMessages(history, &tc, true)
 	if !canEnableThinking(msgsWithThinking) {
-		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing SystemReminder")
+		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing user text")
 	}
 }
 

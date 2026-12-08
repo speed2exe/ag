@@ -22,7 +22,7 @@ type BashOutput struct {
 
 // AgentInput is the JSON input schema for the agent (subagent) built-in tool.
 type AgentInput struct {
-	ContextId  string   `json:"context_id,omitempty" jsonschema:"Optional context ID to continue an existing conversation (for example, the context_id returned by a previous agent tool call, or the prior context ID from the system reminder which reflects history prior to the current turn and does not include the current user prompt or in-turn tool calls). Omit to start a fresh subagent context."`
+	ContextId  string   `json:"context_id,omitempty" jsonschema:"Optional context ID to continue an existing conversation (for example, the context_id returned by a previous agent tool call). Omit to start a fresh subagent context."`
 	ToolNames  []string `json:"tool_names,omitempty"`
 	SkillPaths []string `json:"skill_paths,omitempty"`
 	Prompts    string   `json:"prompt"`

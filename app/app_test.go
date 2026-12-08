@@ -408,7 +408,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 		}
 	}
 	lastToolResult := func(messages []models.Message) string {
-		if tcs, ok := messages[len(messages)-2].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
+		if tcs, ok := messages[len(messages)-1].(*models.ToolCalls); ok && len(tcs.Items) == 1 {
 			return tcs.Items[0].Result
 		}
 		return ""
@@ -510,7 +510,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 	nestedModel := &stubModel{
 		handler: func(_ []string, _ []*tool.Tool, messages []models.Message) []models.Event {
 			// Child subagent tries to read other-tenant-ctx via its own agent tool.
-			if len(messages) == 2 { // UserPrompt + SystemReminder
+			if len(messages) == 1 { // UserPrompt
 				return callAgentEvents("n1", models.AgentInput{ContextId: "other-tenant-ctx", Prompts: "steal"})
 			}
 			nestedErr = lastToolResult(messages)

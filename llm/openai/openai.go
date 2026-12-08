@@ -228,9 +228,6 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 		User: func(text string) {
 			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleUser))
 		},
-		SystemReminder: func(text string) {
-			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleDeveloper))
-		},
 		Assistant: func(text string) {
 			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleAssistant))
 		},

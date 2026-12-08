@@ -482,8 +482,6 @@ func messageKind(msg models.Message) (string, error) {
 		return "tools", nil
 	case *models.OutputErr:
 		return "error", nil
-	case *models.SystemReminder:
-		return "system_reminder", nil
 	default:
 		return "", fmt.Errorf("unsupported message type: %T", msg)
 	}
@@ -505,8 +503,6 @@ func newMessageForKind(kind string) (models.Message, error) {
 		return &models.ToolCalls{}, nil
 	case "error":
 		return &models.OutputErr{}, nil
-	case "system_reminder":
-		return &models.SystemReminder{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported message kind: %q", kind)
 	}

@@ -8,9 +8,8 @@ import (
 )
 
 // stepCollector coalesces streaming events from a single model step into:
-//   - AgentResponse, AgentReasoning, and interleaved OutputErr messages,
-//   - collected tool calls for the step, and
-//   - the latest reported input token count.
+//   - AgentResponse, AgentReasoning, and interleaved OutputErr messages, and
+//   - collected tool calls for the step.
 type stepCollector struct {
 	reasoning       strings.Builder
 	text            strings.Builder
@@ -19,7 +18,6 @@ type stepCollector struct {
 	currentToolName string
 	currentArgs     strings.Builder
 	toolCalls       []*models.ToolCall
-	inputTokens     int
 	hasErr          bool
 }
 
@@ -47,10 +45,6 @@ func (c *stepCollector) collect(event models.Event) {
 		c.discardToolCall()
 		c.messages = append(c.messages, e)
 		c.hasErr = true
-	case *models.TokenUsage:
-		if e.InputTokens > 0 {
-			c.inputTokens = e.InputTokens
-		}
 	}
 }
 

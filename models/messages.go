@@ -56,12 +56,3 @@ type Summary struct {
 }
 
 func (*Summary) isMessage() {}
-
-// SystemReminder is an ephemeral runtime reminder appended to LLM requests
-// (e.g. current agent loop step status). It is not persisted by core's context
-// recorder.
-type SystemReminder struct {
-	Text string `json:"Text"`
-}
-
-func (*SystemReminder) isMessage() {}

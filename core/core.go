@@ -9,7 +9,6 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -117,7 +116,6 @@ func allowSubagentContextsFromMessages(scope *turnContextScope, messages []model
 type turnRunner struct {
 	agent      *Agent
 	events     chan<- models.Event
-	priorCtxId string
 	ctxScope   turnContextScope
 	messages   []models.Message
 	recorded   []models.Message
@@ -160,7 +158,6 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
 		return
 	}
-	r.priorCtxId = ctxId
 	r.ctxScope.allow(ctxId)
 	allowSubagentContextsFromMessages(&r.ctxScope, messages)
 	r.messages = dropLeadingNonUserMessages(messages)
@@ -230,12 +227,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			toolsByName[t.Name] = t
 		}
 	}
-	_, hasCompactTool := toolsByName[models.CompactToolName]
-
 	maxSteps := r.agent.MaxStepsAfterUserPrompt
 	nextAutoCompactStep := maxSteps
 	step := 0
-	lastInputTokens := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -248,7 +242,6 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			r.recorded = slices.Clone(r.messages)
 			step = 0
 			nextAutoCompactStep = maxSteps
-			lastInputTokens = 0
 		case compactAutoFailed:
 			// Back off auto-compaction by another full step window rather than
 			// retrying a failing summarization call on every subsequent step.
@@ -256,20 +249,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 
 		step++
-		// Append an ephemeral SystemReminder at the tail so the agent knows the
-		// current date/time, prior context ID, context size, and step budget
-		// without mutating the cached prompt prefix or persisted history.
-		callMessages := append(slices.Clip(r.messages), &models.SystemReminder{
-			Text: formatStepReminder(r.priorCtxId, step, nextAutoCompactStep, lastInputTokens, time.Now(), hasCompactTool),
-		})
-
-		collector := r.runModelStep(ctx, callMessages)
+		collector := r.runModelStep(ctx, slices.Clip(r.messages))
 		if collector == nil {
 			return
-		}
-
-		if collector.inputTokens > 0 {
-			lastInputTokens = collector.inputTokens
 		}
 		r.recorded = append(r.recorded, collector.messages...)
 		if collector.hasErr || len(collector.toolCalls) == 0 {
@@ -306,55 +288,6 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 	}
 	collector.finalize()
 	return &collector
-}
-
-// compactReminderThreshold is the remaining-step count at or below which the
-// step reminder starts suggesting an on-demand compact before the forced checkpoint.
-const compactReminderThreshold = 5
-
-const stepReminderTimeLayout = "Mon, 2006-01-02 15:04 MST"
-
-func formatTokenCount(tokens int) string {
-	if tokens >= 1000 {
-		return fmt.Sprintf("%.1fk", float64(tokens)/1000)
-	}
-	return fmt.Sprintf("%d", tokens)
-}
-
-func formatStepReminder(priorCtxId string, step, maxSteps, contextTokens int, now time.Time, hasCompactTool bool) string {
-	parts := make([]string, 0, 4)
-	if !now.IsZero() {
-		parts = append(parts, "Now: "+now.Format(stepReminderTimeLayout))
-	}
-	if priorCtxId != "" {
-		parts = append(parts, "Prior context ID: "+priorCtxId)
-	}
-	if contextTokens > 0 {
-		parts = append(parts, fmt.Sprintf("Context: ~%s tokens", formatTokenCount(contextTokens)))
-	}
-	parts = append(parts, formatStepStatus(step, maxSteps, hasCompactTool))
-	return "<system-reminder>" + strings.Join(parts, " | ") + "</system-reminder>"
-}
-
-func formatStepStatus(step, maxSteps int, hasCompactTool bool) string {
-	if maxSteps <= 0 {
-		return fmt.Sprintf("Agent loop step %d.", step)
-	}
-	if hasCompactTool {
-		switch remaining := maxSteps - step; {
-		case remaining <= 1:
-			return fmt.Sprintf(
-				"Agent loop step %d/%d. You MUST call `compact` right now.",
-				step, maxSteps,
-			)
-		case remaining <= compactReminderThreshold:
-			return fmt.Sprintf(
-				"Agent loop step %d/%d (%d steps remaining after this one before a forced progress checkpoint). Consider calling `compact` to create a progress checkpoint soon.",
-				step, maxSteps, remaining,
-			)
-		}
-	}
-	return fmt.Sprintf("Agent loop step %d/%d.", step, maxSteps)
 }
 
 func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) string {

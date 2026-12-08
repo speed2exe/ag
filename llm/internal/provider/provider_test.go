@@ -89,13 +89,12 @@ func TestParseToolArgsMapAlwaysNonNilAndDropsTruncatedJSON(t *testing.T) {
 }
 
 func TestWalkMessagesDedupAndRoles(t *testing.T) {
-	var users, reminders, assistants []string
+	var users, assistants []string
 	var callBatches [][]*models.ToolCall
 
 	WalkMessages("Test", []models.Message{
 		&models.UserPrompt{Text: "u1"},
 		&models.Summary{Text: "s1"},
-		&models.SystemReminder{Text: "r1"},
 		&models.AgentReasoning{Reasoning: "secret"},
 		&models.AgentResponse{Text: "a1"},
 		&models.OutputErr{Err: "e1"},
@@ -109,17 +108,13 @@ func TestWalkMessagesDedupAndRoles(t *testing.T) {
 			{CallId: "c2", Name: "lua"},
 		}},
 	}, MessageHandler{
-		User:           func(s string) { users = append(users, s) },
-		SystemReminder: func(s string) { reminders = append(reminders, s) },
-		Assistant:      func(s string) { assistants = append(assistants, s) },
-		ToolCalls:      func(items []*models.ToolCall) { callBatches = append(callBatches, items) },
+		User:      func(s string) { users = append(users, s) },
+		Assistant: func(s string) { assistants = append(assistants, s) },
+		ToolCalls: func(items []*models.ToolCall) { callBatches = append(callBatches, items) },
 	})
 
 	if len(users) != 2 || users[0] != "u1" || users[1] != "s1" {
 		t.Fatalf("users = %v, want [u1 s1]", users)
-	}
-	if len(reminders) != 1 || reminders[0] != "r1" {
-		t.Fatalf("reminders = %v, want [r1]", reminders)
 	}
 	if len(assistants) != 2 || assistants[0] != "a1" || assistants[1] != "e1" {
 		t.Fatalf("assistants = %v, want [a1 e1]", assistants)

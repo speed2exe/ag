@@ -39,7 +39,6 @@ func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
 		&models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Args: "{}", Result: "ok"}}},
 		&models.AgentResponse{Text: "hello"},
 		&models.OutputErr{Err: "warn"},
-		&models.SystemReminder{Text: "rem"},
 	}); err != nil {
 		t.Fatalf("SaveContext ctx1: %v", err)
 	}
@@ -54,14 +53,14 @@ func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadContext ctx2: %v", err)
 	}
-	if len(msgs) != 8 {
-		t.Fatalf("len(msgs) = %d, want 8", len(msgs))
+	if len(msgs) != 7 {
+		t.Fatalf("len(msgs) = %d, want 7", len(msgs))
 	}
 	if got, ok := msgs[0].(*models.Summary); !ok || got.Text != "prev summary" {
 		t.Fatalf("msgs[0] = %#v, want Summary(prev summary)", msgs[0])
 	}
-	if got, ok := msgs[7].(*models.UserPrompt); !ok || got.Text != "follow-up" {
-		t.Fatalf("msgs[7] = %#v, want UserPrompt(follow-up)", msgs[7])
+	if got, ok := msgs[6].(*models.UserPrompt); !ok || got.Text != "follow-up" {
+		t.Fatalf("msgs[6] = %#v, want UserPrompt(follow-up)", msgs[6])
 	}
 
 	// Empty context is valid and loads as empty slice.

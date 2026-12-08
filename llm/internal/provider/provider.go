@@ -113,13 +113,11 @@ func NormalizeToolArgsJSON(raw string) string {
 }
 
 // MessageHandler receives normalized conversation messages from WalkMessages.
-// SystemReminder defaults to User when nil. When RequireLeadingUser is true,
-// assistant and tool-call messages preceding the first non-empty user message
-// are skipped.
+// When RequireLeadingUser is true, assistant and tool-call messages preceding
+// the first non-empty user message are skipped.
 type MessageHandler struct {
 	RequireLeadingUser bool
 	User               func(text string)
-	SystemReminder     func(text string)
 	Assistant          func(text string)
 	ToolCalls          func(items []*models.ToolCall)
 }
@@ -149,14 +147,10 @@ func EmitFnCall(callID, name, args string, emit func(models.Event) bool) bool {
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
 	seenCallIds := make(map[string]bool)
 	seenUser := false
-	onReminder := h.SystemReminder
-	if onReminder == nil {
-		onReminder = h.User
-	}
-	emitUser := func(fn func(string), text string) {
+	emitUser := func(text string) {
 		if text != "" {
 			seenUser = true
-			fn(text)
+			h.User(text)
 		}
 	}
 	emitAssistant := func(text string) {
@@ -176,15 +170,11 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			}
 		case *models.Summary:
 			if m != nil {
-				emitUser(h.User, m.Text)
+				emitUser(m.Text)
 			}
 		case *models.UserPrompt:
 			if m != nil {
-				emitUser(h.User, m.Text)
-			}
-		case *models.SystemReminder:
-			if m != nil {
-				emitUser(onReminder, m.Text)
+				emitUser(m.Text)
 			}
 		case *models.AgentReasoning:
 			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
