@@ -76,15 +76,12 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		// keep the most recent user/summary message ahead of the tail rather than wiping
 		// the entire conversation history.
 		tail := r.messages[len(r.messages)-maxMsgs:]
-		trimmed := dropLeadingNonUserMessages(tail)
-		if len(trimmed) == 0 {
-			if idx := lastMessageIndex(r.messages, isUserTurn); idx != -1 {
-				r.messages = slices.Concat(r.messages[idx:idx+1], tail)
-			} else {
-				r.messages = nil
-			}
-		} else {
+		if trimmed := dropLeadingNonUserMessages(tail); len(trimmed) > 0 {
 			r.messages = slices.Clone(trimmed)
+		} else if idx := lastMessageIndex(r.messages, isUserTurn); idx != -1 {
+			r.messages = slices.Concat(r.messages[idx:idx+1], tail)
+		} else {
+			r.messages = nil
 		}
 		r.recorded = slices.Clone(r.messages)
 		return true
@@ -116,28 +113,24 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 		return ok
 	})
 
-	var (
-		action  string
-		summary *models.Summary
-		err     error
-	)
+	action, verb, prompt := "summarize", "summarizing", promptAfterLastUserPrompt
+	startLog := "Summarizing messages after last user prompt to reduce context length..."
 	if requested {
-		action = "compact"
-		prompt := promptCompact
+		action, verb, prompt = "compact", "compacting", promptCompact
+		startLog = "Compacting conversation messages..."
 		if compactInstructions != "" {
 			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 		}
-		summary, err = r.summarizeMessagesWithPrompt(ctx, prompt, "compacting", "Compacting conversation messages...")
+	}
+
+	var (
+		summary *models.Summary
+		err     error
+	)
+	if !requested && lastUserIdx == -1 {
+		err = errors.New("no user prompt found in messages")
 	} else {
-		action = "summarize"
-		if lastUserIdx == -1 {
-			err = errors.New("no user prompt found in messages")
-		} else {
-			summary, err = r.summarizeMessagesWithPrompt(ctx,
-				promptAfterLastUserPrompt,
-				"summarizing",
-				"Summarizing messages after last user prompt to reduce context length...")
-		}
+		summary, err = r.summarizeMessagesWithPrompt(ctx, prompt, verb, startLog)
 	}
 
 	if err != nil {

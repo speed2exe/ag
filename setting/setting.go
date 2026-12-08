@@ -111,22 +111,8 @@ type Settings struct {
 }
 
 func defaultSettings() Settings {
-	var instructionPath, sessionPath, dbPath, a2aDataDir string
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not determine home directory: %v\n", err)
-	} else if homeDir != "" {
-		agDir := filepath.Join(homeDir, ".ag")
-		instructionPath = filepath.Join(agDir, "instruction.md")
-		sessionPath = filepath.Join(agDir, "sessions.json")
-		dbPath = filepath.Join(agDir, "sqlite3.db")
-		a2aDataDir = filepath.Join(agDir, "a2a")
-	}
-	return Settings{
+	s := Settings{
 		LogFilePath:                 "./ag.log",
-		InstructionPath:             instructionPath,
-		SessionPath:                 sessionPath,
-		DBPath:                      dbPath,
 		ContextTtl:                  7 * 24 * time.Hour,
 		HistoryMaxCount:             128,
 		BellOnDone:                  true,
@@ -134,7 +120,6 @@ func defaultSettings() Settings {
 		MaxStepsAfterUserPrompt:     32,
 
 		A2aServerAddr:         ":8080",
-		A2aServerDataDir:      a2aDataDir,
 		A2aServerName:         "ag",
 		A2aServerDescription:  "Autonomous coding and task execution agent powered by ag",
 		A2aServerVersion:      "1.0.0",
@@ -144,6 +129,16 @@ func defaultSettings() Settings {
 		A2aServerCompatV0:     true,
 		A2aServerKeepAlive:    15 * time.Second,
 	}
+	if homeDir, err := os.UserHomeDir(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not determine home directory: %v\n", err)
+	} else if homeDir != "" {
+		agDir := filepath.Join(homeDir, ".ag")
+		s.InstructionPath = filepath.Join(agDir, "instruction.md")
+		s.SessionPath = filepath.Join(agDir, "sessions.json")
+		s.DBPath = filepath.Join(agDir, "sqlite3.db")
+		s.A2aServerDataDir = filepath.Join(agDir, "a2a")
+	}
+	return s
 }
 
 // Init parses CLI flags and environment variables for CLI mode.

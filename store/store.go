@@ -179,11 +179,6 @@ func buildDSN(dbPath string) (string, string, error) {
 	return u.String(), absPath, nil
 }
 
-type encodedMessage struct {
-	kind    string
-	payload string
-}
-
 // SaveContext atomically persists messages under contextId inside a single
 // SQLite transaction. Any validation or encoding error rolls back cleanly.
 func (s *Store) SaveContext(contextId string, messages []models.Message) error {
@@ -253,7 +248,7 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 
 		// Materialize all rows and close the cursor before recursing into parent
 		// contexts so we never hold an open *sql.Rows across nested queries.
-		rawRows, found, err := readContextMessageRows(tx, id)
+		rawMsgs, found, err := readContextMessages(tx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -264,15 +259,8 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 			return nil, fmt.Errorf("context %q: %w", id, ErrContextNotFound)
 		}
 
-		messages := make([]models.Message, 0, len(rawRows))
-		for _, row := range rawRows {
-			msg, err := newMessageForKind(row.kind)
-			if err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal([]byte(row.payload), msg); err != nil {
-				return nil, fmt.Errorf("failed to unmarshal %s message: %w", row.kind, err)
-			}
+		messages := make([]models.Message, 0, len(rawMsgs))
+		for _, msg := range rawMsgs {
 			if ctxMsg, ok := msg.(*models.ContextId); ok {
 				prevCtxMessages, err := load(ctxMsg.Id, depth+1)
 				if err != nil {
@@ -295,7 +283,7 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	return load(contextId, 0)
 }
 
-func readContextMessageRows(tx *sql.Tx, contextId string) ([]encodedMessage, bool, error) {
+func readContextMessages(tx *sql.Tx, contextId string) ([]models.Message, bool, error) {
 	rows, err := tx.Query(
 		`SELECT cm.kind, cm.payload
 		 FROM contexts c
@@ -310,7 +298,7 @@ func readContextMessageRows(tx *sql.Tx, contextId string) ([]encodedMessage, boo
 	}
 	defer func() { _ = rows.Close() }()
 
-	var result []encodedMessage
+	var result []models.Message
 	found := false
 	for rows.Next() {
 		found = true
@@ -318,9 +306,17 @@ func readContextMessageRows(tx *sql.Tx, contextId string) ([]encodedMessage, boo
 		if err := rows.Scan(&kind, &payload); err != nil {
 			return nil, false, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
 		}
-		if kind.Valid {
-			result = append(result, encodedMessage{kind: kind.String, payload: payload.String})
+		if !kind.Valid {
+			continue
 		}
+		msg, err := newMessageForKind(kind.String)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := json.Unmarshal([]byte(payload.String), msg); err != nil {
+			return nil, false, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
+		}
+		result = append(result, msg)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, fmt.Errorf("failed iterating messages for context %q: %w", contextId, err)
@@ -393,13 +389,13 @@ func (s *Store) LoadHistory(maxCount int) ([]string, error) {
 // AddHistory appends prompt to the interactive history table and prunes older
 // rows if maxCount >= 0 so at most maxCount entries remain.
 func (s *Store) AddHistory(prompt string, maxCount int) error {
-	return s.withTx(func(tx *sql.Tx) error {
-		if maxCount == 0 {
-			if _, err := tx.Exec(`DELETE FROM history`); err != nil {
-				return fmt.Errorf("failed to clear history: %w", err)
-			}
-			return nil
+	if maxCount == 0 {
+		if _, err := s.db.Exec(`DELETE FROM history`); err != nil {
+			return fmt.Errorf("failed to clear history: %w", err)
 		}
+		return nil
+	}
+	return s.withTx(func(tx *sql.Tx) error {
 
 		if _, err := tx.Exec(
 			`INSERT INTO history (prompt, created_at) VALUES (?, ?)`,

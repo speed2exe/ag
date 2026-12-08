@@ -74,12 +74,12 @@ func buildAgentCards(
 	}
 
 	if hasExtended {
-		extCopy, err := deepCopyA2A(publicCard)
+		extendedCard, err = deepCopyA2A(publicCard)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to clone public agent card: %w", err)
 		}
 		if s.A2aServerExtendedCardPath != "" {
-			if err := applyCardOverride(extCopy, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
+			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err
 			}
 		} else if len(tools) > 0 {
@@ -88,14 +88,13 @@ func buildAgentCards(
 				toolNames = append(toolNames, t.Name)
 			}
 			slices.Sort(toolNames)
-			extCopy.Skills = append(extCopy.Skills, a2a.AgentSkill{
+			extendedCard.Skills = append(extendedCard.Skills, a2a.AgentSkill{
 				ID:          "agent_tools",
 				Name:        "Agent Tools",
 				Description: "Authenticated tool capabilities available to this agent: " + strings.Join(toolNames, ", "),
 				Tags:        []string{"tools", "authenticated"},
 			})
 		}
-		extendedCard = extCopy
 	}
 
 	return publicCard, extendedCard, nil
@@ -113,7 +112,22 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
 	}
-	mergeCard(dst, override)
+	dst.Name = cmp.Or(override.Name, dst.Name)
+	dst.Description = cmp.Or(override.Description, dst.Description)
+	dst.Version = cmp.Or(override.Version, dst.Version)
+	dst.Provider = cmp.Or(override.Provider, dst.Provider)
+	dst.IconURL = cmp.Or(override.IconURL, dst.IconURL)
+	dst.DocumentationURL = cmp.Or(override.DocumentationURL, dst.DocumentationURL)
+	replaceSlice(&dst.DefaultInputModes, override.DefaultInputModes)
+	replaceSlice(&dst.DefaultOutputModes, override.DefaultOutputModes)
+	replaceSlice(&dst.Skills, override.Skills)
+	replaceSlice(&dst.SupportedInterfaces, override.SupportedInterfaces)
+	if len(override.SecuritySchemes) > 0 {
+		dst.SecuritySchemes = override.SecuritySchemes
+	}
+	replaceSlice(&dst.SecurityRequirements, override.SecurityRequirements)
+	replaceSlice(&dst.Signatures, override.Signatures)
+	replaceSlice(&dst.Capabilities.Extensions, override.Capabilities.Extensions)
 	return nil
 }
 
@@ -139,25 +153,6 @@ func replaceSlice[S ~[]E, E any](dst *S, src S) {
 	if len(src) > 0 {
 		*dst = src
 	}
-}
-
-func mergeCard(dst, src *a2a.AgentCard) {
-	dst.Name = cmp.Or(src.Name, dst.Name)
-	dst.Description = cmp.Or(src.Description, dst.Description)
-	dst.Version = cmp.Or(src.Version, dst.Version)
-	dst.Provider = cmp.Or(src.Provider, dst.Provider)
-	dst.IconURL = cmp.Or(src.IconURL, dst.IconURL)
-	dst.DocumentationURL = cmp.Or(src.DocumentationURL, dst.DocumentationURL)
-	replaceSlice(&dst.DefaultInputModes, src.DefaultInputModes)
-	replaceSlice(&dst.DefaultOutputModes, src.DefaultOutputModes)
-	replaceSlice(&dst.Skills, src.Skills)
-	replaceSlice(&dst.SupportedInterfaces, src.SupportedInterfaces)
-	if len(src.SecuritySchemes) > 0 {
-		dst.SecuritySchemes = src.SecuritySchemes
-	}
-	replaceSlice(&dst.SecurityRequirements, src.SecurityRequirements)
-	replaceSlice(&dst.Signatures, src.Signatures)
-	replaceSlice(&dst.Capabilities.Extensions, src.Capabilities.Extensions)
 }
 
 func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {

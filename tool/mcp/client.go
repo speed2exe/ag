@@ -71,7 +71,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	if log == nil {
 		log = func(string) {}
 	}
-	servers := loadMcpConfig(func(format string, args ...any) { log(fmt.Sprintf(format, args...)) }, configPaths)
+	servers := loadMcpConfig(log, configPaths)
 	serverNames := slices.Sorted(maps.Keys(servers))
 
 	type serverResult struct {
@@ -116,7 +116,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	return &Clients{sessions: sessions, tools: allTools}
 }
 
-func loadMcpConfig(logf func(string, ...any), filePaths []string) map[string]*serverConfig {
+func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfig {
 	merged := make(map[string]*serverConfig)
 	for _, path := range filePaths {
 		var cfg struct {
@@ -127,7 +127,7 @@ func loadMcpConfig(logf func(string, ...any), filePaths []string) map[string]*se
 			err = json.Unmarshal(data, &cfg)
 		}
 		if err != nil {
-			logf("warning: failed to load MCP config %q: %v; skipping\n", path, err)
+			log(fmt.Sprintf("warning: failed to load MCP config %q: %v; skipping\n", path, err))
 			continue
 		}
 		for k, v := range cfg.MCPServers {

@@ -112,21 +112,22 @@ func (e *agentExecutor) executeTurn(
 	}
 	defer func() {
 		cancel(nil)
-		e.unregisterRun(execCtx.TaskID, run)
+		e.mu.Lock()
+		if e.active[execCtx.TaskID] == run {
+			delete(e.active, execCtx.TaskID)
+		}
+		e.mu.Unlock()
 		close(run.done)
 	}()
 
 	var yieldStopped, finished bool
 	taskSubmitted := execCtx.StoredTask != nil
 	emit := func(ev a2a.Event, err error) bool {
-		if yieldStopped {
-			return false
+		if !yieldStopped && yield(ev, err) {
+			return true
 		}
-		if !yield(ev, err) {
-			yieldStopped = true
-			return false
-		}
-		return true
+		yieldStopped = true
+		return false
 	}
 	defer func() {
 		if !finished && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
@@ -290,7 +291,17 @@ func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			yield(nil, a2a.ErrTaskNotFound)
 			return
 		}
-		e.cancelRun(ctx, execCtx.TaskID)
+		e.mu.Lock()
+		run := e.active[execCtx.TaskID]
+		e.mu.Unlock()
+		if run != nil {
+			run.cancel(nil)
+			select {
+			case <-run.done:
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
 	}
 }
@@ -303,29 +314,6 @@ func (e *agentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) bool {
 	}
 	e.active[taskID] = run
 	return true
-}
-
-func (e *agentExecutor) unregisterRun(taskID a2a.TaskID, run *activeRun) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.active[taskID] == run {
-		delete(e.active, taskID)
-	}
-}
-
-func (e *agentExecutor) cancelRun(ctx context.Context, taskID a2a.TaskID) {
-	e.mu.Lock()
-	run := e.active[taskID]
-	e.mu.Unlock()
-	if run == nil {
-		return
-	}
-	run.cancel(nil)
-	select {
-	case <-run.done:
-	case <-ctx.Done():
-	case <-time.After(3 * time.Second):
-	}
 }
 
 // shutdown rejects new executions, cancels all active runs, and waits for them

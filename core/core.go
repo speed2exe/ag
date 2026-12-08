@@ -72,24 +72,6 @@ func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 	return ok
 }
 
-func allowSubagentContextsFromMessages(scope *sync.Map, messages []models.Message) {
-	for _, msg := range messages {
-		tcs, ok := msg.(*models.ToolCalls)
-		if !ok || tcs == nil {
-			continue
-		}
-		for _, tc := range tcs.Items {
-			if tc == nil || tc.Name != models.AgentToolName {
-				continue
-			}
-			var out models.AgentOutput
-			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && out.ContextId != "" {
-				scope.Store(out.ContextId, struct{}{})
-			}
-		}
-	}
-}
-
 // turnRunner holds all mutable state for a single Agent.Run invocation:
 // messages is the active context sent to the LLM, recorded is the delta (or
 // post-compaction snapshot) persisted to ContextStore, and compactReq captures
@@ -142,20 +124,23 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 		return
 	}
 	r.ctxScope.Store(ctxId, struct{}{})
-	allowSubagentContextsFromMessages(&r.ctxScope, messages)
+	for _, msg := range messages {
+		tcs, ok := msg.(*models.ToolCalls)
+		if !ok || tcs == nil {
+			continue
+		}
+		for _, tc := range tcs.Items {
+			if tc == nil || tc.Name != models.AgentToolName {
+				continue
+			}
+			var out models.AgentOutput
+			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && out.ContextId != "" {
+				r.ctxScope.Store(out.ContextId, struct{}{})
+			}
+		}
+	}
 	r.messages = dropLeadingNonUserMessages(messages)
 	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
-}
-
-func (r *turnRunner) saveHistory(ctx context.Context, newCtxId string) bool {
-	if err := r.agent.Store.SaveContext(newCtxId, r.recorded); err != nil {
-		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
-		log.Errorf("%s", msg)
-		r.emitBestEffort(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
-		return false
-	}
-	log.Infof("saved context for id %s", newCtxId)
-	return true
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
@@ -192,10 +177,15 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan mo
 		runner.messages = append(runner.messages, userPrompt)
 		if a.Store != nil {
 			defer func() {
-				if runner.saveHistory(ctx, newCtxId) {
-					saved.Store(true)
-					allowTurnContext(ctx, newCtxId)
+				if err := a.Store.SaveContext(newCtxId, runner.recorded); err != nil {
+					msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
+					log.Errorf("%s", msg)
+					runner.emitBestEffort(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
+					return
 				}
+				log.Infof("saved context for id %s", newCtxId)
+				saved.Store(true)
+				allowTurnContext(ctx, newCtxId)
 			}()
 		}
 

@@ -83,18 +83,12 @@ func newFilePushConfigStore(dir string) (*filePushConfigStore, error) {
 		configs: make(map[a2a.TaskID]map[string]*a2a.PushConfig),
 	}
 	if err := loadJSONDir(dir, func(taskConfigs map[string]*a2a.PushConfig) {
-		var taskID a2a.TaskID
-		for id, cfg := range taskConfigs {
-			if cfg == nil || cfg.TaskID == "" {
-				delete(taskConfigs, id)
-				continue
-			}
-			if taskID == "" {
-				taskID = cfg.TaskID
-			}
-		}
-		if taskID != "" {
-			s.configs[taskID] = taskConfigs
+		maps.DeleteFunc(taskConfigs, func(_ string, cfg *a2a.PushConfig) bool {
+			return cfg == nil || cfg.TaskID == ""
+		})
+		for _, cfg := range taskConfigs {
+			s.configs[cfg.TaskID] = taskConfigs
+			break
 		}
 	}); err != nil {
 		return nil, fmt.Errorf("failed to load push config store %s: %w", dir, err)

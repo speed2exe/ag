@@ -277,17 +277,6 @@ func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamR
 	})
 }
 
-func newToolResultBlock(callID, result string) anthropic.ContentBlockParamUnion {
-	if result == "" {
-		return anthropic.ContentBlockParamUnion{
-			OfToolResult: &anthropic.ToolResultBlockParam{
-				ToolUseID: callID,
-			},
-		}
-	}
-	return anthropic.NewToolResultBlock(callID, result, false)
-}
-
 func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
@@ -331,7 +320,14 @@ func appendToolCalls(res []anthropic.MessageParam, items []*models.ToolCall, tho
 			}
 		}
 		useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
-		resultBlocks = append(resultBlocks, newToolResultBlock(tc.CallId, tc.Result))
+		if tc.Result == "" {
+			// Avoid anthropic.NewToolResultBlock emitting an empty text block.
+			resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
+				OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
+			})
+		} else {
+			resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
+		}
 	}
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
 	return appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)

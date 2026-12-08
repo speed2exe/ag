@@ -103,17 +103,6 @@ static char *ag_lua_error_message(lua_State *state, const char *fallback) {
 	return strdup(message != NULL ? message : fallback);
 }
 
-static int ag_set_io_stream(lua_State *state, const char *name, FILE *file) {
-	lua_getglobal(state, "io");
-	lua_getfield(state, -1, name);
-	luaL_Stream *stream = luaL_testudata(state, -1, LUA_FILEHANDLE);
-	if (stream != NULL) {
-		stream->f = file;
-	}
-	lua_pop(state, 2);
-	return stream != NULL;
-}
-
 static int ag_configure_runtime(lua_State *state) {
 	const char *setup =
 		"local install_hook = ... "
@@ -210,21 +199,26 @@ int ag_lua_run(
 	}
 	*(ag_cancel_flag **)lua_getextraspace(sess->state) = cancel_flag;
 
+	ag_open_safe_libs(sess->state);
+	lua_getglobal(sess->state, "io");
 	for (int i = 0; i < AG_STREAM_COUNT; i++) {
 		sess->streams[i] = tmpfile();
 		if (sess->streams[i] == NULL) {
+			lua_pop(sess->state, 1);
 			*error_message = strdup("failed to create Lua IO buffers");
 			return 1;
 		}
-	}
-
-	ag_open_safe_libs(sess->state);
-	for (int i = 0; i < AG_STREAM_COUNT; i++) {
-		if (!ag_set_io_stream(sess->state, stream_names[i], sess->streams[i])) {
+		lua_getfield(sess->state, -1, stream_names[i]);
+		luaL_Stream *stream = luaL_testudata(sess->state, -1, LUA_FILEHANDLE);
+		if (stream == NULL) {
+			lua_pop(sess->state, 2);
 			*error_message = strdup("failed to redirect Lua IO streams");
 			return 1;
 		}
+		stream->f = sess->streams[i];
+		lua_pop(sess->state, 1);
 	}
+	lua_pop(sess->state, 1);
 
 	if (cancel_flag != NULL) {
 		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);

@@ -18,7 +18,7 @@ static atomic_int got_sig = 0; // 0 = none, 1 = SIGINT, 2 = SIGTERM/SIGHUP
 static atomic_int got_sigwinch = 0;
 
 static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
-static struct sigaction old_actions[4];
+#define HANDLED_SIGNAL_COUNT (sizeof(handled_signals) / sizeof(handled_signals[0]))
 
 static void native_signal_handler(int signo) {
 	if (signo == SIGWINCH) {
@@ -51,8 +51,12 @@ static int signal_event_hook(void) {
 	return 0;
 }
 
-static void setup_signal_handlers(void) {
+// Runs readline with custom signal handlers installed and restores previous
+// handlers before reading sticky signal flags so signals arriving while
+// unwinding are observed. Sets *sig_out to 2 (SIGTERM/SIGHUP), 1 (SIGINT), or 0.
+static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	struct sigaction action = {0};
+	struct sigaction old_actions[HANDLED_SIGNAL_COUNT];
 
 	got_sig = 0;
 	got_sigwinch = 0;
@@ -61,27 +65,25 @@ static void setup_signal_handlers(void) {
 	action.sa_flags = SA_ONSTACK;
 	sigemptyset(&action.sa_mask);
 
-	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
+	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &action, &old_actions[i]);
 	}
 	rl_event_hook = signal_event_hook;
-}
 
-// Restores previous handlers before reading sticky signal flags so signals
-// arriving between readline returning and handler restoration are observed.
-// Returns 2 for SIGTERM/SIGHUP, 1 for SIGINT, or 0 if no signal fired.
-static int restore_signal_handlers(int has_line) {
+	char *line = readline(prompt);
+
 	rl_event_hook = NULL;
-	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
+	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
 	int sig = got_sig;
-	if (sig != 0 && has_line && rl_last_func != rl_newline) {
+	if (sig != 0 && line != NULL && rl_last_func != rl_newline) {
 		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
 		// '\n' from rl_read_key without running rl_newline; advance one line.
 		rl_crlf();
 	}
-	return sig;
+	*sig_out = sig;
+	return line;
 }
 
 */
@@ -101,7 +103,7 @@ var mu sync.Mutex
 
 // ReadLine is only ever called in interactive mode, where stdin and stdout are
 // already the terminal. Stop readline from installing its own signal handlers;
-// SIGINT/SIGTERM/SIGHUP are handled by setup_signal_handlers instead.
+// SIGINT/SIGTERM/SIGHUP are handled by read_line_with_signals instead.
 func init() {
 	C.rl_catch_signals = 0  /* don't install handlers for SIGINT/SIGTERM/SIGQUIT etc. */
 	C.rl_catch_sigwinch = 0 /* don't install readline's SIGWINCH handler */
@@ -118,20 +120,15 @@ func ReadLine(prompt string) (string, error) {
 	promptCStr := C.CString(prompt)
 	defer C.free(unsafe.Pointer(promptCStr))
 
-	C.setup_signal_handlers()
-	line := C.readline(promptCStr)
-	hasLine := C.int(0)
+	var sig C.int
+	line := C.read_line_with_signals(promptCStr, &sig)
 	if line != nil {
-		hasLine = 1
 		defer C.free(unsafe.Pointer(line))
 	}
-	switch C.restore_signal_handlers(hasLine) {
-	case 2:
-		return "", io.EOF
-	case 1:
+	if sig == 1 {
 		return "", ErrInterrupt
 	}
-	if line == nil {
+	if sig == 2 || line == nil {
 		return "", io.EOF
 	}
 

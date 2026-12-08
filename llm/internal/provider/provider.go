@@ -92,6 +92,18 @@ func EmitUsage(emit func(models.Event), u *models.TokenUsage) {
 	}
 }
 
+// EmitFnCall emits an OutputFnCall followed by its OutputFnArgs (if non-empty).
+// It is a no-op when callID or name is empty.
+func EmitFnCall(callID, name, args string, emit func(models.Event)) {
+	if callID == "" || name == "" {
+		return
+	}
+	emit(&models.OutputFnCall{CallId: callID, Name: name})
+	if args != "" {
+		emit(&models.OutputFnArgs{Args: args})
+	}
+}
+
 // ParseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil
 // map suitable for provider APIs that require a JSON object input.
 func ParseToolArgsMap(raw string) map[string]any {
@@ -120,18 +132,6 @@ type MessageHandler struct {
 	User               func(text string)
 	Assistant          func(text string)
 	ToolCalls          func(items []*models.ToolCall)
-}
-
-// EmitFnCall emits an OutputFnCall followed by its OutputFnArgs (if non-empty).
-// It is a no-op when callID or name is empty.
-func EmitFnCall(callID, name, args string, emit func(models.Event)) {
-	if callID == "" || name == "" {
-		return
-	}
-	emit(&models.OutputFnCall{CallId: callID, Name: name})
-	if args != "" {
-		emit(&models.OutputFnArgs{Args: args})
-	}
 }
 
 // WalkMessages translates canonical conversation history messages for an LLM

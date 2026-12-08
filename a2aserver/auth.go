@@ -18,8 +18,11 @@ const (
 	authUserNameAPIKey   = "apikey"
 )
 
-// authConfig configures optional authentication for the A2A server.
+// authConfig configures and enforces optional Bearer token and/or API key
+// authentication across all A2A transports (JSON-RPC, HTTP+JSON REST, and gRPC)
+// and populates CallContext.User on success.
 type authConfig struct {
+	a2asrv.PassthroughCallInterceptor
 	bearerToken  string
 	apiKey       string
 	apiKeyHeader string
@@ -56,54 +59,38 @@ func (c authConfig) security() (a2a.NamedSecuritySchemes, a2a.SecurityRequiremen
 	return schemes, reqs
 }
 
-// authInterceptor enforces configured Bearer token and/or API key authentication
-// across all A2A transports (JSON-RPC, HTTP+JSON REST, and gRPC) and populates
-// CallContext.User on success.
-type authInterceptor struct {
-	a2asrv.PassthroughCallInterceptor
-	cfg authConfig
-}
-
 // Before implements a2asrv.CallInterceptor.
-func (a *authInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
+func (c *authConfig) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
 	if callCtx == nil || callCtx.ServiceParams() == nil {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}
-	userName := a.authenticate(callCtx.ServiceParams())
+	params := callCtx.ServiceParams()
+	var userName string
+	if c.bearerToken != "" {
+		vals, _ := params.Get("authorization")
+		for _, raw := range vals {
+			if scheme, rest, ok := strings.Cut(strings.TrimSpace(raw), " "); ok &&
+				strings.EqualFold(scheme, "Bearer") &&
+				constantTimeEqual(strings.TrimSpace(rest), c.bearerToken) {
+				userName = authUserNameBearer
+				break
+			}
+		}
+	}
+	if userName == "" && c.apiKey != "" {
+		vals, _ := params.Get(c.apiKeyHeader)
+		for _, raw := range vals {
+			if constantTimeEqual(strings.TrimSpace(raw), c.apiKey) {
+				userName = authUserNameAPIKey
+				break
+			}
+		}
+	}
 	if userName == "" {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}
 	callCtx.User = a2asrv.NewAuthenticatedUser(userName, nil)
 	return ctx, nil, nil
-}
-
-func (a *authInterceptor) authenticate(params *a2asrv.ServiceParams) string {
-	if a.cfg.bearerToken != "" {
-		vals, _ := params.Get("authorization")
-		for _, raw := range vals {
-			if token, ok := parseBearerToken(raw); ok && constantTimeEqual(token, a.cfg.bearerToken) {
-				return authUserNameBearer
-			}
-		}
-	}
-	if a.cfg.apiKey != "" {
-		vals, _ := params.Get(a.cfg.apiKeyHeader)
-		for _, raw := range vals {
-			if constantTimeEqual(strings.TrimSpace(raw), a.cfg.apiKey) {
-				return authUserNameAPIKey
-			}
-		}
-	}
-	return ""
-}
-
-func parseBearerToken(headerVal string) (string, bool) {
-	scheme, rest, ok := strings.Cut(strings.TrimSpace(headerVal), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	token := strings.TrimSpace(rest)
-	return token, token != ""
 }
 
 func constantTimeEqual(a, b string) bool {

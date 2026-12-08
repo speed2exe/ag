@@ -102,12 +102,6 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 // trimANSISpace trims trailing (and optionally leading) whitespace from s while
 // keeping surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, trimLeft bool) string {
-	if !strings.Contains(s, "\x1b") {
-		if trimLeft {
-			return strings.TrimSpace(s)
-		}
-		return strings.TrimRightFunc(s, unicode.IsSpace)
-	}
 	var leadingANSI, trailingANSI strings.Builder
 	firstStart, lastEnd := -1, -1
 	for i := 0; i < len(s); {

@@ -18,11 +18,8 @@ func WriteAtomic(path string, data []byte) (retErr error) {
 		return err
 	}
 	tmpName := tmp.Name()
-	closed := false
 	defer func() {
-		if !closed {
-			_ = tmp.Close()
-		}
+		_ = tmp.Close()
 		if retErr != nil {
 			_ = os.Remove(tmpName)
 		}
@@ -34,7 +31,6 @@ func WriteAtomic(path string, data []byte) (retErr error) {
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
-	closed = true
 	if err := tmp.Close(); err != nil {
 		return err
 	}

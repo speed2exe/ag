@@ -2,6 +2,7 @@ package render
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -155,12 +156,11 @@ func (ep *EventPrinter) Print(event models.Event) {
 		ep.spin()
 	case *models.Log:
 		ep.enterOutput(outputNone)
-		safe := sanitizeTerminal(e.Text)
+		bg, fg := printer.BgYellow, printer.ColorYellow
 		if e.Kind == models.LogWarn {
-			ep.printBadge(printer.BgRed, printer.ColorRed, safe, printer.Reset, "\n")
-		} else {
-			ep.printBadge(printer.BgYellow, printer.ColorYellow, safe, printer.Reset, "\n")
+			bg, fg = printer.BgRed, printer.ColorRed
 		}
+		ep.printBadge(bg, fg, sanitizeTerminal(e.Text), printer.Reset, "\n")
 	case *models.TokenUsage:
 		ep.enterOutput(outputNone)
 		ep.accumulatePrint(e)
@@ -206,7 +206,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 	case outputText:
 		text, overflow := ep.rewriteBuf.take()
 		if ep.printer.IsTTY() && !overflow && ep.rewriteTTY(
-			text, badgeWidth+ep.printer.IndentWidth(),
+			text, 0,
 			func(w int) (string, error) { return renderText(w, text) },
 			"markdown", printer.BgWhite, " ", printer.Reset, " ",
 		) {
@@ -222,7 +222,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 
 func (ep *EventPrinter) rewriteTTY(
 	rawText string,
-	initialCol int,
+	extraCols int,
 	renderFn func(width int) (string, error),
 	errLabel string,
 	prefix ...string,
@@ -233,12 +233,9 @@ func (ep *EventPrinter) rewriteTTY(
 		log.Errorf("failed to render %s: %v", errLabel, err)
 		return false
 	}
-	lines := countTextLines(rawText, termWidth, leftOffset, initialCol)
-	args := make([]string, 0, len(prefix)+4)
-	args = append(args, strings.Repeat(printer.ClearLine+printer.Up1Line, lines)+printer.ClearLine+"\r")
-	args = append(args, prefix...)
-	args = append(args, rendered, printer.Reset, "\n")
-	ep.printer.Print(args...)
+	lines := countTextLines(rawText, termWidth, leftOffset, badgeWidth+leftOffset+extraCols)
+	clear := strings.Repeat(printer.ClearLine+printer.Up1Line, lines) + printer.ClearLine + "\r"
+	ep.printer.Print(slices.Concat([]string{clear}, prefix, []string{rendered, printer.Reset, "\n"})...)
 	return true
 }
 

@@ -6,6 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
@@ -17,12 +24,6 @@ import (
 	"github.com/speed2exe/ag/tool/builtin"
 	"github.com/speed2exe/ag/tool/mcp"
 	"github.com/speed2exe/ag/tool/skill"
-	"maps"
-	"os"
-	"path/filepath"
-	"slices"
-	"strings"
-	"sync"
 )
 
 // Options configures Runtime initialization.
@@ -69,7 +70,7 @@ type Runtime struct {
 // MCP clients, and system instructions, returning a ready Runtime.
 func Init(ctx context.Context, settings *setting.Settings, opts Options) (rt *Runtime, retErr error) {
 	if settings == nil {
-		return nil, fmt.Errorf("settings cannot be nil")
+		return nil, errors.New("settings cannot be nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

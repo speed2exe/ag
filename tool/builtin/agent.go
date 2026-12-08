@@ -83,11 +83,8 @@ func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe Turn
 		}
 		switch e := event.(type) {
 		case *models.Log:
-			switch e.Kind {
-			case models.LogSummaryStart:
-				inSummary = true
-			case models.LogSummaryEnd:
-				inSummary = false
+			if e.Kind == models.LogSummaryStart || e.Kind == models.LogSummaryEnd {
+				inSummary = e.Kind == models.LogSummaryStart
 			}
 		case *models.OutputText:
 			if !inSummary {

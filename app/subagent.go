@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/speed2exe/ag/core"
@@ -26,7 +27,7 @@ func (r *Runtime) newAgentTool(
 			return nil, err
 		}
 
-		subTools, hasA2a, err := selectSubagentTools(allowedTools, toolNames)
+		subTools, err := selectSubagentTools(allowedTools, toolNames)
 		if err != nil {
 			return nil, err
 		}
@@ -44,7 +45,7 @@ func (r *Runtime) newAgentTool(
 		}
 
 		instructions := subSkills.BuildInstructions()
-		if hasA2a {
+		if slices.ContainsFunc(toolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
 			if s := r.A2aClients.BuildInstructions(); s != "" {
 				instructions = append(instructions, s)
 			}
@@ -80,18 +81,14 @@ func (r *Runtime) validateSubagentContext(ctx context.Context, contextId string,
 	return nil
 }
 
-func selectSubagentTools(allowedTools map[string]*tool.Tool, toolNames []string) (map[string]*tool.Tool, bool, error) {
+func selectSubagentTools(allowedTools map[string]*tool.Tool, toolNames []string) (map[string]*tool.Tool, error) {
 	subTools := make(map[string]*tool.Tool, len(toolNames))
-	hasA2a := false
 	for _, name := range toolNames {
 		subTool, ok := allowedTools[name]
 		if !ok {
-			return nil, false, fmt.Errorf("tool %s not found", name)
+			return nil, fmt.Errorf("tool %s not found", name)
 		}
 		subTools[name] = subTool
-		if strings.HasPrefix(name, a2a.ToolPrefix) {
-			hasA2a = true
-		}
 	}
-	return subTools, hasA2a, nil
+	return subTools, nil
 }

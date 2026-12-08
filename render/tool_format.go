@@ -124,7 +124,7 @@ func (ep *EventPrinter) finishFnArgs() {
 func (ep *EventPrinter) renderCodeArgs(toolName, rawArgs, code string, header ...string) bool {
 	return ep.rewriteTTY(
 		sanitizeTerminal(rawArgs),
-		badgeWidth+ep.printer.IndentWidth()+len(toolName),
+		len(toolName),
 		func(w int) (string, error) {
 			return renderMarkdown(w, fencedCodeBlock(toolName, sanitizeTerminal(code)), true)
 		},

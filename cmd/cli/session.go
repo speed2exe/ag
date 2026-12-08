@@ -30,15 +30,6 @@ func resolveInitialContextId(settings *setting.Settings) string {
 	return settings.ContextId
 }
 
-func persistSessionIfEnabled(settings *setting.Settings, ctxId string) {
-	if settings.SessionKey == "" || ctxId == "" {
-		return
-	}
-	if err := saveSession(settings.SessionPath, settings.SessionKey, ctxId); err != nil {
-		log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
-	}
-}
-
 func saveSession(path, key, ctxId string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("session file path must not be empty")

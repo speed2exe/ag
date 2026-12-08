@@ -67,7 +67,11 @@ func (r *cliRunner) processPrompt(ctx context.Context, userPrompt string, bellOn
 	}
 	if nextCtxId != "" {
 		r.ctxId = nextCtxId
-		persistSessionIfEnabled(r.runtime.Settings, nextCtxId)
+		if s := r.runtime.Settings; s.SessionKey != "" {
+			if err := saveSession(s.SessionPath, s.SessionKey, nextCtxId); err != nil {
+				log.Errorf("failed to save session file %s: %v", s.SessionPath, err)
+			}
+		}
 	}
 }
 
@@ -88,10 +92,7 @@ func getUserPrompt(ctx context.Context) (string, bool) {
 			}
 			return "", false
 		}
-		if line == "" {
-			if sb.Len() > 0 {
-				return sb.String(), true
-			}
+		if line == "" && sb.Len() == 0 {
 			continue
 		}
 		if before, ok := strings.CutSuffix(line, "\\"); ok { // line continuation with trailing backslash

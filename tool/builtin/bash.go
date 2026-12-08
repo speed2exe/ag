@@ -19,19 +19,16 @@ const (
 
 type cappedBuffer struct {
 	buf       bytes.Buffer
-	limit     int
 	truncated bool
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
-	rem := c.limit - c.buf.Len()
-	if len(p) > rem {
-		_, _ = c.buf.Write(p[:rem])
-		c.truncated = true
-	} else {
-		_, _ = c.buf.Write(p)
+	n := len(p)
+	if rem := maxOutputBytes - c.buf.Len(); n > rem {
+		p, c.truncated = p[:rem], true
 	}
-	return len(p), nil
+	_, _ = c.buf.Write(p)
+	return n, nil
 }
 
 func (c *cappedBuffer) String() string {
@@ -51,8 +48,7 @@ func Bash() *tool.Tool {
 			cmd.WaitDelay = 5 * time.Second
 			configureCmdProcessGroup(cmd)
 
-			stdoutBuf := &cappedBuffer{limit: maxOutputBytes}
-			stderrBuf := &cappedBuffer{limit: maxOutputBytes}
+			stdoutBuf, stderrBuf := &cappedBuffer{}, &cappedBuffer{}
 			cmd.Stdout = stdoutBuf
 			cmd.Stderr = stderrBuf
 

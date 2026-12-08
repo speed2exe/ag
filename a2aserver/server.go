@@ -214,7 +214,7 @@ func buildRequestHandler(
 		a2asrv.NewErrorSanitizer(),
 	}
 	if authCfg.enabled() {
-		interceptors = append(interceptors, &authInterceptor{cfg: authCfg})
+		interceptors = append(interceptors, &authCfg)
 	}
 	interceptors = append(interceptors,
 		cardEnforcer,
@@ -342,18 +342,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	case <-serveCtx.Done():
 	case <-s.closed:
 	}
-	s.shutdown()
+	_ = s.Close()
 	wg.Wait()
 	return errors.Join(httpErr, grpcErr)
 }
 
 // Close stops the server and closes any bound listeners.
 func (s *Server) Close() error {
-	s.shutdown()
-	return nil
-}
-
-func (s *Server) shutdown() {
 	s.closeOnce.Do(func() {
 		defer func() {
 			if s.closed != nil {
@@ -393,6 +388,7 @@ func (s *Server) shutdown() {
 			_ = s.grpcListener.Close()
 		}
 	})
+	return nil
 }
 
 func recoverPanic(r any) error {

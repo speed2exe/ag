@@ -102,7 +102,10 @@ func negotiateOutputMode(supported, accepted []string) (string, error) {
 			return "", fmt.Errorf("invalid accepted output mode %q: %w", raw, a2a.ErrInvalidParams)
 		}
 		if matched == "" {
-			if idx := slices.IndexFunc(supported, func(sup string) bool { return mediaTypeMatches(want, sup) }); idx >= 0 {
+			prefix, wild := strings.CutSuffix(want, "/*")
+			if idx := slices.IndexFunc(supported, func(sup string) bool {
+				return want == "*/*" || want == sup || (wild && strings.HasPrefix(sup, prefix+"/"))
+			}); idx >= 0 {
 				matched = supported[idx]
 			}
 		}
@@ -111,11 +114,6 @@ func negotiateOutputMode(supported, accepted []string) (string, error) {
 		return "", fmt.Errorf("none of the accepted output modes %v are supported (supported: %v): %w", accepted, supported, a2a.ErrUnsupportedContentType)
 	}
 	return matched, nil
-}
-
-func mediaTypeMatches(pattern, candidate string) bool {
-	prefix, wild := strings.CutSuffix(pattern, "/*")
-	return pattern == "*/*" || pattern == candidate || (wild && strings.HasPrefix(candidate, prefix+"/"))
 }
 
 func assemblePrompt(execCtx *a2asrv.ExecutorContext, msgText string) (string, error) {
@@ -194,17 +192,11 @@ func formatRawPart(filename, mediaType string, raw []byte) string {
 		return formatAnnotatedBlock("File", filename, mediaType, string(raw))
 	}
 	const maxPreviewRawBytes = (maxRawPreviewBase64 / 4) * 3
-	preview := raw
-	truncated := len(raw) > maxPreviewRawBytes
-	if truncated {
-		preview = raw[:maxPreviewRawBytes]
-	}
-	encoded := base64.StdEncoding.EncodeToString(preview)
-	if truncated {
+	encoded := base64.StdEncoding.EncodeToString(raw[:min(len(raw), maxPreviewRawBytes)])
+	if len(raw) > maxPreviewRawBytes {
 		encoded += "...(truncated)"
 	}
-	summary := fmt.Sprintf("binary payload (%d bytes, base64): %s", len(raw), encoded)
-	return formatAnnotatedBlock("Binary", filename, mediaType, summary)
+	return formatAnnotatedBlock("Binary", filename, mediaType, fmt.Sprintf("binary payload (%d bytes, base64): %s", len(raw), encoded))
 }
 
 func isTextualMediaType(mediaType string) bool {

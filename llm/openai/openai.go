@@ -69,10 +69,8 @@ type streamState struct {
 
 func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
 	if itemID != "" {
-		for _, call := range s.order {
-			if call.itemID == itemID {
-				return call
-			}
+		if i := slices.IndexFunc(s.order, func(c *pendingFnCall) bool { return c.itemID == itemID }); i >= 0 {
+			return s.order[i]
 		}
 	}
 	for _, call := range slices.Backward(s.order) {

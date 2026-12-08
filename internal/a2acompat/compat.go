@@ -9,7 +9,7 @@ import (
 	"encoding/json/v2"
 	"slices"
 
-	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 )
 
@@ -21,25 +21,25 @@ var baseCardParser = a2av0.NewAgentCardParser()
 // ParseAgentCard parses both A2A v1.0 and v0.3 agent cards. Per the v0.3 spec,
 // if a card specifies "url" without "preferredTransport", a primary JSON-RPC
 // interface is synthesized.
-func ParseAgentCard(body []byte) (*a2acore.AgentCard, error) {
+func ParseAgentCard(body []byte) (*a2a.AgentCard, error) {
 	card, err := baseCardParser(body)
 	if err != nil {
 		return nil, err
 	}
 	var legacy struct {
-		URL                 string                  `json:"url"`
-		PreferredTransport  string                  `json:"preferredTransport"`
-		ProtocolVersion     a2acore.ProtocolVersion `json:"protocolVersion"`
-		SupportedInterfaces []jsontext.Value        `json:"supportedInterfaces"`
+		URL                 string              `json:"url"`
+		PreferredTransport  string              `json:"preferredTransport"`
+		ProtocolVersion     a2a.ProtocolVersion `json:"protocolVersion"`
+		SupportedInterfaces []jsontext.Value    `json:"supportedInterfaces"`
 	}
 	if err := json.Unmarshal(body, &legacy); err == nil && len(legacy.SupportedInterfaces) == 0 && legacy.URL != "" && legacy.PreferredTransport == "" {
-		hasPrimary := slices.ContainsFunc(card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+		hasPrimary := slices.ContainsFunc(card.SupportedInterfaces, func(iface *a2a.AgentInterface) bool {
 			return iface != nil && iface.URL == legacy.URL
 		})
 		if !hasPrimary {
-			card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2acore.AgentInterface{
+			card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2a.AgentInterface{
 				URL:             legacy.URL,
-				ProtocolBinding: a2acore.TransportProtocolJSONRPC,
+				ProtocolBinding: a2a.TransportProtocolJSONRPC,
 				ProtocolVersion: cmp.Or(legacy.ProtocolVersion, a2av0.Version),
 			})
 		}
