@@ -11,8 +11,6 @@ import (
 	"github.com/speed2exe/ag/models"
 )
 
-type compactRequestKey struct{}
-
 type compactRequest struct {
 	mu           sync.Mutex
 	requested    bool
@@ -22,18 +20,18 @@ type compactRequest struct {
 // RequestCompact schedules conversation compaction for the active Agent.Run
 // loop bound to ctx. It returns false if ctx is not associated with an active loop.
 func RequestCompact(ctx context.Context, instructions string) bool {
-	req, ok := ctx.Value(compactRequestKey{}).(*compactRequest)
-	if !ok || req == nil {
+	r, _ := ctx.Value(turnKey{}).(*turnRunner)
+	if r == nil {
 		return false
 	}
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	req.requested = true
+	r.compactReq.mu.Lock()
+	defer r.compactReq.mu.Unlock()
+	r.compactReq.requested = true
 	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
-		if req.instructions != "" {
-			req.instructions += "\n"
+		if r.compactReq.instructions != "" {
+			r.compactReq.instructions += "\n"
 		}
-		req.instructions += trimmed
+		r.compactReq.instructions += trimmed
 	}
 	return true
 }

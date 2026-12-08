@@ -90,18 +90,6 @@ func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCa
 	return call
 }
 
-func (s *streamState) emitUsage() {
-	u := &models.TokenUsage{
-		InputTokens:           int(s.usage.InputTokens),
-		InputTokensCached:     int(s.usage.InputTokensDetails.CachedTokens),
-		OutputTokens:          int(s.usage.OutputTokens),
-		OutputTokensReasoning: int(s.usage.OutputTokensDetails.ReasoningTokens),
-	}
-	if !u.IsZero() {
-		s.emit(u)
-	}
-}
-
 func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion) error {
 	switch ev.Type {
 	case "response.output_text.delta":
@@ -190,13 +178,17 @@ func (c *Client) GenerateStream(
 		defer stream.Close()
 
 		state := streamState{emit: emit}
-		defer state.emitUsage()
-		for stream.Next() {
+		defer func() {
+			provider.EmitUsage(emit, &models.TokenUsage{
+				InputTokens:           int(state.usage.InputTokens),
+				InputTokensCached:     int(state.usage.InputTokensDetails.CachedTokens),
+				OutputTokens:          int(state.usage.OutputTokens),
+				OutputTokensReasoning: int(state.usage.OutputTokensDetails.ReasoningTokens),
+			})
+		}()
+		for ctx.Err() == nil && stream.Next() {
 			if err := state.handleEvent(stream.Current()); err != nil {
 				return err
-			}
-			if ctx.Err() != nil {
-				return nil
 			}
 		}
 

@@ -30,9 +30,6 @@ type Client struct {
 
 // New creates a new Gemini Client from s.
 func New(s *setting.Settings) (*Client, error) {
-	if s == nil {
-		return nil, errors.New("settings cannot be nil")
-	}
 	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
 		APIKey:      s.GeminiApiKey,
 		HTTPOptions: genai.HTTPOptions{BaseURL: s.GeminiBaseURL},
@@ -180,17 +177,10 @@ func (c *Client) GenerateStream(
 		defer stream.Close()
 
 		state := streamState{thoughts: &c.thoughts, emit: emit}
-		defer func() {
-			if u := state.totalUsage(); u != nil {
-				emit(u)
-			}
-		}()
-		for stream.Next() {
+		defer func() { provider.EmitUsage(emit, state.totalUsage()) }()
+		for ctx.Err() == nil && stream.Next() {
 			if err := state.handleSSEEvent(stream.Value()); err != nil {
 				return err
-			}
-			if ctx.Err() != nil {
-				return nil
 			}
 		}
 

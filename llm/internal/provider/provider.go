@@ -66,31 +66,30 @@ func JoinInstructions(instructions []string) string {
 	return strings.Join(nonEmpty, "\n\n")
 }
 
-func unmarshalToolSchema[T any](t *tool.Tool) (T, error) {
-	var schema T
-	if t == nil {
-		return schema, fmt.Errorf("missing tool input schema for tool <nil>")
-	}
-	if jsontext.Value(t.InputSchema).Kind() != '{' {
-		return schema, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
-	}
-	if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
-		return schema, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
-	}
-	return schema, nil
-}
-
 // MapTools unmarshals each tool's JSON Schema into Schema and maps it via build.
 func MapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, schema Schema) Out) ([]Out, error) {
 	res := make([]Out, len(tools))
 	for i, t := range tools {
-		schema, err := unmarshalToolSchema[Schema](t)
-		if err != nil {
-			return nil, err
+		if t == nil {
+			return nil, fmt.Errorf("missing tool input schema for tool <nil>")
+		}
+		if jsontext.Value(t.InputSchema).Kind() != '{' {
+			return nil, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
+		}
+		var schema Schema
+		if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
 		}
 		res[i] = build(t, schema)
 	}
 	return res, nil
+}
+
+// EmitUsage emits u when it is non-nil and contains at least one non-zero count.
+func EmitUsage(emit func(models.Event), u *models.TokenUsage) {
+	if u != nil && !u.IsZero() {
+		emit(u)
+	}
 }
 
 // ParseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil

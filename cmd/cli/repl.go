@@ -75,12 +75,8 @@ func (r *cliRunner) processPrompt(
 	for ev := range eventStream {
 		r.subObs.printRoot(ev)
 	}
-	r.subObs.finishRoot()
-
 	nextCtxId := getCtxId()
-	if nextCtxId != "" {
-		r.printer.Print(printer.ColorPurple, "--context-id ", nextCtxId, printer.Reset, "\n")
-	}
+	r.subObs.finishRoot(nextCtxId)
 	if !focus.Stop() && ctx.Err() == nil {
 		r.printer.Print(printer.Bell)
 	}

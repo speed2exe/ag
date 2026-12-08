@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -139,16 +138,20 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 }
 
 func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (host, grpcTarget string, useTLS, ok bool) {
-	if !strings.Contains(rawURL, "://") && protocol == a2acore.TransportProtocolGRPC {
-		h, port, err := net.SplitHostPort(rawURL)
-		if err != nil || !isValidSchemelessGRPCHost(h) || !isValidPort(port) {
-			return "", "", false, false
-		}
-		return h, rawURL, !isLoopbackHost(h), true
+	schemelessGRPC := !strings.Contains(rawURL, "://") && protocol == a2acore.TransportProtocolGRPC
+	if schemelessGRPC {
+		rawURL = "grpc://" + rawURL
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return "", "", false, false
+	}
+	if schemelessGRPC {
+		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || !isValidPort(u.Port()) {
+			return "", "", false, false
+		}
+		host = u.Hostname()
+		return host, u.Host, !isLoopbackHost(host), true
 	}
 	var defaultPort string
 	switch u.Scheme {
@@ -172,12 +175,6 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-func isValidSchemelessGRPCHost(host string) bool {
-	return host != "" && !strings.ContainsFunc(host, func(r rune) bool {
-		return r == '/' || unicode.IsSpace(r) || unicode.IsControl(r)
-	})
 }
 
 func isValidPort(port string) bool {

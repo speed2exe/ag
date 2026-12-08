@@ -1,10 +1,7 @@
 package a2a
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"fmt"
 	"iter"
 	"slices"
@@ -101,6 +98,11 @@ func (c *Clients) buildTools() []*tool.Tool {
 	}
 }
 
+type a2aInput[Req any] struct {
+	AgentURL string `json:"agent_url"`
+	Req      Req    `json:",embed"`
+}
+
 func newTool[Req, Out any](
 	c *Clients,
 	name, desc string,
@@ -121,43 +123,14 @@ func newTool[Req, Out any](
 	if !slices.Contains(s.Required, "agent_url") {
 		s.Required = slices.Insert(s.Required, 0, "agent_url")
 	}
-	schema, err := s.MarshalJSON()
-	if err != nil {
-		panic(fmt.Errorf("failed to marshal json schema for tool %s: %w", fullName, err))
-	}
 
-	return &tool.Tool{
-		Name:        fullName,
-		Description: desc,
-		InputSchema: schema,
-		Call: func(ctx context.Context, args []byte) ([]byte, error) {
-			var target struct {
-				AgentURL string `json:"agent_url"`
-			}
-			var req Req
-			if len(bytes.TrimSpace(args)) > 0 {
-				if err := json.Unmarshal(args, &target); err != nil {
-					return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
-				}
-				if err := json.Unmarshal(args, &req); err != nil {
-					return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
-				}
-			}
-			client, err := c.resolveClient(target.AgentURL)
-			if err != nil {
-				return nil, fmt.Errorf("tool call failed: %w", err)
-			}
-			output, err := fn(client, ctx, &req)
-			if err != nil {
-				return nil, fmt.Errorf("tool call failed: %w", err)
-			}
-			bs, err := json.Marshal(output, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
-			if err != nil {
-				return nil, fmt.Errorf("failed to marshal tool output: %w", err)
-			}
-			return bs, nil
-		},
-	}
+	return tool.NewJSONToolWithSchema(fullName, desc, s, func(ctx context.Context, in *a2aInput[Req]) (*Out, error) {
+		client, err := c.resolveClient(in.AgentURL)
+		if err != nil {
+			return nil, err
+		}
+		return fn(client, ctx, &in.Req)
+	})
 }
 
 const maxStreamEvents = 10000

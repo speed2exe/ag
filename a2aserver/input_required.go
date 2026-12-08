@@ -26,22 +26,6 @@ type requestInputOutput struct {
 
 type inputRequestKey struct{}
 
-type inputRequest struct {
-	val atomic.Pointer[requestInputInput]
-}
-
-func (r *inputRequest) set(prompt string, metadata map[string]any) {
-	var meta map[string]any
-	if len(metadata) > 0 {
-		meta = maps.Clone(metadata)
-	}
-	r.val.Store(&requestInputInput{Prompt: prompt, Metadata: meta})
-}
-
-func (r *inputRequest) isRequested() bool {
-	return r != nil && r.val.Load() != nil
-}
-
 // requestInputTool returns the built-in A2A server tool that lets the agent
 // explicitly transition the active A2A task into TASK_STATE_INPUT_REQUIRED
 // when additional user input or clarification is needed to continue.
@@ -56,14 +40,14 @@ func requestInputTool() *tool.Tool {
 			if prompt == "" {
 				return nil, errors.New("prompt is required")
 			}
-			req, ok := ctx.Value(inputRequestKey{}).(*inputRequest)
-			if !ok || req == nil {
+			req, _ := ctx.Value(inputRequestKey{}).(*atomic.Pointer[requestInputInput])
+			if req == nil {
 				return &requestInputOutput{
 					Requested: false,
 					Message:   "not running inside an A2A task execution",
 				}, nil
 			}
-			req.set(prompt, in.Metadata)
+			req.Store(&requestInputInput{Prompt: prompt, Metadata: in.Metadata})
 			return &requestInputOutput{
 				Requested: true,
 				Message:   "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
@@ -75,14 +59,13 @@ func requestInputTool() *tool.Tool {
 func buildInputRequiredEvent(
 	execCtx *a2asrv.ExecutorContext,
 	outputMediaType string,
-	inputPrompt string,
-	inputMeta map[string]any,
+	req *requestInputInput,
 ) *a2a.TaskStatusUpdateEvent {
 	var statusPart *a2a.Part
 	if outputMediaType == jsonOutputMimeType {
-		payload := map[string]any{"prompt": inputPrompt}
-		if len(inputMeta) > 0 {
-			payload["metadata"] = maps.Clone(inputMeta)
+		payload := map[string]any{"prompt": req.Prompt}
+		if len(req.Metadata) > 0 {
+			payload["metadata"] = maps.Clone(req.Metadata)
 		}
 		statusPart = &a2a.Part{
 			Content:   a2a.Data{Value: payload},
@@ -90,15 +73,15 @@ func buildInputRequiredEvent(
 		}
 	} else {
 		statusPart = &a2a.Part{
-			Content:   a2a.Text(inputPrompt),
+			Content:   a2a.Text(req.Prompt),
 			MediaType: outputMediaType,
 		}
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)
 	statusEv := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, msg)
-	if len(inputMeta) > 0 {
-		msg.Metadata = maps.Clone(inputMeta)
-		statusEv.Metadata = maps.Clone(inputMeta)
+	if len(req.Metadata) > 0 {
+		msg.Metadata = maps.Clone(req.Metadata)
+		statusEv.Metadata = maps.Clone(req.Metadata)
 	}
 	return statusEv
 }

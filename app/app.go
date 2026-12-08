@@ -63,7 +63,6 @@ type Runtime struct {
 
 	logFn   func(string)
 	ownsLog bool
-	bgWg    sync.WaitGroup
 }
 
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
@@ -107,15 +106,8 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (rt *Ru
 	initWg.Go(func() { rt.Skills = skill.New(rt.logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
 	initWg.Go(func() { rt.A2aClients = a2a.New(ctx, rt.logFn, settings.A2aUrls) })
 	initWg.Go(func() { rt.McpClients = mcp.New(ctx, rt.logFn, settings.McpConfPaths) })
-	initWg.Wait()
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	rt.Instructions = rt.buildInstructions()
 	if settings.ContextTtl > 0 {
-		rt.bgWg.Go(func() {
+		initWg.Go(func() {
 			removed, err := rt.Store.RemoveOldContexts(settings.ContextTtl)
 			if err != nil {
 				log.Warnf("failed to remove old contexts: %v", err)
@@ -124,6 +116,13 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (rt *Ru
 			}
 		})
 	}
+	initWg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	rt.Instructions = rt.buildInstructions()
 
 	return rt, nil
 }
@@ -214,7 +213,6 @@ func (r *Runtime) Close() {
 	if r == nil {
 		return
 	}
-	r.bgWg.Wait()
 	r.A2aClients.Close()
 	r.McpClients.Close()
 	if err := r.Store.Close(); err != nil {
@@ -285,13 +283,8 @@ func (r *Runtime) loadAgentsMD(dir string) string {
 	}
 	var sections []string
 	for _, d := range dirs {
-		data, err := os.ReadFile(filepath.Join(d, filename))
-		if err != nil {
-			continue
-		}
-		if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
-			r.logf("loaded %s from %s\n", filename, d)
-			sections = append(sections, trimmed)
+		if content := r.loadInstructionFile(filepath.Join(d, filename)); content != "" {
+			sections = append(sections, content)
 		}
 	}
 	if len(sections) == 0 {

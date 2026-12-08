@@ -48,7 +48,7 @@ func TestFocusWatcherLifecycle(t *testing.T) {
 	defer w.Close()
 
 	var out bytes.Buffer
-	ft, err := startFocusWatcher(int(r.Fd()), false, printer.New(&out), nil)
+	ft, err := startFocusWatcher(int(r.Fd()), printer.New(&out), nil)
 	if err != nil {
 		t.Fatalf("startFocusWatcher: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestFocusWatcherDrainsQueuedEventOnStop(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	ft, err := startFocusWatcher(int(r.Fd()), false, nil, nil)
+	ft, err := startFocusWatcher(int(r.Fd()), nil, nil)
 	if err != nil {
 		t.Fatalf("startFocusWatcher: %v", err)
 	}

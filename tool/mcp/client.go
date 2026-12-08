@@ -68,12 +68,10 @@ func (c *Clients) Close() {
 // New parses MCP JSON config files in configPaths, connects to each configured
 // server concurrently, and returns a Clients handle owning all open sessions.
 func New(ctx context.Context, log func(string), configPaths []string) *Clients {
-	logf := func(format string, args ...any) {
-		if log != nil {
-			log(fmt.Sprintf(format, args...))
-		}
+	if log == nil {
+		log = func(string) {}
 	}
-	servers := loadMcpConfig(logf, configPaths)
+	servers := loadMcpConfig(func(format string, args ...any) { log(fmt.Sprintf(format, args...)) }, configPaths)
 	serverNames := slices.Sorted(maps.Keys(servers))
 
 	type serverResult struct {
@@ -85,20 +83,19 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	var wg sync.WaitGroup
 	for i, serverName := range serverNames {
 		cfg := servers[serverName]
+		r := &results[i]
 		wg.Go(func() {
 			serverCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 			defer cancel()
-			var logs []string
 			recLog := func(format string, args ...any) {
-				logs = append(logs, fmt.Sprintf(format, args...))
+				r.logs = append(r.logs, fmt.Sprintf(format, args...))
 			}
 			session, tools, err := connectServer(serverCtx, recLog, cfg)
 			if err != nil {
 				recLog("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
-				results[i] = serverResult{logs: logs}
 				return
 			}
-			results[i] = serverResult{session: session, tools: tools, logs: logs}
+			r.session, r.tools = session, tools
 		})
 	}
 	wg.Wait()
@@ -109,9 +106,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	)
 	for _, r := range results {
 		for _, msg := range r.logs {
-			if log != nil {
-				log(msg)
-			}
+			log(msg)
 		}
 		if r.session != nil {
 			sessions = append(sessions, r.session)

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -45,7 +46,7 @@ type agentExecutor struct {
 	agent       *core.Agent
 	outputModes []string
 	contextMap  *contextMapStore
-	ctxLocks    keyedLock[string]
+	ctxLocks    keyedLock
 
 	mu           sync.Mutex
 	shuttingDown bool
@@ -159,8 +160,8 @@ func (e *agentExecutor) executeTurn(
 	}
 
 	streamCtx, cancelStream := context.WithCancel(runCtx)
-	inputReq := &inputRequest{}
-	genCtx := context.WithValue(streamCtx, inputRequestKey{}, inputReq)
+	var inputReq atomic.Pointer[requestInputInput]
+	genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
 
 	prevAgCtxID := e.contextMap.get(contextKey)
 	eventStream, getNextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt)
@@ -171,7 +172,7 @@ func (e *agentExecutor) executeTurn(
 		yield:           emit,
 	}
 
-	lastErr, clientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
+	lastErr, clientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, &inputReq)
 	if runCtx.Err() != nil || stopped {
 		return
 	}
@@ -196,7 +197,7 @@ func (e *agentExecutor) executeTurn(
 	if runCtx.Err() != nil {
 		return
 	}
-	if req := inputReq.val.Load(); req != nil {
+	if req := inputReq.Load(); req != nil {
 		// Avoid duplicating the clarification question as a separate "response"
 		// artifact if nothing has been streamed out yet; if an artifact was
 		// already started, finalize it cleanly with LastChunk=true.
@@ -204,7 +205,7 @@ func (e *agentExecutor) executeTurn(
 			return
 		}
 		finished = true
-		emit(buildInputRequiredEvent(execCtx, outputMediaType, req.Prompt, req.Metadata), nil)
+		emit(buildInputRequiredEvent(execCtx, outputMediaType, req), nil)
 		return
 	}
 
@@ -220,7 +221,7 @@ func consumeEventStream(
 	cancelStream context.CancelFunc,
 	eventStream <-chan models.Event,
 	sink *artifactSink,
-	inputReq *inputRequest,
+	inputReq *atomic.Pointer[requestInputInput],
 ) (lastErr, clientErr string, stopped bool) {
 	defer func() {
 		cancelStream()
@@ -258,7 +259,7 @@ func consumeEventStream(
 				if inSummary || ev.Text == "" {
 					continue
 				}
-				if sink.artifactID == "" && inputReq.isRequested() {
+				if sink.artifactID == "" && inputReq != nil && inputReq.Load() != nil {
 					continue
 				}
 				if ok, err := sink.writeText(ev.Text); err != nil {
@@ -382,9 +383,6 @@ func (a *artifactSink) onToolCalls() {
 }
 
 func (a *artifactSink) writeText(chunk string) (bool, error) {
-	if chunk == "" {
-		return true, nil
-	}
 	if a.outputMediaType == jsonOutputMimeType {
 		if a.buf.Len()+len(chunk) > maxJSONBufferBytes {
 			return false, fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
@@ -395,10 +393,8 @@ func (a *artifactSink) writeText(chunk string) (bool, error) {
 	if a.buf.Len() == 0 {
 		a.lastFlush = time.Now()
 	} else if a.buf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval {
-		flushed := a.buf.String()
-		a.buf.Reset()
 		a.lastFlush = time.Now()
-		if !a.emitArtifactPart(&a2a.Part{Content: a2a.Text(flushed), MediaType: a.outputMediaType}, false) {
+		if !a.flushText(false) {
 			return false, nil
 		}
 	}
@@ -424,9 +420,13 @@ func (a *artifactSink) finish(failed bool) bool {
 	if a.buf.Len() == 0 {
 		return true
 	}
+	return a.flushText(true)
+}
+
+func (a *artifactSink) flushText(last bool) bool {
 	chunk := a.buf.String()
 	a.buf.Reset()
-	return a.emitArtifactPart(&a2a.Part{Content: a2a.Text(chunk), MediaType: a.outputMediaType}, true)
+	return a.emitArtifactPart(&a2a.Part{Content: a2a.Text(chunk), MediaType: a.outputMediaType}, last)
 }
 
 func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
@@ -449,18 +449,18 @@ type lockEntry struct {
 
 // keyedLock provides per-key context-aware mutual exclusion so operations on
 // the same key are serialized without blocking unrelated keys.
-type keyedLock[K comparable] struct {
+type keyedLock struct {
 	mu      sync.Mutex
-	entries map[K]*lockEntry
+	entries map[string]*lockEntry
 }
 
-func (k *keyedLock[K]) lock(ctx context.Context, key K) (func(), error) {
+func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	k.mu.Lock()
 	if k.entries == nil {
-		k.entries = make(map[K]*lockEntry)
+		k.entries = make(map[string]*lockEntry)
 	}
 	entry := k.entries[key]
 	if entry == nil {
@@ -472,17 +472,17 @@ func (k *keyedLock[K]) lock(ctx context.Context, key K) (func(), error) {
 
 	select {
 	case entry.sem <- struct{}{}:
-		return sync.OnceFunc(func() {
+		return func() {
 			<-entry.sem
 			k.release(key, entry)
-		}), nil
+		}, nil
 	case <-ctx.Done():
 		k.release(key, entry)
 		return nil, ctx.Err()
 	}
 }
 
-func (k *keyedLock[K]) release(key K, entry *lockEntry) {
+func (k *keyedLock) release(key string, entry *lockEntry) {
 	k.mu.Lock()
 	entry.refs--
 	if entry.refs == 0 {

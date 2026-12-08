@@ -382,10 +382,7 @@ func TestCappedReferencedTasksLoaderDoesNotMutateMessage(t *testing.T) {
 	}
 	origRefs := slices.Clone(refs)
 
-	loader := &cappedReferencedTasksLoader{
-		store: store,
-		limit: maxReferenceTasks,
-	}
+	loader := &cappedReferencedTasksLoader{store: store}
 	execCtx := &a2asrv.ExecutorContext{
 		Message: &a2a.Message{
 			Role:           a2a.MessageRoleUser,
@@ -475,8 +472,8 @@ func TestServeAndCloseDoNotDeadlock(t *testing.T) {
 func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 	for _, mediaType := range []string{defaultOutputMimeType, jsonOutputMimeType} {
 		t.Run(mediaType, func(t *testing.T) {
-			inputReq := &inputRequest{}
-			inputReq.set("Need confirmation", nil)
+			var inputReq atomic.Pointer[requestInputInput]
+			inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
 
 			ch := make(chan models.Event, 2)
 			ch <- &models.OutputText{Text: `{"ignored": true}`}
@@ -485,7 +482,7 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 
 			sink, artifacts := newRecordingArtifactSink(mediaType)
 
-			lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
+			lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, &inputReq)
 			if lastErr != "" || stopped {
 				t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
 			}

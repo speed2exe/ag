@@ -22,6 +22,16 @@ func NewJSONTool[Input, Output any](
 	if err != nil {
 		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", name, err))
 	}
+	return NewJSONToolWithSchema(name, description, s, call)
+}
+
+// NewJSONToolWithSchema constructs a JSON Tool using an explicit schema rather
+// than deriving one directly from Input.
+func NewJSONToolWithSchema[Input, Output any](
+	name, description string,
+	s *jsonschema.Schema,
+	call func(ctx context.Context, input *Input) (*Output, error),
+) *Tool {
 	schema, err := s.MarshalJSON()
 	if err != nil {
 		panic(fmt.Errorf("failed to marshal json schema for tool %s: %w", name, err))

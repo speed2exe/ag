@@ -15,19 +15,6 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-type preloadedContextStore struct {
-	core.ContextStore
-	preloadID  string
-	preloadMsg []models.Message
-}
-
-func (s *preloadedContextStore) LoadContext(contextId string) ([]models.Message, error) {
-	if contextId == s.preloadID {
-		return s.preloadMsg, nil
-	}
-	return s.ContextStore.LoadContext(contextId)
-}
-
 func (r *Runtime) newAgentTool(
 	allowedTools map[string]*tool.Tool,
 	allowedSkills *skill.Skills,
@@ -35,8 +22,7 @@ func (r *Runtime) newAgentTool(
 	restrictContexts bool,
 ) *tool.Tool {
 	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*builtin.SubagentTurn, error) {
-		preloaded, err := r.preloadSubagentContext(ctx, contextId, restrictContexts)
-		if err != nil {
+		if err := r.validateSubagentContext(ctx, contextId, restrictContexts); err != nil {
 			return nil, err
 		}
 
@@ -65,13 +51,6 @@ func (r *Runtime) newAgentTool(
 		}
 
 		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
-		if contextId != "" {
-			subAgent.Store = &preloadedContextStore{
-				ContextStore: r.Store,
-				preloadID:    contextId,
-				preloadMsg:   preloaded,
-			}
-		}
 		stream, nextCtxID := subAgent.Run(ctx, contextId, prompt)
 		return &builtin.SubagentTurn{
 			Events:    stream,
@@ -80,26 +59,25 @@ func (r *Runtime) newAgentTool(
 	}, observer)
 }
 
-func (r *Runtime) preloadSubagentContext(ctx context.Context, contextId string, restrictContexts bool) ([]models.Message, error) {
+func (r *Runtime) validateSubagentContext(ctx context.Context, contextId string, restrictContexts bool) error {
 	if contextId == "" {
-		return nil, nil
+		return nil
 	}
 	if r.Store == nil {
-		return nil, errors.New("context store is not configured")
+		return errors.New("context store is not configured")
 	}
 	// Check session/lineage scope before querying the store so
 	// unauthorized callers cannot probe arbitrary context IDs.
 	if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
-		return nil, fmt.Errorf("context %q not found or not accessible", contextId)
+		return fmt.Errorf("context %q not found or not accessible", contextId)
 	}
-	msgs, err := r.Store.LoadContext(contextId)
-	if err != nil {
+	if _, err := r.Store.LoadContext(contextId); err != nil {
 		if errors.Is(err, store.ErrContextNotFound) {
-			return nil, fmt.Errorf("context %q not found", contextId)
+			return fmt.Errorf("context %q not found", contextId)
 		}
-		return nil, fmt.Errorf("failed to load context %q: %w", contextId, err)
+		return fmt.Errorf("failed to load context %q: %w", contextId, err)
 	}
-	return msgs, nil
+	return nil
 }
 
 func selectSubagentTools(allowedTools map[string]*tool.Tool, toolNames []string) (map[string]*tool.Tool, bool, error) {

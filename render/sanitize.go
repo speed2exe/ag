@@ -8,16 +8,22 @@ import (
 // sanitizeTerminal strips ANSI/OSC/CSI/DCS escape sequences and dangerous C0/C1
 // control characters from untrusted LLM/tool text while preserving newlines,
 // tabs, and printable runes.
-func sanitizeTerminal(s string) string {
-	return sanitizeANSI(s, false)
-}
+func sanitizeTerminal(s string) string { return sanitizeANSI(s, false) }
 
 // sanitizeRenderedANSI strips non-SGR escape sequences (OSC, DCS, APC, PM, SOS,
 // non-SGR CSI, 2-byte/nF ESC sequences, bare ESC, and C1 escape sequences) and
 // C0/C1 control characters (except '\n' and '\t') from rendered ANSI output,
 // while preserving valid SGR CSI sequences (\x1b[[0-9;:]*m).
-func sanitizeRenderedANSI(s string) string {
-	return sanitizeANSI(s, true)
+func sanitizeRenderedANSI(s string) string { return sanitizeANSI(s, true) }
+
+// decodeByteOrRune decodes the UTF-8 rune at s[i:], preserving invalid raw
+// single bytes (0x80..0x9f) as their byte value so raw C1 controls are caught.
+func decodeByteOrRune(s string, i int) (rune, int) {
+	r, size := utf8.DecodeRuneInString(s[i:])
+	if r == utf8.RuneError && size == 1 {
+		return rune(s[i]), 1
+	}
+	return r, size
 }
 
 func sanitizeANSI(s string, keepSGR bool) string {
@@ -33,28 +39,48 @@ func sanitizeANSI(s string, keepSGR bool) string {
 
 	for i := 0; i < len(s); {
 		c := s[i]
-		if c == '\x1b' {
-			var next byte
+		var (
+			code rune
+			body int
+		)
+		switch {
+		case c == '\x1b':
 			if i+1 < len(s) {
-				next = s[i+1]
+				code = rune(s[i+1])
 			}
-			var end int
-			switch next {
-			case '[':
-				// CSI: preserve only valid SGR (\x1b[[0-9;:]*m) when keepSGR is true.
-				var isSGR bool
-				end, isSGR = scanCSI(s, i+2)
-				if keepSGR && isSGR {
-					i = end
-					continue
-				}
-			case ']':
-				// OSC: terminated by BEL (\x07), ST (\x1b\\), C1 ST (\u009c), CAN/SUB, or ESC.
-				end = skipStringEscape(s, i+2, true)
-			case 'P', 'X', '^', '_':
-				// DCS, SOS, PM, APC: terminated by ST (\x1b\\), C1 ST (\u009c), CAN/SUB, or ESC.
-				end = skipStringEscape(s, i+2, false)
-			default:
+			body = i + 2
+		case c < 0x80:
+			if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f {
+				drop(i, i+1)
+			}
+			i++
+			continue
+		default:
+			r, size := decodeByteOrRune(s, i)
+			if r < 0x80 || r > 0x9f {
+				i += size
+				continue
+			}
+			// Map C1 controls (0x80..0x9f) onto their 7-bit ESC+Fe equivalents (0x40..0x5f).
+			code = r - 0x40
+			body = i + size
+		}
+
+		var end int
+		switch code {
+		case '[': // CSI (7-bit or C1 0x9b); only 7-bit SGR is preserved when keepSGR is true.
+			var isSGR bool
+			end, isSGR = scanCSI(s, body)
+			if keepSGR && c == '\x1b' && isSGR {
+				i = end
+				continue
+			}
+		case ']': // OSC (7-bit or C1 0x9d)
+			end = skipStringEscape(s, body, true)
+		case 'P', 'X', '^', '_': // DCS, SOS, PM, APC (7-bit or C1 0x90/0x98/0x9e/0x9f)
+			end = skipStringEscape(s, body, false)
+		default:
+			if c == '\x1b' {
 				// 2-byte / nF ESC sequence (intermediate 0x20..0x2f + final 0x30..0x7e) or bare ESC.
 				end = i + 1
 				for end < len(s) && s[end] >= 0x20 && s[end] <= 0x2f {
@@ -63,39 +89,12 @@ func sanitizeANSI(s string, keepSGR bool) string {
 				if end < len(s) && s[end] >= 0x30 && s[end] <= 0x7e {
 					end++
 				}
+			} else {
+				end = body
 			}
-			drop(i, end)
-			i = end
-			continue
 		}
-		if c < 0x80 {
-			if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f {
-				drop(i, i+1)
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			r = rune(c)
-		}
-		if r >= 0x80 && r <= 0x9f {
-			var end int
-			switch r {
-			case 0x9b: // C1 CSI
-				end, _ = scanCSI(s, i+size)
-			case 0x9d: // C1 OSC
-				end = skipStringEscape(s, i+size, true)
-			case 0x90, 0x98, 0x9e, 0x9f: // C1 DCS, SOS, PM, APC
-				end = skipStringEscape(s, i+size, false)
-			default:
-				end = i + size
-			}
-			drop(i, end)
-			i = end
-			continue
-		}
-		i += size
+		drop(i, end)
+		i = end
 	}
 	if last == 0 {
 		return s
@@ -136,8 +135,8 @@ func skipStringEscape(s string, i int, allowBEL bool) int {
 			return i
 		}
 		if c >= 0x80 {
-			r, size := utf8.DecodeRuneInString(s[i:])
-			if r == 0x9c || (r == utf8.RuneError && size == 1 && c == 0x9c) { // UTF-8 C1 ST (U+009C) or raw C1 ST
+			r, size := decodeByteOrRune(s, i)
+			if r == 0x9c { // UTF-8 C1 ST (U+009C) or raw C1 ST
 				return i + size
 			}
 			i += size

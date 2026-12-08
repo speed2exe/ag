@@ -139,23 +139,24 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 		{name: "string json", tool: &tool.Tool{Name: "str", InputSchema: []byte(`"object"`)}},
 		{name: "number json", tool: &tool.Tool{Name: "num", InputSchema: []byte("123")}},
 	}
+	identity := func(_ *tool.Tool, schema map[string]any) map[string]any { return schema }
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := unmarshalToolSchema[map[string]any](tc.tool); err == nil {
+			if _, err := MapTools([]*tool.Tool{tc.tool}, identity); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
 	}
 
-	got, err := unmarshalToolSchema[map[string]any](&tool.Tool{
+	got, err := MapTools([]*tool.Tool{{
 		Name:        "ok",
 		InputSchema: []byte(`  {"type":"object"}  `),
-	})
+	}}, identity)
 	if err != nil {
 		t.Fatalf("unexpected error for valid schema: %v", err)
 	}
-	if got["type"] != "object" {
-		t.Fatalf("got schema %v, want type=object", got)
+	if got[0]["type"] != "object" {
+		t.Fatalf("got schema %v, want type=object", got[0])
 	}
 }
 

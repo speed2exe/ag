@@ -228,10 +228,7 @@ func buildRequestHandler(
 	handlerOpts := []a2asrv.RequestHandlerOption{
 		a2asrv.WithTaskStore(taskStore),
 		a2asrv.WithPushNotifications(pushStore, pushSender),
-		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{
-			store: taskStore,
-			limit: maxReferenceTasks,
-		}),
+		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{store: taskStore}),
 		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
 	}
@@ -421,27 +418,24 @@ func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServer
 }
 
 // cappedReferencedTasksLoader implements a2asrv.ExecutorContextInterceptor to
-// deduplicate and load up to limit referenced tasks into execCtx.RelatedTasks
-// without mutating execCtx.Message.ReferenceTasks.
+// deduplicate and load up to maxReferenceTasks referenced tasks into
+// execCtx.RelatedTasks without mutating execCtx.Message.ReferenceTasks.
 type cappedReferencedTasksLoader struct {
 	store taskstore.Store
-	limit int
 }
 
-var _ a2asrv.ExecutorContextInterceptor = (*cappedReferencedTasksLoader)(nil)
-
 func (c *cappedReferencedTasksLoader) Intercept(ctx context.Context, execCtx *a2asrv.ExecutorContext) (context.Context, error) {
-	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 || c.store == nil || c.limit <= 0 {
+	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 || c.store == nil {
 		return ctx, nil
 	}
-	capHint := min(len(execCtx.Message.ReferenceTasks), c.limit)
+	capHint := min(len(execCtx.Message.ReferenceTasks), maxReferenceTasks)
 	seen := make(map[a2a.TaskID]bool, capHint)
 	tasks := make([]*a2a.Task, 0, capHint)
 	for _, id := range execCtx.Message.ReferenceTasks {
 		if id == "" || seen[id] {
 			continue
 		}
-		if len(seen) >= c.limit {
+		if len(seen) >= maxReferenceTasks {
 			break
 		}
 		seen[id] = true

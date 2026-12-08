@@ -40,11 +40,6 @@ static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
 	}
 }
 
-static int ag_lua_is_cancelled(lua_State *state) {
-	lua_pushboolean(state, ag_cancel_flag_is_set(state));
-	return 1;
-}
-
 static int ag_lua_install_hook(lua_State *state) {
 	lua_State *co = lua_tothread(state, 1);
 	if (co != NULL && lua_gethook(state) != NULL) {
@@ -121,7 +116,7 @@ static int ag_set_io_stream(lua_State *state, const char *name, FILE *file) {
 
 static int ag_configure_runtime(lua_State *state) {
 	const char *setup =
-		"local is_cancelled, install_hook = ... "
+		"local install_hook = ... "
 		"local stdout, select, tostring, error, type = io.stdout, select, tostring, error, type "
 		// Strip process-destructive, shell-spawning, thread-unsafe, and native-loader APIs
 		// (including Lua 5.4 C library searchers: searcher_C at 3, searcher_Croot at 4).
@@ -151,26 +146,15 @@ static int ag_configure_runtime(lua_State *state) {
 		"  local co = safe_create(fn) "
 		"  return function(...) return check_resume(resume(co, ...)) end "
 		"end "
-		"local function check_cancel(ok, ...) "
-		"  if not ok and is_cancelled() then error('Lua execution cancelled') end "
-		"  return ok, ... "
-		"end "
-		"local function wrap_pcall(orig) "
-		"  return function(...) return check_cancel(orig(...)) end "
-		"end "
-		"pcall, xpcall = wrap_pcall(pcall), wrap_pcall(xpcall) "
-		"local function check_text_mode(mode) "
-		"  return mode == nil or mode == 't' "
-		"end "
 		"local orig_load = load "
 		"function load(chunk, chunkname, mode, ...) "
-		"  if not check_text_mode(mode) then return nil, 'binary chunks are not allowed' end "
+		"  if mode ~= nil and mode ~= 't' then return nil, 'binary chunks are not allowed' end "
 		"  return orig_load(chunk, chunkname, 't', ...) "
 		"end "
 		"local orig_loadfile = loadfile "
 		"local function safe_loadfile(filename, mode, ...) "
 		"  if type(filename) ~= 'string' then return nil, 'filename must be a string' end "
-		"  if not check_text_mode(mode) then return nil, 'binary chunks are not allowed' end "
+		"  if mode ~= nil and mode ~= 't' then return nil, 'binary chunks are not allowed' end "
 		"  return orig_loadfile(filename, 't', ...) "
 		"end "
 		"loadfile = safe_loadfile "
@@ -194,9 +178,8 @@ static int ag_configure_runtime(lua_State *state) {
 	if (status != LUA_OK) {
 		return status;
 	}
-	lua_pushcfunction(state, ag_lua_is_cancelled);
 	lua_pushcfunction(state, ag_lua_install_hook);
-	return lua_pcall(state, 2, 0, 0);
+	return lua_pcall(state, 1, 0, 0);
 }
 
 void ag_lua_close(ag_lua_session *sess) {

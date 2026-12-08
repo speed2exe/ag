@@ -29,24 +29,16 @@ type focusParser struct {
 
 func (p *focusParser) feed(data []byte) {
 	for _, b := range data {
-		if b == 0x1b {
+		switch {
+		case b == 0x1b:
 			p.state = 1
-			continue
-		}
-		switch p.state {
-		case 1:
-			if b == '[' {
-				p.state = 2
-			} else {
-				p.state = 0
-			}
-		case 2:
-			switch b {
-			case 'I':
-				p.focused = true
-			case 'O':
-				p.focused = false
-			}
+		case p.state == 1 && b == '[':
+			p.state = 2
+		case p.state == 2 && b == 'I':
+			p.focused, p.state = true, 0
+		case p.state == 2 && b == 'O':
+			p.focused, p.state = false, 0
+		default:
 			p.state = 0
 		}
 	}
@@ -57,7 +49,6 @@ func (p *focusParser) feed(data []byte) {
 // to readline so focus reporting and terminal settings are restored.
 type focusTracker struct {
 	fd          int
-	isTTY       bool
 	printer     *printer.Printer
 	origTermios *unix.Termios
 	wakeR       *os.File
@@ -65,6 +56,12 @@ type focusTracker struct {
 	wg          sync.WaitGroup
 	focused     atomic.Bool
 	stopOnce    sync.Once
+}
+
+func restoreTermios(fd int, orig *unix.Termios) {
+	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, orig); err != nil {
+		log.Warnf("failed to restore terminal state after focus tracking: %v", err)
+	}
 }
 
 // startFocusTracker enables xterm focus reporting and switches stdin to
@@ -90,11 +87,9 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 		return nil
 	}
 
-	ft, err := startFocusWatcher(stdinFd, true, p, termios)
+	ft, err := startFocusWatcher(stdinFd, p, termios)
 	if err != nil {
-		if restoreErr := unix.IoctlSetTermios(stdinFd, ioctlWriteTermios, termios); restoreErr != nil {
-			log.Warnf("failed to restore terminal state after focus tracking: %v", restoreErr)
-		}
+		restoreTermios(stdinFd, termios)
 		log.Warnf("failed to start focus watcher: %v", err)
 		return nil
 	}
@@ -103,14 +98,13 @@ func startFocusTracker(p *printer.Printer) *focusTracker {
 	return ft
 }
 
-func startFocusWatcher(fd int, isTTY bool, p *printer.Printer, origTermios *unix.Termios) (*focusTracker, error) {
+func startFocusWatcher(fd int, p *printer.Printer, origTermios *unix.Termios) (*focusTracker, error) {
 	wakeR, wakeW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	ft := &focusTracker{
 		fd:          fd,
-		isTTY:       isTTY,
 		printer:     p,
 		origTermios: origTermios,
 		wakeR:       wakeR,
@@ -146,24 +140,11 @@ func (ft *focusTracker) watch() {
 		if nr <= 0 {
 			// With VMIN=0, VTIME=0 on a TTY, a 0-byte read means no bytes were
 			// ready (spurious POLLIN), not EOF.
-			return 0, ft.isTTY && revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) == 0
+			return 0, ft.origTermios != nil && revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) == 0
 		}
 		parser.feed(buf[:nr])
 		ft.focused.Store(parser.focused)
 		return nr, true
-	}
-
-	drain := func() {
-		stdinOnly := pollFds[:1]
-		for range 16 {
-			n, err := pollRetry(stdinOnly, 0)
-			if err != nil || n <= 0 || stdinOnly[0].Revents&unix.POLLIN == 0 {
-				return
-			}
-			if nr, ok := readAndFeed(stdinOnly[0].Revents); !ok || nr == 0 {
-				return
-			}
-		}
 	}
 
 	for {
@@ -176,7 +157,16 @@ func (ft *focusTracker) watch() {
 			}
 		}
 		if pollFds[1].Revents != 0 {
-			drain()
+			stdinOnly := pollFds[:1]
+			for range 16 {
+				n, err := pollRetry(stdinOnly, 0)
+				if err != nil || n <= 0 || stdinOnly[0].Revents&unix.POLLIN == 0 {
+					return
+				}
+				if nr, ok := readAndFeed(stdinOnly[0].Revents); !ok || nr == 0 {
+					return
+				}
+			}
 			return
 		}
 		if pollFds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
@@ -200,9 +190,7 @@ func (ft *focusTracker) Stop() bool {
 		ft.wg.Wait()
 		_ = ft.wakeR.Close()
 		if ft.origTermios != nil {
-			if err := unix.IoctlSetTermios(ft.fd, ioctlWriteTermios, ft.origTermios); err != nil {
-				log.Warnf("failed to restore terminal state after focus tracking: %v", err)
-			}
+			restoreTermios(ft.fd, ft.origTermios)
 		}
 	})
 	return ft.focused.Load()

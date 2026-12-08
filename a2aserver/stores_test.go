@@ -33,7 +33,7 @@ func TestContextMapStoreNullFile(t *testing.T) {
 }
 
 func TestKeyedLockCancelAndEviction(t *testing.T) {
-	var locks keyedLock[string]
+	var locks keyedLock
 
 	unlock, err := locks.lock(t.Context(), "ctx1")
 	if err != nil {

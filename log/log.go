@@ -9,12 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 )
 
 var (
-	logger  atomic.Pointer[stdlog.Logger]
-	mu      sync.Mutex
+	mu      sync.RWMutex
+	logger  *stdlog.Logger
 	logFile *os.File
 )
 
@@ -37,7 +36,7 @@ func Init(path string) error {
 	}
 	oldFile := logFile
 	logFile = f
-	logger.Store(stdlog.New(f, "", stdlog.LstdFlags))
+	logger = stdlog.New(f, "", stdlog.LstdFlags)
 	if oldFile != nil {
 		_ = oldFile.Close()
 	}
@@ -52,7 +51,7 @@ func Close() error {
 }
 
 func closeLocked() error {
-	logger.Store(nil)
+	logger = nil
 	if logFile == nil {
 		return nil
 	}
@@ -62,8 +61,10 @@ func closeLocked() error {
 }
 
 func logf(prefix, format string, v ...any) {
-	if l := logger.Load(); l != nil {
-		l.Printf(prefix+format, v...)
+	mu.RLock()
+	defer mu.RUnlock()
+	if logger != nil {
+		logger.Printf(prefix+format, v...)
 	}
 }
 

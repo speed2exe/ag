@@ -117,13 +117,8 @@ func negotiateOutputMode(supported, accepted []string) (string, error) {
 }
 
 func mediaTypeMatches(pattern, candidate string) bool {
-	if pattern == "*/*" || pattern == candidate {
-		return true
-	}
-	if prefix, ok := strings.CutSuffix(pattern, "/*"); ok {
-		return strings.HasPrefix(candidate, prefix+"/")
-	}
-	return false
+	prefix, wild := strings.CutSuffix(pattern, "/*")
+	return pattern == "*/*" || pattern == candidate || (wild && strings.HasPrefix(candidate, prefix+"/"))
 }
 
 func assemblePrompt(execCtx *a2asrv.ExecutorContext, msgText string) (string, error) {

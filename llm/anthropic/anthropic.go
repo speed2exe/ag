@@ -72,18 +72,16 @@ func (u *usageAccumulator) toModel() *models.TokenUsage {
 	}
 }
 
-type thinkingBlockBuf struct {
-	thinking  strings.Builder
-	signature strings.Builder
-}
-
 type streamState struct {
 	thoughts        *thoughtCache
 	usage           usageAccumulator
 	stopReason      anthropic.StopReason
 	sawMessageStop  bool
-	thinkingBlocks  map[int64]*thinkingBlockBuf
-	toolBlocks      map[int64]bool
+	activeBlock     int64
+	inThinking      bool
+	thinking        strings.Builder
+	signature       strings.Builder
+	inTool          bool
 	pendingThoughts []anthropic.ContentBlockParamUnion
 }
 
@@ -97,13 +95,15 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 	case "content_block_delta":
 		return s.handleBlockDelta(anEvent)
 	case "content_block_stop":
-		if blk, ok := s.thinkingBlocks[anEvent.Index]; ok {
-			if blk.signature.Len() > 0 {
-				s.pendingThoughts = append(s.pendingThoughts, anthropic.NewThinkingBlock(blk.signature.String(), blk.thinking.String()))
+		if anEvent.Index == s.activeBlock {
+			if s.inThinking && s.signature.Len() > 0 {
+				s.pendingThoughts = append(s.pendingThoughts, anthropic.NewThinkingBlock(s.signature.String(), s.thinking.String()))
 			}
-			delete(s.thinkingBlocks, anEvent.Index)
+			s.inThinking = false
+			s.thinking.Reset()
+			s.signature.Reset()
+			s.inTool = false
 		}
-		delete(s.toolBlocks, anEvent.Index)
 	case "message_delta":
 		u := anEvent.Usage
 		s.usage.update(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, u.OutputTokensDetails.ThinkingTokens)
@@ -116,15 +116,16 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 
 func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion) models.Event {
 	cb := anEvent.ContentBlock
+	s.activeBlock = anEvent.Index
+	s.inThinking = false
+	s.thinking.Reset()
+	s.signature.Reset()
+	s.inTool = false
 	switch cb.Type {
 	case "thinking":
-		if s.thinkingBlocks == nil {
-			s.thinkingBlocks = make(map[int64]*thinkingBlockBuf)
-		}
-		blk := &thinkingBlockBuf{}
-		blk.thinking.WriteString(cb.Thinking)
-		blk.signature.WriteString(cb.Signature)
-		s.thinkingBlocks[anEvent.Index] = blk
+		s.inThinking = true
+		s.thinking.WriteString(cb.Thinking)
+		s.signature.WriteString(cb.Signature)
 		if cb.Thinking != "" {
 			return &models.OutputReasoning{Reasoning: cb.Thinking}
 		}
@@ -140,10 +141,7 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 		if cb.ID == "" || cb.Name == "" {
 			return nil
 		}
-		if s.toolBlocks == nil {
-			s.toolBlocks = make(map[int64]bool)
-		}
-		s.toolBlocks[anEvent.Index] = true
+		s.inTool = true
 		s.thoughts.Put(cb.ID, s.pendingThoughts)
 		s.pendingThoughts = nil
 		return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
@@ -153,24 +151,25 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 
 func (s *streamState) handleBlockDelta(anEvent anthropic.MessageStreamEventUnion) models.Event {
 	delta := anEvent.Delta
+	sameBlock := anEvent.Index == s.activeBlock
 	switch delta.Type {
 	case "thinking_delta":
-		if blk, ok := s.thinkingBlocks[anEvent.Index]; ok {
-			blk.thinking.WriteString(delta.Thinking)
+		if sameBlock && s.inThinking {
+			s.thinking.WriteString(delta.Thinking)
 		}
 		if delta.Thinking != "" {
 			return &models.OutputReasoning{Reasoning: delta.Thinking}
 		}
 	case "signature_delta":
-		if blk, ok := s.thinkingBlocks[anEvent.Index]; ok {
-			blk.signature.WriteString(delta.Signature)
+		if sameBlock && s.inThinking {
+			s.signature.WriteString(delta.Signature)
 		}
 	case "text_delta":
 		if delta.Text != "" {
 			return &models.OutputText{Text: delta.Text}
 		}
 	case "input_json_delta":
-		if delta.PartialJSON != "" && s.toolBlocks[anEvent.Index] {
+		if sameBlock && s.inTool && delta.PartialJSON != "" {
 			return &models.OutputFnArgs{Args: delta.PartialJSON}
 		}
 	}
@@ -209,18 +208,13 @@ func (c *Client) GenerateStream(
 		defer stream.Close()
 
 		state := streamState{thoughts: &c.thoughts}
-		for stream.Next() {
+		for ctx.Err() == nil && stream.Next() {
 			if out := state.handleEvent(stream.Current()); out != nil {
 				emit(out)
 			}
-			if ctx.Err() != nil {
-				return nil
-			}
 		}
 
-		if u := state.usage.toModel(); !u.IsZero() {
-			emit(u)
-		}
+		provider.EmitUsage(emit, state.usage.toModel())
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
 		}

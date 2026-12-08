@@ -22,8 +22,6 @@ const (
 	// luaMaxResultNodes bounds total values visited while converting a Lua result
 	// (preventing exponential DAG blowup from shared subtables).
 	luaMaxResultNodes = 100000
-	// luaMaxStringBytes bounds any single Lua string converted to Go.
-	luaMaxStringBytes = 10 * 1024 * 1024
 	// luaMaxResultBytes bounds total string bytes copied from Lua into Go across
 	// an entire return value (preventing shared-string amplification OOM).
 	luaMaxResultBytes = 16 * 1024 * 1024
@@ -79,7 +77,7 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 func (d *luaDecoder) readString(index C.int) (string, error) {
 	var length C.size_t
 	text := C.lua_tolstring(d.state, index, &length)
-	if length > luaMaxStringBytes || int(length) > d.bytes {
+	if length > C.size_t(d.bytes) {
 		return "", errLuaResultTooLarge
 	}
 	d.bytes -= int(length)

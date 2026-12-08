@@ -14,11 +14,10 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 )
 
-const maxCachedRenderers = 16
-
 var (
-	rendererMu   sync.Mutex
-	glamourCache = make(map[int]*glamour.TermRenderer)
+	rendererMu     sync.Mutex
+	cachedWidth    = -1
+	cachedRenderer *glamour.TermRenderer
 )
 
 // renderText renders Markdown, JSON, or YAML text for an ANSI terminal wrapped
@@ -54,10 +53,8 @@ func fencedCodeBlock(lang, body string) string {
 func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	termWidth = max(0, termWidth)
 	rendererMu.Lock()
-	r, ok := glamourCache[termWidth]
-	if !ok {
-		var err error
-		r, err = glamour.NewTermRenderer(
+	if cachedRenderer == nil || cachedWidth != termWidth {
+		r, err := glamour.NewTermRenderer(
 			glamour.WithStyles(glamourStyle()),
 			glamour.WithWordWrap(termWidth),
 		)
@@ -65,12 +62,9 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 			rendererMu.Unlock()
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
-		if len(glamourCache) >= maxCachedRenderers {
-			clear(glamourCache)
-		}
-		glamourCache[termWidth] = r
+		cachedWidth, cachedRenderer = termWidth, r
 	}
-	rendered, err := r.Render(s)
+	rendered, err := cachedRenderer.Render(s)
 	rendererMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
@@ -142,53 +136,16 @@ func trimANSISpace(s string, trimLeft bool) string {
 	return leadingANSI.String() + s[start:lastEnd] + trailingANSI.String()
 }
 
-func clearStylePrimitive(s *ansi.StylePrimitive) {
-	s.Prefix = ""
-	s.Suffix = ""
-	s.BlockPrefix = ""
-	s.BlockSuffix = ""
-}
-
 var glamourStyle = sync.OnceValue(func() ansi.StyleConfig {
 	style := styles.DraculaStyleConfig
-
-	for _, s := range []*ansi.StyleBlock{
-		&style.Document,
-		&style.BlockQuote,
-		&style.Paragraph,
-		&style.Heading,
-		&style.H1,
-		&style.H2,
-		&style.H3,
-		&style.H4,
-		&style.H5,
-		&style.H6,
-		&style.Code,
-		&style.CodeBlock.StyleBlock,
-		&style.Table.StyleBlock,
-		&style.DefinitionList,
-		&style.HTMLBlock,
-		&style.HTMLSpan,
-	} {
-		s.Margin = new(uint)
-		s.Indent = new(uint)
-		s.IndentToken = new(string)
-		clearStylePrimitive(&s.StylePrimitive)
-	}
-
-	for _, s := range []*ansi.StylePrimitive{
-		&style.List.StylePrimitive,
-		&style.Text,
-		&style.Strikethrough,
-		&style.Emph,
-		&style.Strong,
-		&style.HorizontalRule,
-		&style.Link,
-		&style.LinkText,
-		&style.Image,
-		&style.ImageText,
-	} {
-		clearStylePrimitive(s)
+	zero := new(uint)
+	style.Document.BlockPrefix, style.Document.BlockSuffix, style.Document.Margin = "", "", zero
+	style.BlockQuote.Indent = zero
+	style.CodeBlock.Margin = zero
+	style.Table.Margin = zero
+	style.Heading.BlockSuffix = ""
+	for _, h := range []*ansi.StyleBlock{&style.H1, &style.H2, &style.H3, &style.H4, &style.H5, &style.H6} {
+		h.Prefix = ""
 	}
 	return style
 })

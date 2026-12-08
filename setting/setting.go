@@ -102,10 +102,11 @@ func defaultSettings() Settings {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not determine home directory: %v\n", err)
 	} else if homeDir != "" {
-		instructionPath = filepath.Join(homeDir, ".ag", "instruction.md")
-		sessionPath = filepath.Join(homeDir, ".ag", "sessions.json")
-		dbPath = filepath.Join(homeDir, ".ag", "sqlite3.db")
-		a2aDataDir = filepath.Join(homeDir, ".ag", "a2a")
+		agDir := filepath.Join(homeDir, ".ag")
+		instructionPath = filepath.Join(agDir, "instruction.md")
+		sessionPath = filepath.Join(agDir, "sessions.json")
+		dbPath = filepath.Join(agDir, "sqlite3.db")
+		a2aDataDir = filepath.Join(agDir, "a2a")
 	}
 	return Settings{
 		LogFilePath:                 "./ag.log",
@@ -143,10 +144,9 @@ func InitA2AServer() (*Settings, error) {
 
 func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
-	defs := p.flagDefsForMode(m)
-	if err := p.parseWithDefs(m, defs, os.Args[1:], os.LookupEnv); err != nil {
+	if err := p.parse(m, os.Args[1:], os.LookupEnv); err != nil {
 		if errors.Is(err, errHelp) {
-			printHelp(os.Stdout, os.Args[0], defs, m)
+			printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(m), m)
 			os.Exit(0)
 		}
 		return nil, err
@@ -155,15 +155,7 @@ func initWithMode(m mode) (*Settings, error) {
 }
 
 func (p *Settings) parse(m mode, argv []string, lookupEnv func(string) (string, bool)) error {
-	return p.parseWithDefs(m, p.flagDefsForMode(m), argv, lookupEnv)
-}
-
-func (p *Settings) parseWithDefs(
-	m mode,
-	defs []flagDef,
-	argv []string,
-	lookupEnv func(string) (string, bool),
-) error {
+	defs := p.flagDefsForMode(m)
 	cliArgs, err := parseCliArgs(argv, defs)
 	if err != nil {
 		return fmt.Errorf("error parsing command-line arguments: %w", err)

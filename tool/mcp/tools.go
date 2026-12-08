@@ -13,16 +13,16 @@ import (
 )
 
 func convertGoSDKTool(session *mcp.ClientSession, serverName string, mt *mcp.Tool) (*tool.Tool, error) {
-	rawSchema := mt.InputSchema
-	if rawSchema == nil {
-		rawSchema = map[string]any{"type": "object"}
-	}
-	schema, err := json.Marshal(rawSchema, json.Deterministic(true))
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal input schema: %w", err)
-	}
-	if jsontext.Value(schema).Kind() != '{' {
-		return nil, fmt.Errorf("input schema must be a JSON object, got %s", schema)
+	schema := []byte(`{"type":"object"}`)
+	if mt.InputSchema != nil {
+		var err error
+		schema, err = json.Marshal(mt.InputSchema, json.Deterministic(true))
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal input schema: %w", err)
+		}
+		if jsontext.Value(schema).Kind() != '{' {
+			return nil, fmt.Errorf("input schema must be a JSON object, got %s", schema)
+		}
 	}
 	return &tool.Tool{
 		Name:        serverName + "_" + mt.Name,

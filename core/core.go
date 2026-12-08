@@ -46,14 +46,14 @@ func newContextID() string {
 	return fmt.Sprintf("%s-%x", time.Now().Format(time.RFC3339Nano), suffix)
 }
 
-type turnContextScopeKey struct{}
+type turnKey struct{}
 
 // AllowTurnContext authorizes contextId for continuation within the active
 // Agent.Run turn bound to ctx (for example, after a subagent persists a new
 // context). It is a no-op if ctx is not associated with an active turn.
 func AllowTurnContext(ctx context.Context, contextId string) {
-	if scope, _ := ctx.Value(turnContextScopeKey{}).(*sync.Map); scope != nil && contextId != "" {
-		scope.Store(contextId, struct{}{})
+	if r, _ := ctx.Value(turnKey{}).(*turnRunner); r != nil && contextId != "" {
+		r.ctxScope.Store(contextId, struct{}{})
 	}
 }
 
@@ -62,11 +62,11 @@ func AllowTurnContext(ctx context.Context, contextId string) {
 // contexts referenced in its loaded history, or contexts added via
 // AllowTurnContext).
 func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
-	scope, _ := ctx.Value(turnContextScopeKey{}).(*sync.Map)
-	if scope == nil || contextId == "" {
+	r, _ := ctx.Value(turnKey{}).(*turnRunner)
+	if r == nil || contextId == "" {
 		return false
 	}
-	_, ok := scope.Load(contextId)
+	_, ok := r.ctxScope.Load(contextId)
 	return ok
 }
 
@@ -211,8 +211,7 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan mo
 // runToolLoop executes repeated LLM calls and tool invocations until the model
 // produces a turn with no tool calls or ctx is cancelled.
 func (r *turnRunner) runToolLoop(ctx context.Context) {
-	ctx = context.WithValue(ctx, compactRequestKey{}, &r.compactReq)
-	ctx = context.WithValue(ctx, turnContextScopeKey{}, &r.ctxScope)
+	ctx = context.WithValue(ctx, turnKey{}, r)
 
 	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
 	for _, t := range r.agent.Tools {

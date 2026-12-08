@@ -1,8 +1,6 @@
 package skill
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -12,8 +10,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
-
-const maxFrontmatterLineBytes = 1024 * 1024 // 1 MiB
 
 func canonicalKey(p string) string {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
@@ -112,38 +108,29 @@ func loadSkillFile(filePath string) (*Skill, error) {
 }
 
 func readFrontmatter(filePath string) ([]byte, error) {
-	f, err := os.Open(filePath)
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxFrontmatterLineBytes)
-
-	// First line must be "---" (skip BOM if present).
-	if !scanner.Scan() {
-		if err := scanner.Err(); err != nil {
-			return nil, err
-		}
-	}
-	if strings.TrimRight(strings.TrimPrefix(scanner.Text(), "\xef\xbb\xbf"), " \t\r") != "---" {
+	content := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+	first, rest, hasRest := strings.Cut(content, "\n")
+	if strings.TrimRight(first, " \t\r") != "---" {
 		return nil, errors.New("SKILL.md must begin with YAML frontmatter (---)")
 	}
-
-	var buf bytes.Buffer
-	for scanner.Scan() {
-		line := scanner.Text()
+	if !hasRest {
+		return nil, errors.New("SKILL.md has unclosed frontmatter (missing closing ---)")
+	}
+	for pos := 0; pos < len(rest); {
+		line, next, ok := strings.Cut(rest[pos:], "\n")
 		// Closing delimiter must start at column 0 so indented "---" inside
 		// multiline YAML block scalars does not prematurely end frontmatter.
 		if strings.TrimRight(line, " \t\r") == "---" {
-			return buf.Bytes(), nil
+			return []byte(rest[:pos]), nil
 		}
-		buf.WriteString(line)
-		buf.WriteByte('\n')
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+		if !ok {
+			break
+		}
+		pos = len(rest) - len(next)
 	}
 	return nil, errors.New("SKILL.md has unclosed frontmatter (missing closing ---)")
 }

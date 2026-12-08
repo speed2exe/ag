@@ -11,8 +11,8 @@ import (
 //   - AgentResponse, AgentReasoning, and interleaved OutputErr messages, and
 //   - collected tool calls for the step.
 type stepCollector struct {
-	reasoning   strings.Builder
-	text        strings.Builder
+	buf         strings.Builder
+	isReasoning bool
 	messages    []models.Message
 	currentTool *models.ToolCall
 	currentArgs strings.Builder
@@ -23,8 +23,8 @@ type stepCollector struct {
 func (c *stepCollector) collect(event models.Event) {
 	switch e := event.(type) {
 	case *models.OutputFnCall:
-		c.flushOutput()
-		c.flushToolCall()
+		c.flushBuf()
+		c.flushToolCall(true)
 		if e.CallId != "" && e.Name != "" {
 			c.currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
 		}
@@ -33,59 +33,52 @@ func (c *stepCollector) collect(event models.Event) {
 			c.currentArgs.WriteString(e.Args)
 		}
 	case *models.OutputReasoning:
-		c.flushToolCall()
-		c.flushText()
-		c.reasoning.WriteString(e.Reasoning)
+		c.flushToolCall(true)
+		c.writeOutput(true, e.Reasoning)
 	case *models.OutputText:
-		c.flushToolCall()
-		c.flushReasoning()
-		c.text.WriteString(e.Text)
+		c.flushToolCall(true)
+		c.writeOutput(false, e.Text)
 	case *models.OutputErr:
-		c.flushOutput()
-		c.discardToolCall()
+		c.flushBuf()
+		c.flushToolCall(false)
 		c.messages = append(c.messages, e)
 		c.hasErr = true
 	}
 }
 
 func (c *stepCollector) finalize() {
-	c.flushOutput()
-	c.flushToolCall()
+	c.flushBuf()
+	c.flushToolCall(true)
 }
 
-func (c *stepCollector) flushOutput() {
-	c.flushText()
-	c.flushReasoning()
+func (c *stepCollector) writeOutput(reasoning bool, s string) {
+	if c.isReasoning != reasoning {
+		c.flushBuf()
+		c.isReasoning = reasoning
+	}
+	c.buf.WriteString(s)
 }
 
-func (c *stepCollector) flushText() {
-	if c.text.Len() == 0 {
+func (c *stepCollector) flushBuf() {
+	if c.buf.Len() == 0 {
 		return
 	}
-	c.messages = append(c.messages, &models.AgentResponse{Text: c.text.String()})
-	c.text.Reset()
-}
-
-func (c *stepCollector) flushReasoning() {
-	if c.reasoning.Len() == 0 {
-		return
+	if c.isReasoning {
+		c.messages = append(c.messages, &models.AgentReasoning{Reasoning: c.buf.String()})
+	} else {
+		c.messages = append(c.messages, &models.AgentResponse{Text: c.buf.String()})
 	}
-	c.messages = append(c.messages, &models.AgentReasoning{Reasoning: c.reasoning.String()})
-	c.reasoning.Reset()
+	c.buf.Reset()
 }
 
-func (c *stepCollector) flushToolCall() {
-	if c.currentTool != nil {
+func (c *stepCollector) flushToolCall(keep bool) {
+	if keep && c.currentTool != nil {
 		// Some models (e.g. GLM) emit an empty arguments string for tools that
 		// take no parameters instead of "{}". Default to an empty JSON object so
 		// downstream JSON decoding does not fail and the call is not dropped.
 		c.currentTool.Args = cmp.Or(strings.TrimSpace(c.currentArgs.String()), "{}")
 		c.toolCalls = append(c.toolCalls, c.currentTool)
 	}
-	c.discardToolCall()
-}
-
-func (c *stepCollector) discardToolCall() {
 	c.currentTool = nil
 	c.currentArgs.Reset()
 }
