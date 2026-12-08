@@ -22,29 +22,21 @@ const (
 	maxRelatedTasksBytes  = 256 << 10 // 256 KiB cap across all referenced tasks
 )
 
-type preparedSendKey struct{}
-
-type preparedSend struct {
-	outputMediaType string
-	msgText         string
-}
-
-func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (preparedSend, error) {
-	outputMediaType, err := negotiateOutputMode(supportedOutputModes, acceptedOutputModes)
+func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (outputMediaType, msgText string, err error) {
+	outputMediaType, err = negotiateOutputMode(supportedOutputModes, acceptedOutputModes)
 	if err != nil {
-		return preparedSend{}, err
+		return "", "", err
 	}
-	msgText, err := formatMessageParts(parts)
+	msgText, err = formatMessageParts(parts)
 	if err != nil {
-		return preparedSend{}, err
+		return "", "", err
 	}
-	return preparedSend{outputMediaType: outputMediaType, msgText: msgText}, nil
+	return outputMediaType, msgText, nil
 }
 
 // sendValidationInterceptor validates SendMessage / SendStreamingMessage
 // parameters (output modes, message parts, non-empty content) before a2asrv
-// mutates any stored task, and passes the prepared result in ctx to avoid
-// parsing/formatting parts twice.
+// mutates any stored task.
 type sendValidationInterceptor struct {
 	a2asrv.PassthroughCallInterceptor
 	outputModes []string
@@ -65,15 +57,15 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	prep, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
+	_, msgText, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
 	if err != nil {
 		return ctx, nil, err
 	}
 	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
-	if prep.msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
+	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
 	}
-	return context.WithValue(ctx, preparedSendKey{}, prep), nil, nil
+	return ctx, nil, nil
 }
 
 func parseOutputModes(outputModes []string) []string {

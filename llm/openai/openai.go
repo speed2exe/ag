@@ -156,7 +156,17 @@ func (c *Client) GenerateStream(
 	if len(inputItems) == 0 {
 		return provider.ErrorStream(errors.New("no non-empty messages to send to OpenAI API"))
 	}
-	respTools, err := toResponsesTools(tools)
+	respTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
+		fn := &responses.FunctionToolParam{
+			Name:       t.Name,
+			Parameters: params,
+			Strict:     openai.Bool(false),
+		}
+		if t.Description != "" {
+			fn.Description = openai.String(t.Description)
+		}
+		return responses.ToolUnionParam{OfFunction: fn}
+	})
 	if err != nil {
 		return provider.ErrorStream(err)
 	}
@@ -219,18 +229,4 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 		},
 	})
 	return input
-}
-
-func toResponsesTools(tools []*tool.Tool) ([]responses.ToolUnionParam, error) {
-	return provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
-		fn := &responses.FunctionToolParam{
-			Name:       t.Name,
-			Parameters: params,
-			Strict:     openai.Bool(false),
-		}
-		if t.Description != "" {
-			fn.Description = openai.String(t.Description)
-		}
-		return responses.ToolUnionParam{OfFunction: fn}
-	})
 }

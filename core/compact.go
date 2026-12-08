@@ -2,20 +2,23 @@ package core
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/speed2exe/ag/models"
 )
 
-type compactRequest struct {
-	mu           sync.Mutex
-	requested    bool
-	instructions string
-}
+//go:embed prompts/before_user_prompt.md
+var promptBeforeLastUserPrompt string
+
+//go:embed prompts/after_user_prompt.md
+var promptAfterLastUserPrompt string
+
+//go:embed prompts/compact.md
+var promptCompact string
 
 // RequestCompact schedules conversation compaction for the active Agent.Run
 // loop bound to ctx. It returns false if ctx is not associated with an active loop.
@@ -24,32 +27,13 @@ func RequestCompact(ctx context.Context, instructions string) bool {
 	if r == nil {
 		return false
 	}
-	r.compactReq.add(instructions)
-	return true
-}
-
-func (r *compactRequest) add(instructions string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.requested = true
+	r.compactRequested = true
 	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
-		if r.instructions != "" {
-			r.instructions += "\n"
-		}
-		r.instructions += trimmed
+		r.compactNotes = append(r.compactNotes, trimmed)
 	}
-}
-
-func (r *compactRequest) take() (bool, string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.requested {
-		return false, ""
-	}
-	instructions := r.instructions
-	r.requested = false
-	r.instructions = ""
-	return true, instructions
+	r.mu.Unlock()
+	return true
 }
 
 // maybeSummarizeBeforeUserPrompt summarizes prior conversation history when it
@@ -103,7 +87,12 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 // compact tool or when completed loop steps reach nextAutoCompactStep.
 // Returns false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
-	requested, compactInstructions := r.compactReq.take()
+	r.mu.Lock()
+	requested := r.compactRequested
+	compactInstructions := strings.Join(r.compactNotes, "\n")
+	r.compactRequested = false
+	r.compactNotes = nil
+	r.mu.Unlock()
 	if !requested && (r.nextAutoCompactStep <= 0 || r.step < r.nextAutoCompactStep) {
 		return true
 	}

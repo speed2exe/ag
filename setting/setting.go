@@ -155,7 +155,8 @@ func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
 	if err := p.parse(m, os.Args[0], os.Args[1:], os.LookupEnv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fs := p.flagSet(os.Args[0], m)
+			defaults := defaultSettings()
+			fs := defaults.flagSet(os.Args[0], m)
 			fs.SetOutput(os.Stdout)
 			fs.Usage()
 			os.Exit(0)

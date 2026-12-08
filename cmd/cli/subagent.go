@@ -24,25 +24,23 @@ func newSubagentObserver(p *printer.Printer) *subagentObserver {
 	}
 }
 
-func (o *subagentObserver) printContextID(ctxID string) {
+func (o *subagentObserver) printEvent(ep *render.EventPrinter, ev models.Event) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	ep.Print(ev)
+}
+
+func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
+	ep.FinishCurrentOutput()
 	if ctxID != "" {
 		o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
 	}
 }
 
-// printRoot serializes root-agent event rendering against concurrent subagent
-// observation callbacks sharing the same terminal Printer.
-func (o *subagentObserver) printRoot(ev models.Event) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.stack[0].Print(ev)
-}
-
 func (o *subagentObserver) finishRoot(ctxID string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.stack[0].FinishCurrentOutput()
-	o.printContextID(ctxID)
+	o.finishLocked(o.stack[0], ctxID)
 }
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
@@ -53,11 +51,7 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.stack = append(o.stack, ep)
 	o.mu.Unlock()
 
-	onEvent := func(ev models.Event) {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		ep.Print(ev)
-	}
+	onEvent := func(ev models.Event) { o.printEvent(ep, ev) }
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -66,8 +60,7 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 			return
 		}
 		o.stack = slices.Delete(o.stack, idx+1, idx+2)
-		ep.FinishCurrentOutput()
-		o.printContextID(ctxID)
+		o.finishLocked(ep, ctxID)
 		o.p.UnIndent()
 	}
 	return onEvent, onDone

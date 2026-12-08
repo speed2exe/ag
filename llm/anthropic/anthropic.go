@@ -96,9 +96,57 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 		u := anEvent.Message.Usage
 		s.usage.update(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, 0)
 	case "content_block_start":
-		return s.handleBlockStart(anEvent)
+		cb := anEvent.ContentBlock
+		s.activeBlock = anEvent.Index
+		s.resetBlock()
+		switch cb.Type {
+		case "thinking":
+			s.blockType = "thinking"
+			s.thinking.WriteString(cb.Thinking)
+			s.signature.WriteString(cb.Signature)
+			if cb.Thinking != "" {
+				return &models.OutputReasoning{Reasoning: cb.Thinking}
+			}
+		case "text":
+			if cb.Text != "" {
+				return &models.OutputText{Text: cb.Text}
+			}
+		case "redacted_thinking":
+			if cb.Data != "" {
+				s.pendingThoughts = append(s.pendingThoughts, anthropic.NewRedactedThinkingBlock(cb.Data))
+			}
+		case "tool_use":
+			if cb.ID != "" && cb.Name != "" {
+				s.blockType = "tool_use"
+				s.thoughts.Put(cb.ID, s.pendingThoughts)
+				s.pendingThoughts = nil
+				return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
+			}
+		}
 	case "content_block_delta":
-		return s.handleBlockDelta(anEvent)
+		delta := anEvent.Delta
+		sameBlock := anEvent.Index == s.activeBlock
+		switch delta.Type {
+		case "thinking_delta":
+			if sameBlock && s.blockType == "thinking" {
+				s.thinking.WriteString(delta.Thinking)
+			}
+			if delta.Thinking != "" {
+				return &models.OutputReasoning{Reasoning: delta.Thinking}
+			}
+		case "signature_delta":
+			if sameBlock && s.blockType == "thinking" {
+				s.signature.WriteString(delta.Signature)
+			}
+		case "text_delta":
+			if delta.Text != "" {
+				return &models.OutputText{Text: delta.Text}
+			}
+		case "input_json_delta":
+			if sameBlock && s.blockType == "tool_use" && delta.PartialJSON != "" {
+				return &models.OutputFnArgs{Args: delta.PartialJSON}
+			}
+		}
 	case "content_block_stop":
 		if anEvent.Index == s.activeBlock {
 			if s.blockType == "thinking" && s.signature.Len() > 0 {
@@ -116,65 +164,6 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 	return nil
 }
 
-func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion) models.Event {
-	cb := anEvent.ContentBlock
-	s.activeBlock = anEvent.Index
-	s.resetBlock()
-	switch cb.Type {
-	case "thinking":
-		s.blockType = "thinking"
-		s.thinking.WriteString(cb.Thinking)
-		s.signature.WriteString(cb.Signature)
-		if cb.Thinking != "" {
-			return &models.OutputReasoning{Reasoning: cb.Thinking}
-		}
-	case "text":
-		if cb.Text != "" {
-			return &models.OutputText{Text: cb.Text}
-		}
-	case "redacted_thinking":
-		if cb.Data != "" {
-			s.pendingThoughts = append(s.pendingThoughts, anthropic.NewRedactedThinkingBlock(cb.Data))
-		}
-	case "tool_use":
-		if cb.ID == "" || cb.Name == "" {
-			return nil
-		}
-		s.blockType = "tool_use"
-		s.thoughts.Put(cb.ID, s.pendingThoughts)
-		s.pendingThoughts = nil
-		return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
-	}
-	return nil
-}
-
-func (s *streamState) handleBlockDelta(anEvent anthropic.MessageStreamEventUnion) models.Event {
-	delta := anEvent.Delta
-	sameBlock := anEvent.Index == s.activeBlock
-	switch delta.Type {
-	case "thinking_delta":
-		if sameBlock && s.blockType == "thinking" {
-			s.thinking.WriteString(delta.Thinking)
-		}
-		if delta.Thinking != "" {
-			return &models.OutputReasoning{Reasoning: delta.Thinking}
-		}
-	case "signature_delta":
-		if sameBlock && s.blockType == "thinking" {
-			s.signature.WriteString(delta.Signature)
-		}
-	case "text_delta":
-		if delta.Text != "" {
-			return &models.OutputText{Text: delta.Text}
-		}
-	case "input_json_delta":
-		if sameBlock && s.blockType == "tool_use" && delta.PartialJSON != "" {
-			return &models.OutputFnArgs{Args: delta.PartialJSON}
-		}
-	}
-	return nil
-}
-
 // GenerateStream streams a Messages API response as models.Event values.
 func (c *Client) GenerateStream(
 	ctx context.Context,
@@ -186,12 +175,30 @@ func (c *Client) GenerateStream(
 	if len(anthropicMsgs) == 0 {
 		return provider.ErrorStream(errors.New("no non-empty messages to send to Anthropic API"))
 	}
-	anthropicTools, err := toAnthropicTools(tools)
+	anthropicTools, err := provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
+		// Drop non-functional JSON Schema metadata like $schema to keep
+		// ExtraFields deterministic for prompt caching.
+		delete(schema.ExtraFields, "$schema")
+		tp := &anthropic.ToolParam{
+			InputSchema: schema,
+			Name:        t.Name,
+		}
+		if t.Description != "" {
+			tp.Description = anthropic.String(t.Description)
+		}
+		return anthropic.ToolUnionParam{OfTool: tp}
+	})
 	if err != nil {
 		return provider.ErrorStream(err)
 	}
+	systemBlocks := make([]anthropic.TextBlockParam, 0, len(instructions))
+	for _, instruction := range instructions {
+		if instruction != "" {
+			systemBlocks = append(systemBlocks, anthropic.TextBlockParam{Text: instruction})
+		}
+	}
 	params := anthropic.MessageNewParams{
-		System:       toSystemPrompt(instructions),
+		System:       systemBlocks,
 		Messages:     anthropicMsgs,
 		Model:        c.model,
 		Tools:        anthropicTools,
@@ -331,30 +338,4 @@ func appendToolCalls(res []anthropic.MessageParam, items []*models.ToolCall, tho
 	}
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
 	return appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
-}
-
-func toAnthropicTools(tools []*tool.Tool) ([]anthropic.ToolUnionParam, error) {
-	return provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
-		// Drop non-functional JSON Schema metadata like $schema to keep
-		// ExtraFields deterministic for prompt caching.
-		delete(schema.ExtraFields, "$schema")
-		tp := &anthropic.ToolParam{
-			InputSchema: schema,
-			Name:        t.Name,
-		}
-		if t.Description != "" {
-			tp.Description = anthropic.String(t.Description)
-		}
-		return anthropic.ToolUnionParam{OfTool: tp}
-	})
-}
-
-func toSystemPrompt(instructions []string) []anthropic.TextBlockParam {
-	blocks := make([]anthropic.TextBlockParam, 0, len(instructions))
-	for _, instruction := range instructions {
-		if instruction != "" {
-			blocks = append(blocks, anthropic.TextBlockParam{Text: instruction})
-		}
-	}
-	return blocks
 }

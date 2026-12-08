@@ -41,14 +41,14 @@ go build ./... && go vet ./... && go test -race ./...
 
 ## Repository Layout
 
-- `cmd/cli/` — Interactive/piped CLI entrypoint (`main.go`), REPL loop & prompt
-  execution (`repl.go`), session persistence (`session.go`, `session_lock*.go`),
-  and subagent render coordination (`subagent.go`).
+- `cmd/cli/` — Interactive/piped CLI entrypoint and REPL loop (`main.go`),
+  session persistence (`session.go`, `session_lock*.go`), and subagent render
+  coordination (`subagent.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
 - `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
-  and `AGENTS.md` discovery in `app.go`) and recursive subagent scoping
-  (`subagent.go`) used by both `cmd/cli` and `cmd/a2a`.
+  `AGENTS.md` discovery, and recursive subagent scoping in `app.go`) used by both
+  `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
     limits, send validation, and capped referenced-task loading
@@ -60,8 +60,8 @@ go build ./... && go vet ./... && go test -race ./...
     filtering/pagination/projection
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
-  step event collector (`stream.go`), automatic/on-demand compaction
-  (`compact.go`), and embedded compaction prompts (`prompts.go`, `prompts/*.md`).
+  automatic/on-demand compaction (`compact.go`), and embedded compaction prompts
+  (`prompts/*.md`).
 - `llm/` — `Model` interface (`llm.go`), shared provider helpers & generic
   `ThoughtCache` (`llm/internal/provider/`), and provider clients:
   - `llm/anthropic/` — Anthropic Messages API
@@ -76,9 +76,8 @@ go build ./... && go vet ./... && go test -race ./...
 - `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
   (`json.go`), and implementations:
   - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (C Lua bridge in
-    `lua_bridge.h`/`lua_bridge.c`, runner in `lua.go`, value decoder in
-    `lua_decode.go`), `compact` (wired via `CompactRequester` callback; does not
-    import `core`)
+    `lua_bridge.h`/`lua_bridge.c`, runner and value decoder in `lua.go`),
+    `compact` (wired via `CompactRequester` callback; does not import `core`)
   - `tool/mcp/` — MCP server config loader and transport/session client
     (`client.go`), and tool adapters (`tools.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery (`client.go`), HTTP/gRPC transports &
@@ -126,8 +125,8 @@ go build ./... && go vet ./... && go test -race ./...
     (`messageTypes`) and handled in all three providers (`llm/anthropic`,
     `llm/openai`, `llm/gemini`) — providers panic and `SaveContext` returns an
     error on unknown message types.
-  - New `models.Event` types should be checked against `core/stream.go`
-    (`stepCollector`) and `render/event_printer.go` (`EventPrinter`).
+  - New `models.Event` types should be checked against `core/core.go`
+    (`runModelStep`) and `render/event_printer.go` (`EventPrinter`).
 - **Adding a built-in tool**: Define its name constant and input/output structs
   in `models/tools.go`, build it with `tool.NewJSONTool` in `tool/builtin/`
   (JSON schema is derived automatically via
@@ -138,7 +137,7 @@ go build ./... && go vet ./... && go test -race ./...
   `json.Deterministic(true)` to `encoding/json/v2` `json.Marshal` calls (v2
   iterates Go maps in random order by default) so prompts and tool payloads
   stay cacheable across turns.
-- **Subagent isolation**: `(*Runtime).newAgentTool` in `app/subagent.go` binds
+- **Subagent isolation**: `(*Runtime).newAgentTool` in `app/app.go` binds
   each `agent` tool to an immutable allow-listed tool map and `skill.Skills`
   subset, re-scoping nested `agent` tools so subagents cannot escalate beyond
   their parent's permissions.

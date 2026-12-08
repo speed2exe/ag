@@ -70,15 +70,6 @@ func (s *streamState) addThoughtSignature(sig *string) {
 	}
 }
 
-func (s *streamState) beginHopIfEnded() {
-	if !s.hopEnded {
-		return
-	}
-	s.committedUsage.Add(s.hopUsage)
-	s.hopUsage = models.TokenUsage{}
-	s.hopEnded = false
-}
-
 func (s *streamState) totalUsage() *models.TokenUsage {
 	tot := s.committedUsage
 	tot.Add(s.hopUsage)
@@ -145,7 +136,16 @@ func (c *Client) GenerateStream(
 	if len(steps) == 0 {
 		return provider.ErrorStream(errors.New("no non-empty messages to send to Gemini API"))
 	}
-	geminiTools, err := toTools(tools)
+	geminiTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
+		fn := interactions.Function{
+			Name:       new(t.Name),
+			Parameters: params,
+		}
+		if t.Description != "" {
+			fn.Description = new(t.Description)
+		}
+		return interactions.NewTool(fn)
+	})
 	if err != nil {
 		return provider.ErrorStream(err)
 	}
@@ -199,16 +199,22 @@ func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent)
 		return nil
 	}
 	switch ev.Data.Type {
-	case interactions.InteractionSSEEventTypeInteractionCreated:
-		s.beginHopIfEnded()
+	case interactions.InteractionSSEEventTypeInteractionCreated,
+		interactions.InteractionSSEEventTypeStepStart,
+		interactions.InteractionSSEEventTypeStepDelta,
+		interactions.InteractionSSEEventTypeStepStop:
+		if s.hopEnded {
+			s.committedUsage.Add(s.hopUsage)
+			s.hopUsage = models.TokenUsage{}
+			s.hopEnded = false
+		}
+	}
+	switch ev.Data.Type {
 	case interactions.InteractionSSEEventTypeStepStart:
-		s.beginHopIfEnded()
 		return s.handleStepStart(ev.GetDataStepStart())
 	case interactions.InteractionSSEEventTypeStepDelta:
-		s.beginHopIfEnded()
 		s.handleStepDelta(ev.GetDataStepDelta())
 	case interactions.InteractionSSEEventTypeStepStop:
-		s.beginHopIfEnded()
 		if stop := ev.GetDataStepStop(); stop != nil {
 			if i := s.fnCallIndex(stop.Index); i >= 0 {
 				call := s.fnCalls[i]
@@ -339,19 +345,6 @@ func (c *Client) toSteps(messages []models.Message) []interactions.Step {
 		},
 	})
 	return steps
-}
-
-func toTools(tools []*tool.Tool) ([]interactions.Tool, error) {
-	return provider.MapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
-		fn := interactions.Function{
-			Name:       new(t.Name),
-			Parameters: params,
-		}
-		if t.Description != "" {
-			fn.Description = new(t.Description)
-		}
-		return interactions.NewTool(fn)
-	})
 }
 
 func deref[T any](p *T) (v T) {

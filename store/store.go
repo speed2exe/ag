@@ -261,21 +261,17 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 
 		messages := make([]models.Message, 0, len(rawMsgs))
 		for _, msg := range rawMsgs {
+			chunk := []models.Message{msg}
 			if ctxMsg, ok := msg.(*models.ContextId); ok {
-				prevCtxMessages, err := load(ctxMsg.Id, depth+1)
-				if err != nil {
+				var err error
+				if chunk, err = load(ctxMsg.Id, depth+1); err != nil {
 					return nil, err
 				}
-				if len(messages)+len(prevCtxMessages) > maxLoadedMessages {
-					return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
-				}
-				messages = append(messages, prevCtxMessages...)
-				continue
 			}
-			if len(messages) >= maxLoadedMessages {
+			if len(messages)+len(chunk) > maxLoadedMessages {
 				return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
 			}
-			messages = append(messages, msg)
+			messages = append(messages, chunk...)
 		}
 		cache[id] = messages
 		return messages, nil

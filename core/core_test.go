@@ -204,7 +204,7 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 			},
 			events:              events,
 			messages:            history,
-			compactReq:          compactRequest{requested: true},
+			compactRequested:    true,
 			step:                1,
 			nextAutoCompactStep: 5,
 		}
@@ -570,7 +570,7 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 				},
 				events:              make(chan models.Event, 16),
 				messages:            []models.Message{&models.UserPrompt{Text: "task"}},
-				compactReq:          compactRequest{requested: true},
+				compactRequested:    true,
 				step:                step,
 				nextAutoCompactStep: 5,
 			}

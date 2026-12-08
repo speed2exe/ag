@@ -226,7 +226,7 @@ func (r *Runtime) buildInstructions() []string {
 	if content := r.loadInstructionFile(r.Settings.InstructionPath); content != "" {
 		instructions = append(instructions, content)
 	}
-	if s := r.loadAgentsMD("."); s != "" {
+	if s := r.loadAgentsMD(); s != "" {
 		instructions = append(instructions, s)
 	}
 	instructions = append(instructions, r.Skills.BuildInstructions()...)
@@ -256,22 +256,22 @@ func (r *Runtime) loadInstructionFile(path string) string {
 }
 
 // loadAgentsMD discovers and concatenates all AGENTS.md files from the nearest
-// .git root down to dir (or only dir if no .git root is found), outermost-first.
-func (r *Runtime) loadAgentsMD(dir string) string {
+// .git root down to the working directory (or only "." if no .git root is found),
+// outermost-first.
+func (r *Runtime) loadAgentsMD() string {
 	const filename = "AGENTS.md"
-	var dirs []string
-	if abs, err := filepath.Abs(dir); err != nil {
-		dirs = []string{dir}
-	} else {
-		for cur := abs; ; {
-			dirs = append(dirs, cur)
+	dirs := []string{"."}
+	if abs, err := filepath.Abs("."); err == nil {
+		dirs = []string{abs}
+		for cur, walked := abs, []string(nil); ; {
+			walked = append(walked, cur)
 			if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
-				slices.Reverse(dirs)
+				slices.Reverse(walked)
+				dirs = walked
 				break
 			}
 			parent := filepath.Dir(cur)
 			if parent == cur {
-				dirs = []string{abs}
 				break
 			}
 			cur = parent
@@ -287,4 +287,73 @@ func (r *Runtime) loadAgentsMD(dir string) string {
 		return ""
 	}
 	return "The following project instructions come from " + filename + " files found in this project:\n\n" + strings.Join(sections, "\n\n")
+}
+
+func (r *Runtime) newAgentTool(
+	allowedTools map[string]*tool.Tool,
+	allowedSkills *skill.Skills,
+	observer builtin.TurnObserver,
+	restrictContexts bool,
+) *tool.Tool {
+	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*builtin.SubagentTurn, error) {
+		if err := r.validateSubagentContext(ctx, contextId, restrictContexts); err != nil {
+			return nil, err
+		}
+
+		subTools := make(map[string]*tool.Tool, len(toolNames))
+		for _, name := range toolNames {
+			subTool, ok := allowedTools[name]
+			if !ok {
+				return nil, fmt.Errorf("tool %s not found", name)
+			}
+			subTools[name] = subTool
+		}
+
+		subSkills, err := allowedSkills.Subset(skillPaths)
+		if err != nil {
+			return nil, err
+		}
+
+		// Re-scope the agent tool when delegated so nested subagents cannot
+		// escalate beyond their parent's allow-listed tools, skills, or
+		// conversation lineage.
+		if _, ok := subTools[models.AgentToolName]; ok {
+			subTools[models.AgentToolName] = r.newAgentTool(subTools, subSkills, observer, true)
+		}
+
+		instructions := subSkills.BuildInstructions()
+		if slices.ContainsFunc(toolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
+			if s := r.A2aClients.BuildInstructions(); s != "" {
+				instructions = append(instructions, s)
+			}
+		}
+
+		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
+		stream, nextCtxID := subAgent.Run(ctx, contextId, prompt)
+		return &builtin.SubagentTurn{
+			Events:    stream,
+			ContextId: nextCtxID,
+		}, nil
+	}, observer)
+}
+
+func (r *Runtime) validateSubagentContext(ctx context.Context, contextId string, restrictContexts bool) error {
+	if contextId == "" {
+		return nil
+	}
+	if r.Store == nil {
+		return errors.New("context store is not configured")
+	}
+	// Check session/lineage scope before querying the store so
+	// unauthorized callers cannot probe arbitrary context IDs.
+	if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
+		return fmt.Errorf("context %q not found or not accessible", contextId)
+	}
+	if _, err := r.Store.LoadContext(contextId); err != nil {
+		if errors.Is(err, store.ErrContextNotFound) {
+			return fmt.Errorf("context %q not found", contextId)
+		}
+		return fmt.Errorf("failed to load context %q: %w", contextId, err)
+	}
+	return nil
 }

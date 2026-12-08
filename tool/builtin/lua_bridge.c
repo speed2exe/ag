@@ -2,38 +2,20 @@
 
 #include <lauxlib.h>
 #include <lualib.h>
-#include <stdatomic.h>
 #include <stdlib.h>
-#include <string.h>
 
 #define AG_LUA_CANCEL_HOOK_COUNT 10000
 
-struct ag_cancel_flag {
-	atomic_int canceled;
-};
-
-ag_cancel_flag *ag_cancel_flag_new(void) {
-	ag_cancel_flag *flag = malloc(sizeof(ag_cancel_flag));
+void ag_cancel_flag_set(int *flag) {
 	if (flag != NULL) {
-		atomic_init(&flag->canceled, 0);
+		__atomic_store_n(flag, 1, __ATOMIC_RELEASE);
 	}
-	return flag;
-}
-
-void ag_cancel_flag_set(ag_cancel_flag *flag) {
-	if (flag != NULL) {
-		atomic_store_explicit(&flag->canceled, 1, memory_order_release);
-	}
-}
-
-static int ag_cancel_flag_is_set(lua_State *state) {
-	ag_cancel_flag *flag = *(ag_cancel_flag **)lua_getextraspace(state);
-	return flag != NULL && atomic_load_explicit(&flag->canceled, memory_order_acquire) != 0;
 }
 
 static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
 	(void)ar;
-	if (ag_cancel_flag_is_set(state)) {
+	int *flag = *(int **)lua_getextraspace(state);
+	if (flag != NULL && __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0) {
 		// Re-arm at count=1 so cancellation fires immediately even if caught.
 		lua_sethook(state, ag_cancel_hook, LUA_MASKCOUNT, 1);
 		luaL_error(state, "Lua execution cancelled");
@@ -96,11 +78,6 @@ char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncate
 	}
 	*size = bytes_read;
 	return buffer;
-}
-
-static char *ag_lua_error_message(lua_State *state, const char *fallback) {
-	const char *message = lua_tostring(state, -1);
-	return strdup(message != NULL ? message : fallback);
 }
 
 static int ag_configure_runtime(lua_State *state) {
@@ -181,23 +158,22 @@ void ag_lua_close(ag_lua_session *sess) {
 	}
 }
 
-int ag_lua_run(
+const char *ag_lua_run(
 	ag_lua_session *sess,
 	const char *name,
 	const char *script,
 	size_t script_size,
-	ag_cancel_flag *cancel_flag,
-	char **error_message
+	int *cancel_flag
 ) {
 	static const char *const stream_names[AG_STREAM_COUNT] = {"stdin", "stdout", "stderr"};
-	*error_message = NULL;
 
 	sess->state = luaL_newstate();
 	if (sess->state == NULL) {
-		*error_message = strdup("failed to create Lua state");
-		return 1;
+		return "failed to create Lua state";
 	}
-	*(ag_cancel_flag **)lua_getextraspace(sess->state) = cancel_flag;
+
+	const char *err = NULL;
+	*(int **)lua_getextraspace(sess->state) = cancel_flag;
 
 	ag_open_safe_libs(sess->state);
 	lua_getglobal(sess->state, "io");
@@ -205,15 +181,15 @@ int ag_lua_run(
 		sess->streams[i] = tmpfile();
 		if (sess->streams[i] == NULL) {
 			lua_pop(sess->state, 1);
-			*error_message = strdup("failed to create Lua IO buffers");
-			return 1;
+			err = "failed to create Lua IO buffers";
+			goto done;
 		}
 		lua_getfield(sess->state, -1, stream_names[i]);
 		luaL_Stream *stream = luaL_testudata(sess->state, -1, LUA_FILEHANDLE);
 		if (stream == NULL) {
 			lua_pop(sess->state, 2);
-			*error_message = strdup("failed to redirect Lua IO streams");
-			return 1;
+			err = "failed to redirect Lua IO streams";
+			goto done;
 		}
 		stream->f = sess->streams[i];
 		lua_pop(sess->state, 1);
@@ -225,8 +201,9 @@ int ag_lua_run(
 	}
 
 	if (ag_configure_runtime(sess->state) != LUA_OK) {
-		*error_message = ag_lua_error_message(sess->state, "failed to configure Lua runtime");
-		return 1;
+		const char *msg = lua_tostring(sess->state, -1);
+		err = msg != NULL ? msg : "failed to configure Lua runtime";
+		goto done;
 	}
 
 	int status = luaL_loadbufferx(sess->state, script, script_size, name, "t");
@@ -234,8 +211,11 @@ int ag_lua_run(
 		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
 	}
 	if (status != LUA_OK) {
-		*error_message = ag_lua_error_message(sess->state, "unknown Lua error");
-		return 1;
+		const char *msg = lua_tostring(sess->state, -1);
+		err = msg != NULL ? msg : "unknown Lua error";
 	}
-	return 0;
+
+done:
+	*(int **)lua_getextraspace(sess->state) = NULL;
+	return err;
 }

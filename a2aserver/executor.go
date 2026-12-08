@@ -78,21 +78,17 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
 			return
 		}
-		prep, ok := ctx.Value(preparedSendKey{}).(preparedSend)
-		if !ok {
-			var err error
-			prep, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-		}
-		prompt, err := assemblePrompt(execCtx, prep.msgText)
+		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		e.executeTurn(ctx, execCtx, prep.outputMediaType, prompt, yield)
+		prompt, err := assemblePrompt(execCtx, msgText)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		e.executeTurn(ctx, execCtx, outputMediaType, prompt, yield)
 	}
 }
 

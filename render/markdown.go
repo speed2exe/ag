@@ -51,30 +51,31 @@ func fencedCodeBlock(lang, body string) string {
 	return fence + lang + "\n" + body + "\n" + fence
 }
 
-func renderGlamour(termWidth int, s string) (string, error) {
+func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
+	width := max(0, termWidth)
 	rendererMu.Lock()
-	defer rendererMu.Unlock()
-	if cachedRenderer == nil || cachedWidth != termWidth {
-		r, err := glamour.NewTermRenderer(
-			glamour.WithStyles(glamourStyle()),
-			glamour.WithWordWrap(termWidth),
-		)
+	if cachedRenderer == nil || cachedWidth != width {
+		style := styles.DraculaStyleConfig
+		zero := new(uint)
+		style.Document.BlockPrefix, style.Document.BlockSuffix, style.Document.Margin = "", "", zero
+		style.BlockQuote.Indent = zero
+		style.CodeBlock.Margin = zero
+		style.Table.Margin = zero
+		style.Heading.BlockSuffix = ""
+		for _, h := range []*ansi.StyleBlock{&style.H1, &style.H2, &style.H3, &style.H4, &style.H5, &style.H6} {
+			h.Prefix = ""
+		}
+		r, err := glamour.NewTermRenderer(glamour.WithStyles(style), glamour.WithWordWrap(width))
 		if err != nil {
+			rendererMu.Unlock()
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
-		cachedWidth, cachedRenderer = termWidth, r
+		cachedWidth, cachedRenderer = width, r
 	}
 	rendered, err := cachedRenderer.Render(s)
+	rendererMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
-	}
-	return rendered, nil
-}
-
-func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	rendered, err := renderGlamour(max(0, termWidth), s)
-	if err != nil {
-		return "", err
 	}
 	rendered = sanitizeRenderedANSI(rendered)
 
@@ -139,17 +140,3 @@ func trimANSISpace(s string, trimLeft bool) string {
 	}
 	return leadingANSI.String() + s[start:lastEnd] + trailingANSI.String()
 }
-
-var glamourStyle = sync.OnceValue(func() ansi.StyleConfig {
-	style := styles.DraculaStyleConfig
-	zero := new(uint)
-	style.Document.BlockPrefix, style.Document.BlockSuffix, style.Document.Margin = "", "", zero
-	style.BlockQuote.Indent = zero
-	style.CodeBlock.Margin = zero
-	style.Table.Margin = zero
-	style.Heading.BlockSuffix = ""
-	for _, h := range []*ansi.StyleBlock{&style.H1, &style.H2, &style.H3, &style.H4, &style.H5, &style.H6} {
-		h.Prefix = ""
-	}
-	return style
-})

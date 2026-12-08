@@ -2,10 +2,10 @@ package a2a
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"iter"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -112,13 +112,25 @@ type a2aInput[Req any] struct {
 	Req      Req    `json:",embed"`
 }
 
+var partSchemaOpts = func() *jsonschema.ForOptions {
+	partSchema, err := jsonschema.For[partInput](nil)
+	if err != nil {
+		panic(fmt.Errorf("failed to generate part json schema: %w", err))
+	}
+	return &jsonschema.ForOptions{
+		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+			reflect.TypeFor[a2acore.Part](): partSchema,
+		},
+	}
+}()
+
 func newTool[Req, Out any](
 	c *Clients,
 	name, desc string,
 	fn func(*a2aclient.Client, context.Context, *Req) (*Out, error),
 ) *tool.Tool {
 	fullName := ToolPrefix + name
-	s, err := jsonschema.For[Req](nil)
+	s, err := jsonschema.For[Req](partSchemaOpts)
 	if err != nil {
 		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", fullName, err))
 	}
@@ -173,7 +185,7 @@ type partInput struct {
 
 type sendMessageInput struct {
 	Text           string                     `json:"text,omitempty" jsonschema:"Plain text message content. Either text or parts must be provided."`
-	Parts          []partInput                `json:"parts,omitempty" jsonschema:"Structured content parts (each setting exactly one of text, url, raw, or data)."`
+	Parts          []a2acore.Part             `json:"parts,omitempty" jsonschema:"Structured content parts (each setting exactly one of text, url, raw, or data)."`
 	Role           a2acore.MessageRole        `json:"role,omitempty" jsonschema:"Message role: ROLE_USER (default) or ROLE_AGENT."`
 	MessageID      string                     `json:"messageId,omitempty" jsonschema:"Optional unique message ID; auto-generated if omitted."`
 	TaskID         a2acore.TaskID             `json:"taskId,omitempty" jsonschema:"Optional existing task ID to continue."`
@@ -201,12 +213,11 @@ func (in *sendMessageInput) toRequest() (*a2acore.SendMessageRequest, error) {
 	if in.Text != "" {
 		parts = append(parts, a2acore.NewTextPart(in.Text))
 	}
-	for i, p := range in.Parts {
-		part, err := p.toPart()
-		if err != nil {
-			return nil, fmt.Errorf("parts[%d]: %w", i, err)
+	for i := range in.Parts {
+		if in.Parts[i].Content == nil {
+			return nil, fmt.Errorf("parts[%d]: empty part", i)
 		}
-		parts = append(parts, part)
+		parts = append(parts, &in.Parts[i])
 	}
 	if len(parts) == 0 {
 		return nil, errors.New("either text or parts must be provided")
@@ -231,42 +242,5 @@ func (in *sendMessageInput) toRequest() (*a2acore.SendMessageRequest, error) {
 			Extensions:     in.Extensions,
 			Metadata:       in.MessageMeta,
 		},
-	}, nil
-}
-
-func (p partInput) toPart() (*a2acore.Part, error) {
-	var content a2acore.PartContent
-	count := 0
-	set := func(c a2acore.PartContent) {
-		content = c
-		count++
-	}
-	if p.Text != "" {
-		set(a2acore.Text(p.Text))
-	}
-	if p.URL != "" {
-		set(a2acore.URL(p.URL))
-	}
-	if p.Raw != "" {
-		raw, err := base64.StdEncoding.DecodeString(p.Raw)
-		if err != nil {
-			raw, err = base64.RawStdEncoding.DecodeString(p.Raw)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("invalid base64 in raw: %w", err)
-		}
-		set(a2acore.Raw(raw))
-	}
-	if p.Data != nil {
-		set(a2acore.Data{Value: p.Data})
-	}
-	if count != 1 {
-		return nil, fmt.Errorf("part must specify exactly one of text, url, raw, or data (got %d)", count)
-	}
-	return &a2acore.Part{
-		Content:   content,
-		Filename:  p.Filename,
-		MediaType: p.MediaType,
-		Metadata:  p.Metadata,
 	}, nil
 }

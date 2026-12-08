@@ -2,7 +2,6 @@ package render
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,8 +42,9 @@ type EventPrinter struct {
 
 	currentOutput outputKind
 
-	rewriteBuf   boundedBuffer
-	toolCallName string
+	rewriteBuf      strings.Builder
+	rewriteOverflow bool
+	toolCallName    string
 
 	totalTokens models.TokenUsage
 
@@ -95,8 +95,27 @@ func (ep *EventPrinter) stopSpinner() {
 	ep.stopSpin = nil
 }
 
-func (ep *EventPrinter) printBadge(bgColor string, trailing ...string) {
-	ep.printer.Print(append([]string{bgColor, " ", printer.Reset, " "}, trailing...)...)
+func badge(bgColor string) string {
+	return bgColor + " " + printer.Reset + " "
+}
+
+func (ep *EventPrinter) appendRewrite(s string) {
+	if ep.rewriteOverflow {
+		return
+	}
+	if ep.rewriteBuf.Len()+len(s) <= maxRewriteBufBytes {
+		ep.rewriteBuf.WriteString(s)
+		return
+	}
+	ep.rewriteBuf.Reset()
+	ep.rewriteOverflow = true
+}
+
+func (ep *EventPrinter) takeRewrite() (string, bool) {
+	text, overflow := ep.rewriteBuf.String(), ep.rewriteOverflow
+	ep.rewriteBuf.Reset()
+	ep.rewriteOverflow = false
+	return text, overflow
 }
 
 func (ep *EventPrinter) enterOutput(next outputKind) bool {
@@ -121,16 +140,16 @@ func (ep *EventPrinter) Print(event models.Event) {
 	switch e := event.(type) {
 	case *models.OutputText:
 		if ep.enterOutput(outputText) {
-			ep.printBadge(printer.BgWhite)
+			ep.printer.Print(badge(printer.BgWhite))
 		}
 		safe := sanitizeTerminal(e.Text)
 		if ep.printer.IsTTY() {
-			ep.rewriteBuf.append(safe)
+			ep.appendRewrite(safe)
 		}
 		ep.printer.Print(safe)
 	case *models.OutputReasoning:
 		if ep.enterOutput(outputReasoning) {
-			ep.printBadge(printer.BgBrightBlack, printer.ColorBrightBlack)
+			ep.printer.Print(badge(printer.BgBrightBlack), printer.ColorBrightBlack)
 		}
 		ep.printer.Print(sanitizeTerminal(e.Reasoning))
 	case *models.OutputFnCall:
@@ -141,14 +160,13 @@ func (ep *EventPrinter) Print(event models.Event) {
 		if ep.enterOutput(outputFnArgs) {
 			ep.printer.Print(printer.ColorCyan)
 		}
-		safe := sanitizeTerminal(e.Args)
 		if ep.printer.IsTTY() && (ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName) {
-			ep.rewriteBuf.append(e.Args)
+			ep.appendRewrite(e.Args)
 		}
-		ep.printer.Print(safe)
+		ep.printer.Print(sanitizeTerminal(e.Args))
 	case *models.OutputErr:
 		if ep.enterOutput(outputErr) {
-			ep.printBadge(printer.BgRed, printer.ColorRed)
+			ep.printer.Print(badge(printer.BgRed), printer.ColorRed)
 		}
 		ep.printer.Print(sanitizeTerminal(e.Err))
 	case *models.Spin:
@@ -160,10 +178,16 @@ func (ep *EventPrinter) Print(event models.Event) {
 		if e.Kind == models.LogWarn {
 			bg, fg = printer.BgRed, printer.ColorRed
 		}
-		ep.printBadge(bg, fg, sanitizeTerminal(e.Text), printer.Reset, "\n")
+		ep.printer.Print(badge(bg), fg, sanitizeTerminal(e.Text), printer.Reset, "\n")
 	case *models.TokenUsage:
 		ep.enterOutput(outputNone)
-		ep.accumulatePrint(e)
+		ep.totalTokens.Add(*e)
+		ep.printer.Print(badge(printer.BgYellow), printer.ColorYellow,
+			fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)",
+				e.InputTokens, e.InputTokensCached, e.OutputTokens, e.OutputTokensReasoning,
+				ep.totalTokens.InputTokens, ep.totalTokens.InputTokensCached, ep.totalTokens.OutputTokens, ep.totalTokens.OutputTokensReasoning),
+			printer.Reset, "\n",
+		)
 	case *models.ToolCalls:
 		ep.enterOutput(outputNone)
 		for _, toolCall := range e.Items {
@@ -173,16 +197,6 @@ func (ep *EventPrinter) Print(event models.Event) {
 	default:
 		ep.enterOutput(outputNone)
 	}
-}
-
-func (ep *EventPrinter) accumulatePrint(usage *models.TokenUsage) {
-	ep.totalTokens.Add(*usage)
-	ep.printBadge(printer.BgYellow, printer.ColorYellow,
-		fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)",
-			usage.InputTokens, usage.InputTokensCached, usage.OutputTokens, usage.OutputTokensReasoning,
-			ep.totalTokens.InputTokens, ep.totalTokens.InputTokensCached, ep.totalTokens.OutputTokens, ep.totalTokens.OutputTokensReasoning),
-		printer.Reset, "\n",
-	)
 }
 
 // FinishCurrentOutput stops any active spinner and finalizes any in-progress
@@ -204,11 +218,11 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 			ep.printer.Print(printer.Reset, "\n")
 		}
 	case outputText:
-		text, overflow := ep.rewriteBuf.take()
+		text, overflow := ep.takeRewrite()
 		if ep.printer.IsTTY() && !overflow && ep.rewriteTTY(
 			text, 0,
 			func(w int) (string, error) { return renderText(w, text) },
-			"markdown", printer.BgWhite, " ", printer.Reset, " ",
+			"markdown", badge(printer.BgWhite),
 		) {
 			return
 		}
@@ -225,7 +239,7 @@ func (ep *EventPrinter) rewriteTTY(
 	extraCols int,
 	renderFn func(width int) (string, error),
 	errLabel string,
-	prefix ...string,
+	prefix string,
 ) bool {
 	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
 	rendered, err := renderFn(termWidth - leftOffset)
@@ -235,7 +249,7 @@ func (ep *EventPrinter) rewriteTTY(
 	}
 	lines := countTextLines(rawText, termWidth, leftOffset, badgeWidth+leftOffset+extraCols)
 	clear := strings.Repeat(printer.ClearLine+printer.Up1Line, lines) + printer.ClearLine + "\r"
-	ep.printer.Print(slices.Concat([]string{clear}, prefix, []string{rendered, printer.Reset, "\n"})...)
+	ep.printer.Print(clear, prefix, rendered, printer.Reset, "\n")
 	return true
 }
 

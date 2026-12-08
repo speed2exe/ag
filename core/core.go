@@ -4,11 +4,13 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json/v2"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,7 +57,7 @@ func turnFromContext(ctx context.Context) *turnRunner {
 
 func allowTurnContext(ctx context.Context, contextId string) {
 	if r := turnFromContext(ctx); r != nil && contextId != "" {
-		r.ctxScope.Store(contextId, struct{}{})
+		r.allowContext(contextId)
 	}
 }
 
@@ -68,23 +70,37 @@ func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 	if r == nil || contextId == "" {
 		return false
 	}
-	_, ok := r.ctxScope.Load(contextId)
+	r.mu.Lock()
+	_, ok := r.ctxScope[contextId]
+	r.mu.Unlock()
 	return ok
 }
 
 // turnRunner holds all mutable state for a single Agent.Run invocation:
 // messages is the active context sent to the LLM, recorded is the delta (or
-// post-compaction snapshot) persisted to ContextStore, and compactReq captures
-// on-demand compaction requests from the compact tool.
+// post-compaction snapshot) persisted to ContextStore, and mu guards concurrent
+// access to ctxScope and on-demand compaction requests.
 type turnRunner struct {
 	agent               *Agent
 	events              chan<- models.Event
-	ctxScope            sync.Map
 	messages            []models.Message
 	recorded            []models.Message
-	compactReq          compactRequest
 	step                int
 	nextAutoCompactStep int
+
+	mu               sync.Mutex
+	ctxScope         map[string]struct{}
+	compactRequested bool
+	compactNotes     []string
+}
+
+func (r *turnRunner) allowContext(contextId string) {
+	r.mu.Lock()
+	if r.ctxScope == nil {
+		r.ctxScope = make(map[string]struct{})
+	}
+	r.ctxScope[contextId] = struct{}{}
+	r.mu.Unlock()
 }
 
 func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
@@ -123,7 +139,7 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
 		return
 	}
-	r.ctxScope.Store(ctxId, struct{}{})
+	r.allowContext(ctxId)
 	for _, msg := range messages {
 		tcs, ok := msg.(*models.ToolCalls)
 		if !ok || tcs == nil {
@@ -135,7 +151,7 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 			}
 			var out models.AgentOutput
 			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && out.ContextId != "" {
-				r.ctxScope.Store(out.ContextId, struct{}{})
+				r.allowContext(out.ContextId)
 			}
 		}
 	}
@@ -248,19 +264,83 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 	}
 }
 
-func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) *stepCollector {
-	var collector stepCollector
+type stepResult struct {
+	messages  []models.Message
+	toolCalls []*models.ToolCall
+	hasErr    bool
+}
+
+func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) *stepResult {
+	var (
+		res         stepResult
+		buf         strings.Builder
+		isReasoning bool
+		currentTool *models.ToolCall
+		currentArgs strings.Builder
+	)
+	flushBuf := func() {
+		if buf.Len() == 0 {
+			return
+		}
+		if isReasoning {
+			res.messages = append(res.messages, &models.AgentReasoning{Reasoning: buf.String()})
+		} else {
+			res.messages = append(res.messages, &models.AgentResponse{Text: buf.String()})
+		}
+		buf.Reset()
+	}
+	flushTool := func(keep bool) {
+		if keep && currentTool != nil {
+			// Some models (e.g. GLM) emit an empty arguments string for tools that
+			// take no parameters instead of "{}". Default to an empty JSON object so
+			// downstream JSON decoding does not fail and the call is not dropped.
+			currentTool.Args = cmp.Or(strings.TrimSpace(currentArgs.String()), "{}")
+			res.toolCalls = append(res.toolCalls, currentTool)
+		}
+		currentTool = nil
+		currentArgs.Reset()
+	}
+	writeOutput := func(reasoning bool, text string) {
+		flushTool(true)
+		if isReasoning != reasoning {
+			flushBuf()
+			isReasoning = reasoning
+		}
+		buf.WriteString(text)
+	}
+
 	for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
 		if !r.emit(ctx, ev) {
 			continue
 		}
-		collector.collect(ev)
+		switch e := ev.(type) {
+		case *models.OutputFnCall:
+			flushBuf()
+			flushTool(true)
+			if e.CallId != "" && e.Name != "" {
+				currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
+			}
+		case *models.OutputFnArgs:
+			if currentTool != nil {
+				currentArgs.WriteString(e.Args)
+			}
+		case *models.OutputReasoning:
+			writeOutput(true, e.Reasoning)
+		case *models.OutputText:
+			writeOutput(false, e.Text)
+		case *models.OutputErr:
+			flushBuf()
+			flushTool(false)
+			res.messages = append(res.messages, e)
+			res.hasErr = true
+		}
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	collector.finalize()
-	return &collector
+	flushBuf()
+	flushTool(true)
+	return &res
 }
 
 func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) string {
