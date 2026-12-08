@@ -140,7 +140,7 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 }
 
 func (r *turnRunner) summarizeMessagesAfterUserPrompt(ctx context.Context) ([]models.Message, error) {
-	idx := lastUserPromptIndex(r.messages)
+	idx := lastMessageIndex(r.messages, func(msg models.Message) bool { _, ok := msg.(*models.UserPrompt); return ok })
 	if idx == -1 {
 		return nil, errors.New("no user prompt found in messages")
 	}
@@ -167,7 +167,7 @@ func (r *turnRunner) compactMessages(ctx context.Context, compactInstructions st
 		return nil, err
 	}
 	// Preserve the latest user prompt (if present) followed by the compacted summary.
-	if idx := lastUserPromptIndex(r.messages); idx != -1 {
+	if idx := lastMessageIndex(r.messages, func(msg models.Message) bool { _, ok := msg.(*models.UserPrompt); return ok }); idx != -1 {
 		return []models.Message{r.messages[idx], summary}, nil
 	}
 	return []models.Message{summary}, nil
@@ -198,13 +198,6 @@ func lastMessageIndex(messages []models.Message, match func(models.Message) bool
 		}
 	}
 	return -1
-}
-
-func lastUserPromptIndex(messages []models.Message) int {
-	return lastMessageIndex(messages, func(msg models.Message) bool {
-		_, ok := msg.(*models.UserPrompt)
-		return ok
-	})
 }
 
 func (r *turnRunner) summarizeMessagesWithPrompt(
@@ -240,28 +233,26 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		sumErr error
 	)
 	for e := range r.agent.Model.GenerateStream(sumCtx, r.agent.Instructions, r.agent.Tools, request) {
-		if sumErr != nil {
+		if sumErr != nil || ctx.Err() != nil {
 			continue
 		}
 		switch ev := e.(type) {
-		case *models.OutputText, *models.TokenUsage, *models.OutputReasoning:
-			if !r.emit(ctx, ev) {
-				sumErr = ctx.Err()
-				continue
+		case *models.OutputText:
+			if r.emit(ctx, ev) {
+				sb.WriteString(ev.Text)
 			}
-			if ot, ok := ev.(*models.OutputText); ok {
-				sb.WriteString(ot.Text)
-			}
+		case *models.TokenUsage, *models.OutputReasoning:
+			r.emit(ctx, ev)
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
 			cancel()
 		}
 	}
-	if sumErr != nil {
-		return nil, sumErr
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if sumErr != nil {
+		return nil, sumErr
 	}
 	if strings.TrimSpace(sb.String()) == "" {
 		return nil, errors.New("summarization produced empty output")

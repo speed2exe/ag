@@ -5,7 +5,7 @@ import (
 	"errors"
 	"maps"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -27,41 +27,19 @@ type requestInputOutput struct {
 type inputRequestKey struct{}
 
 type inputRequest struct {
-	mu        sync.Mutex
-	requested bool
-	prompt    string
-	metadata  map[string]any
-}
-
-func withInputRequest(ctx context.Context, req *inputRequest) context.Context {
-	return context.WithValue(ctx, inputRequestKey{}, req)
+	val atomic.Pointer[requestInputInput]
 }
 
 func (r *inputRequest) set(prompt string, metadata map[string]any) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.requested = true
-	r.prompt = prompt
+	var meta map[string]any
 	if len(metadata) > 0 {
-		r.metadata = maps.Clone(metadata)
-	} else {
-		r.metadata = nil
+		meta = maps.Clone(metadata)
 	}
+	r.val.Store(&requestInputInput{Prompt: prompt, Metadata: meta})
 }
 
 func (r *inputRequest) isRequested() bool {
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.requested
-}
-
-func (r *inputRequest) get() (bool, string, map[string]any) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.requested, r.prompt, maps.Clone(r.metadata)
+	return r != nil && r.val.Load() != nil
 }
 
 // requestInputTool returns the built-in A2A server tool that lets the agent
@@ -120,7 +98,7 @@ func buildInputRequiredEvent(
 	statusEv := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, msg)
 	if len(inputMeta) > 0 {
 		msg.Metadata = maps.Clone(inputMeta)
-		statusEv.Metadata = inputMeta
+		statusEv.Metadata = maps.Clone(inputMeta)
 	}
 	return statusEv
 }

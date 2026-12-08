@@ -48,39 +48,13 @@ func newContextID() string {
 
 type turnContextScopeKey struct{}
 
-type turnContextScope struct {
-	mu      sync.RWMutex
-	allowed map[string]struct{}
-}
-
-func (s *turnContextScope) allow(contextId string) {
-	if s == nil || contextId == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.allowed == nil {
-		s.allowed = make(map[string]struct{})
-	}
-	s.allowed[contextId] = struct{}{}
-}
-
-func (s *turnContextScope) isAllowed(contextId string) bool {
-	if s == nil || contextId == "" {
-		return false
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.allowed[contextId]
-	return ok
-}
-
 // AllowTurnContext authorizes contextId for continuation within the active
 // Agent.Run turn bound to ctx (for example, after a subagent persists a new
 // context). It is a no-op if ctx is not associated with an active turn.
 func AllowTurnContext(ctx context.Context, contextId string) {
-	scope, _ := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
-	scope.allow(contextId)
+	if scope, _ := ctx.Value(turnContextScopeKey{}).(*sync.Map); scope != nil && contextId != "" {
+		scope.Store(contextId, struct{}{})
+	}
 }
 
 // IsTurnContextAllowed reports whether contextId is authorized within the
@@ -88,11 +62,15 @@ func AllowTurnContext(ctx context.Context, contextId string) {
 // contexts referenced in its loaded history, or contexts added via
 // AllowTurnContext).
 func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
-	scope, _ := ctx.Value(turnContextScopeKey{}).(*turnContextScope)
-	return scope.isAllowed(contextId)
+	scope, _ := ctx.Value(turnContextScopeKey{}).(*sync.Map)
+	if scope == nil || contextId == "" {
+		return false
+	}
+	_, ok := scope.Load(contextId)
+	return ok
 }
 
-func allowSubagentContextsFromMessages(scope *turnContextScope, messages []models.Message) {
+func allowSubagentContextsFromMessages(scope *sync.Map, messages []models.Message) {
 	for _, msg := range messages {
 		tcs, ok := msg.(*models.ToolCalls)
 		if !ok || tcs == nil {
@@ -104,7 +82,7 @@ func allowSubagentContextsFromMessages(scope *turnContextScope, messages []model
 			}
 			var out models.AgentOutput
 			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && out.ContextId != "" {
-				scope.allow(out.ContextId)
+				scope.Store(out.ContextId, struct{}{})
 			}
 		}
 	}
@@ -117,7 +95,7 @@ func allowSubagentContextsFromMessages(scope *turnContextScope, messages []model
 type turnRunner struct {
 	agent               *Agent
 	events              chan<- models.Event
-	ctxScope            turnContextScope
+	ctxScope            sync.Map
 	messages            []models.Message
 	recorded            []models.Message
 	compactReq          compactRequest
@@ -161,7 +139,7 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
 		return
 	}
-	r.ctxScope.allow(ctxId)
+	r.ctxScope.Store(ctxId, struct{}{})
 	allowSubagentContextsFromMessages(&r.ctxScope, messages)
 	r.messages = dropLeadingNonUserMessages(messages)
 	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}

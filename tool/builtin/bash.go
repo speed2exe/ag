@@ -12,7 +12,10 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-const bashMaxOutputBytes = 10 * 1024 * 1024 // 10 MiB per stream
+const (
+	maxOutputBytes        = 10 * 1024 * 1024 // 10 MiB per stream
+	outputTruncatedSuffix = "\n... (output truncated)"
+)
 
 type cappedBuffer struct {
 	buf       bytes.Buffer
@@ -33,7 +36,7 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 
 func (c *cappedBuffer) String() string {
 	if c.truncated {
-		return c.buf.String() + "\n... (output truncated)"
+		return c.buf.String() + outputTruncatedSuffix
 	}
 	return c.buf.String()
 }
@@ -48,8 +51,8 @@ func Bash() *tool.Tool {
 			cmd.WaitDelay = 5 * time.Second
 			configureCmdProcessGroup(cmd)
 
-			stdoutBuf := &cappedBuffer{limit: bashMaxOutputBytes}
-			stderrBuf := &cappedBuffer{limit: bashMaxOutputBytes}
+			stdoutBuf := &cappedBuffer{limit: maxOutputBytes}
+			stderrBuf := &cappedBuffer{limit: maxOutputBytes}
 			cmd.Stdout = stdoutBuf
 			cmd.Stderr = stderrBuf
 

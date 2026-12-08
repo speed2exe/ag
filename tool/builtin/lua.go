@@ -92,27 +92,31 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 
 	result, err := captureLuaResult(ctx, sess.state)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
 		return nil, fmt.Errorf("failed to capture Lua result: %w", err)
 	}
 
 	readOutput := func(file *C.FILE) (string, error) {
-		var size C.size_t
-		data := C.ag_lua_read_file(file, &size)
+		var (
+			size      C.size_t
+			truncated C.int
+		)
+		data := C.ag_lua_read_file(file, maxOutputBytes, &size, &truncated)
 		if data == nil {
 			return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
 		}
 		defer C.free(unsafe.Pointer(data))
-		return C.GoStringN(data, C.int(size)), nil
+		out := C.GoStringN(data, C.int(size))
+		if truncated != 0 {
+			out += outputTruncatedSuffix
+		}
+		return out, nil
 	}
 
-	stdout, err := readOutput(sess.stdout_file)
+	stdout, err := readOutput(sess.streams[C.AG_STREAM_STDOUT])
 	if err != nil {
 		return nil, err
 	}
-	stderr, err := readOutput(sess.stderr_file)
+	stderr, err := readOutput(sess.streams[C.AG_STREAM_STDERR])
 	if err != nil {
 		return nil, err
 	}

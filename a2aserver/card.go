@@ -47,6 +47,7 @@ func buildAgentCards(
 	}
 
 	hasExtended := auth.enabled() || s.A2aServerExtendedCardPath != ""
+	secSchemes, secReqs := auth.security()
 
 	publicCard = &a2a.AgentCard{
 		Name:                 s.A2aServerName,
@@ -59,8 +60,8 @@ func buildAgentCards(
 		DefaultInputModes:    slices.Clone(s.A2aServerInputModes),
 		DefaultOutputModes:   slices.Clone(s.A2aServerOutputModes),
 		Skills:               cardSkills,
-		SecuritySchemes:      auth.securitySchemes(),
-		SecurityRequirements: auth.securityRequirements(),
+		SecuritySchemes:      secSchemes,
+		SecurityRequirements: secReqs,
 		Capabilities: a2a.AgentCapabilities{
 			Streaming:         true,
 			PushNotifications: true,
@@ -105,10 +106,10 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 		return nil
 	}
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
+	var override *a2a.AgentCard
+	if err == nil {
+		override, err = a2acompat.ParseAgentCard(data)
 	}
-	override, err := a2acompat.ParseAgentCard(data)
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
 	}
@@ -179,7 +180,7 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		}
 		usedIDs[id] = true
 
-		tags := meta.Tags
+		tags := slices.Clone(meta.Tags)
 		if meta.Category != "" && !slices.Contains(tags, meta.Category) {
 			tags = append(tags, meta.Category)
 		}

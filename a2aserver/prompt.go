@@ -1,11 +1,13 @@
 package a2aserver
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"mime"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -14,9 +16,65 @@ import (
 )
 
 const (
-	maxInlineRawBytes   = 1 << 20 // 1 MiB max inline UTF-8 raw part
-	maxRawPreviewBase64 = 2048
+	defaultOutputMimeType = "text/plain"
+	maxInlineRawBytes     = 1 << 20 // 1 MiB max inline UTF-8 raw part
+	maxRawPreviewBase64   = 2048
+	maxRelatedTasksBytes  = 256 << 10 // 256 KiB cap across all referenced tasks
 )
+
+type preparedSendKey struct{}
+
+type preparedSend struct {
+	outputMediaType string
+	msgText         string
+}
+
+func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (preparedSend, error) {
+	outputMediaType, err := negotiateOutputMode(supportedOutputModes, acceptedOutputModes)
+	if err != nil {
+		return preparedSend{}, err
+	}
+	msgText, err := formatMessageParts(parts)
+	if err != nil {
+		return preparedSend{}, err
+	}
+	return preparedSend{outputMediaType: outputMediaType, msgText: msgText}, nil
+}
+
+// sendValidationInterceptor validates SendMessage / SendStreamingMessage
+// parameters (output modes, message parts, non-empty content) before a2asrv
+// mutates any stored task, and passes the prepared result in ctx to avoid
+// parsing/formatting parts twice.
+type sendValidationInterceptor struct {
+	a2asrv.PassthroughCallInterceptor
+	outputModes []string
+}
+
+func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
+	if req == nil {
+		return ctx, nil, nil
+	}
+	sendReq, ok := req.Payload.(*a2a.SendMessageRequest)
+	if !ok || sendReq == nil {
+		return ctx, nil, nil
+	}
+	if sendReq.Message == nil {
+		return ctx, nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams)
+	}
+	var accepted []string
+	if sendReq.Config != nil {
+		accepted = sendReq.Config.AcceptedOutputModes
+	}
+	prep, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
+	if err != nil {
+		return ctx, nil, err
+	}
+	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
+	if prep.msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
+		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
+	}
+	return context.WithValue(ctx, preparedSendKey{}, prep), nil, nil
+}
 
 func parseOutputModes(outputModes []string) []string {
 	parsed := make([]string, 0, len(outputModes))
@@ -171,11 +229,6 @@ func isTextualMediaType(mediaType string) bool {
 	}
 	return false
 }
-
-const (
-	maxReferenceTasks    = 16
-	maxRelatedTasksBytes = 256 << 10 // 256 KiB cap across all referenced tasks
-)
 
 func formatRelatedTasks(tasks []*a2a.Task) string {
 	var sb strings.Builder

@@ -23,11 +23,11 @@ static struct sigaction old_actions[4];
 
 static void native_signal_handler(int signo) {
 	if (signo == SIGINT) {
-		atomic_store_explicit(&got_sigint, 1, memory_order_release);
+		got_sigint = 1;
 	} else if (signo == SIGWINCH) {
-		atomic_store_explicit(&got_sigwinch, 1, memory_order_release);
+		got_sigwinch = 1;
 	} else {
-		atomic_store_explicit(&got_sigterm, 1, memory_order_release);
+		got_sigterm = 1;
 	}
 }
 
@@ -37,33 +37,27 @@ static void native_signal_handler(int signo) {
 // terminal is restored and the caller exits. Redraw/termination/resize happen
 // in readline's event hook, outside of signal context.
 static int signal_event_hook(void) {
-	if (atomic_exchange_explicit(&got_sigwinch, 0, memory_order_acq_rel)) {
+	if (atomic_exchange(&got_sigwinch, 0)) {
 		rl_resize_terminal();
 	}
-	if (rl_done) {
+	if (rl_done || (!got_sigterm && !got_sigint)) {
 		return 0;
 	}
-	if (atomic_load_explicit(&got_sigterm, memory_order_acquire)) {
-		rl_crlf();
-		rl_replace_line("", 0);
-		rl_done = 1;
-		return 0;
-	}
-	if (atomic_load_explicit(&got_sigint, memory_order_acquire)) {
-		rl_crlf();
+	rl_crlf();
+	if (!got_sigterm) {
 		rl_on_new_line();
-		rl_replace_line("", 0);
-		rl_done = 1;
 	}
+	rl_replace_line("", 0);
+	rl_done = 1;
 	return 0;
 }
 
 static void setup_signal_handlers(void) {
 	struct sigaction action = {0};
 
-	atomic_store_explicit(&got_sigint, 0, memory_order_relaxed);
-	atomic_store_explicit(&got_sigterm, 0, memory_order_relaxed);
-	atomic_store_explicit(&got_sigwinch, 0, memory_order_relaxed);
+	got_sigint = 0;
+	got_sigterm = 0;
+	got_sigwinch = 0;
 	action.sa_handler = native_signal_handler;
 	action.sa_flags = SA_ONSTACK;
 	sigemptyset(&action.sa_mask);
@@ -82,13 +76,7 @@ static int restore_signal_handlers(void) {
 	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	if (atomic_load_explicit(&got_sigterm, memory_order_acquire)) {
-		return 2;
-	}
-	if (atomic_load_explicit(&got_sigint, memory_order_acquire)) {
-		return 1;
-	}
-	return 0;
+	return got_sigterm ? 2 : (got_sigint ? 1 : 0);
 }
 
 */

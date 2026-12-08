@@ -44,10 +44,10 @@ func (*OutputErr) isMessage() {}
 
 // TokenUsage reports token consumption for a single model generation call.
 type TokenUsage struct {
-	InputTokens           int
-	InputTokensCached     int
-	OutputTokens          int
-	OutputTokensReasoning int
+	InputTokens           int `json:"total_input_tokens"`
+	InputTokensCached     int `json:"total_input_tokens_cached"`
+	OutputTokens          int `json:"total_output_tokens"`
+	OutputTokensReasoning int `json:"total_output_tokens_reasoning"`
 }
 
 func (*TokenUsage) isEvent() {}

@@ -1,3 +1,4 @@
+// Package fileutil provides small internal filesystem helpers.
 package fileutil
 
 import (
@@ -7,6 +8,46 @@ import (
 	"os"
 	"path/filepath"
 )
+
+// WriteAtomic writes data to path atomically via a temporary file in the same
+// directory, fsyncing before renaming into place and syncing the parent directory.
+func WriteAtomic(path string, data []byte) (retErr error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = tmp.Close()
+		}
+		if retErr != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// Best-effort directory sync so the rename entry is durable across power loss.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
 
 // LoadStringMap reads a JSON object mapping string keys to string values from
 // path. Missing or empty files return an empty non-nil map with no error.

@@ -20,7 +20,6 @@ type partInput struct {
 }
 
 type sendMessageInput struct {
-	agentRef
 	Text           string                     `json:"text,omitempty" jsonschema:"Plain text message content. Either text or parts must be provided."`
 	Parts          []partInput                `json:"parts,omitempty" jsonschema:"Structured content parts (each setting exactly one of text, url, raw, or data)."`
 	Role           a2acore.MessageRole        `json:"role,omitempty" jsonschema:"Message role: ROLE_USER (default) or ROLE_AGENT."`

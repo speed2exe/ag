@@ -51,14 +51,14 @@ go build ./... && go vet ./... && go test -race ./...
   and `AGENTS.md` discovery in `app.go`) and recursive subagent scoping
   (`subagent.go`) used by both `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
-  - `server.go`, `middleware.go` — HTTP/gRPC server setup, route constants, panic
-    recovery, body limits, send validation, and capped referenced-task loading
-  - `executor.go`, `artifact_sink.go`, `prompt.go`, `keyed_lock.go` —
-    `agentExecutor` bridging A2A tasks to `core.Agent.Run` (with per-context
-    locking and coalesced artifact streaming), plus A2A message formatting
-  - `task_store.go`, `task_query.go`, `push_store.go`, `context_store.go`,
-    `store_io.go` — disk-backed stores (`fileTaskStore`, `filePushConfigStore`,
-    `contextMapStore`) and task filtering/pagination/projection
+  - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
+    limits, send validation, and capped referenced-task loading
+  - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
+    `core.Agent.Run` (with per-context locking and coalesced artifact
+    streaming), plus A2A message formatting
+  - `task_store.go`, `stores.go` — disk-backed stores (`fileTaskStore`,
+    `filePushConfigStore`, `contextMapStore`), per-key locking, and task
+    filtering/pagination/projection
   - `auth.go`, `card.go`, `input_required.go` — Bearer/API-key auth, Agent Card
     builder, and `a2a_request_input` tool
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
@@ -69,10 +69,10 @@ go build ./... && go vet ./... && go test -race ./...
   - `llm/anthropic/` — Anthropic Messages API
   - `llm/openai/` — OpenAI Responses API
   - `llm/gemini/` — Gemini Interactions API
-- `render/` — Streaming ANSI terminal renderer (`event_printer.go`,
-  `EventPrinter`), tool-call formatting (`tool_format.go`), line-wrap/cursor
-  rewriting (`rewrite.go`), ANSI sanitization (`sanitize.go`), and
-  Markdown/JSON/YAML/code formatting (`markdown.go`).
+- `render/` — Streaming ANSI terminal renderer and line-wrap/cursor rewriting
+  (`event_printer.go`, `EventPrinter`), tool-call formatting (`tool_format.go`),
+  ANSI sanitization (`sanitize.go`), and Markdown/JSON/YAML/code formatting
+  (`markdown.go`).
 - `models/` — Sealed `Event` (`events.go`), `Message` (`messages.go`), and
   built-in tool names & input/output structs (`tools.go`).
 - `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
@@ -81,8 +81,8 @@ go build ./... && go vet ./... && go test -race ./...
     `lua_bridge.h`/`lua_bridge.c`, runner in `lua.go`, value decoder in
     `lua_decode.go`), `compact` (wired via `CompactRequester` callback; does not
     import `core`)
-  - `tool/mcp/` — MCP server config loader (`config.go`), transport/session
-    client (`client.go`), and tool adapters (`tools.go`) for `stdio`, `http`, `sse`
+  - `tool/mcp/` — MCP server config loader and transport/session client
+    (`client.go`), and tool adapters (`tools.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery (`client.go`), HTTP/gRPC transports &
     SSRF filtering (`transport.go`), `a2a_`-prefixed tools (`tools.go`), and
     message/part conversion (`convert.go`)
@@ -91,14 +91,13 @@ go build ./... && go vet ./... && go test -race ./...
 - `internal/` — Internal helpers shared across packages:
   - `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
     card path constant used by `tool/a2a` and `a2aserver`
-  - `internal/fileutil/` — Atomic file writes (`atomic.go`) and JSON string-map
-    persistence (`kvmap.go`)
+  - `internal/fileutil/` — Atomic file writes and JSON string-map persistence
+    (`fileutil.go`)
 - `setting/` — Settings struct & defaults (`setting.go`), flag/env definitions
   (`flags.go`), and custom CLI/env parser (`parser.go`).
 - `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
   CGo required) for conversation contexts (linked via `ContextId`) and
-  interactive prompt history, with `ErrContextNotFound` /
-  `ErrParentContextNotFound` sentinels.
+  interactive prompt history, with `ErrContextNotFound` sentinel.
 - `printer/` — Thread-safe ANSI terminal writer with indentation support.
 - `readline/` — GNU readline bindings via CGo (`readline.go`).
 - `log/` — Optional file logger enabled via `--logging-enabled` (`Close()` on shutdown).

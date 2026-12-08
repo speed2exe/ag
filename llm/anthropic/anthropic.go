@@ -115,40 +115,38 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 }
 
 func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion) models.Event {
-	switch anEvent.ContentBlock.Type {
+	cb := anEvent.ContentBlock
+	switch cb.Type {
 	case "thinking":
 		if s.thinkingBlocks == nil {
 			s.thinkingBlocks = make(map[int64]*thinkingBlockBuf)
 		}
 		blk := &thinkingBlockBuf{}
-		blk.thinking.WriteString(anEvent.ContentBlock.Thinking)
-		blk.signature.WriteString(anEvent.ContentBlock.Signature)
+		blk.thinking.WriteString(cb.Thinking)
+		blk.signature.WriteString(cb.Signature)
 		s.thinkingBlocks[anEvent.Index] = blk
-		if anEvent.ContentBlock.Thinking != "" {
-			return &models.OutputReasoning{Reasoning: anEvent.ContentBlock.Thinking}
+		if cb.Thinking != "" {
+			return &models.OutputReasoning{Reasoning: cb.Thinking}
 		}
 	case "text":
-		if anEvent.ContentBlock.Text != "" {
-			return &models.OutputText{Text: anEvent.ContentBlock.Text}
+		if cb.Text != "" {
+			return &models.OutputText{Text: cb.Text}
 		}
 	case "redacted_thinking":
-		if anEvent.ContentBlock.Data != "" {
-			s.pendingThoughts = append(s.pendingThoughts, anthropic.NewRedactedThinkingBlock(anEvent.ContentBlock.Data))
+		if cb.Data != "" {
+			s.pendingThoughts = append(s.pendingThoughts, anthropic.NewRedactedThinkingBlock(cb.Data))
 		}
 	case "tool_use":
-		if anEvent.ContentBlock.ID == "" || anEvent.ContentBlock.Name == "" {
+		if cb.ID == "" || cb.Name == "" {
 			return nil
 		}
 		if s.toolBlocks == nil {
 			s.toolBlocks = make(map[int64]bool)
 		}
 		s.toolBlocks[anEvent.Index] = true
-		s.thoughts.Put(anEvent.ContentBlock.ID, s.pendingThoughts)
+		s.thoughts.Put(cb.ID, s.pendingThoughts)
 		s.pendingThoughts = nil
-		return &models.OutputFnCall{
-			CallId: anEvent.ContentBlock.ID,
-			Name:   anEvent.ContentBlock.Name,
-		}
+		return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
 	}
 	return nil
 }
@@ -276,9 +274,6 @@ func hasLeadingThought(blocks []anthropic.ContentBlockParamUnion) bool {
 }
 
 func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) []anthropic.MessageParam {
-	if len(blocks) == 0 {
-		return dst
-	}
 	if n := len(dst); n > 0 && dst[n-1].Role == role {
 		dst[n-1].Content = append(dst[n-1].Content, blocks...)
 		return dst
@@ -311,38 +306,28 @@ func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allo
 			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
-			if !allowToolBlocks {
-				res = appendFlattenedToolCalls(res, items)
-				return
-			}
-			res = appendToolCallBlocks(res, items, thoughts)
+			res = appendToolCalls(res, items, thoughts, allowToolBlocks)
 		},
 	})
 	return res
 }
 
-// appendFlattenedToolCalls converts historical tool turns into plain text
-// blocks when no tools are declared on the request, preserving role alternation.
-func appendFlattenedToolCalls(res []anthropic.MessageParam, items []*models.ToolCall) []anthropic.MessageParam {
-	useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-	resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-	for _, tc := range items {
-		useBlocks = append(useBlocks, anthropic.NewTextBlock(
-			fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
-		))
-		resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
-			fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
-		))
-	}
-	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
-	res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
-	return res
-}
-
-func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall, thoughts *thoughtCache) []anthropic.MessageParam {
+// appendToolCalls appends historical tool turns as tool_use/tool_result blocks
+// when tools are declared, or flattens them into plain text blocks otherwise to
+// preserve role alternation.
+func appendToolCalls(res []anthropic.MessageParam, items []*models.ToolCall, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
 	useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 	resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 	for i, tc := range items {
+		if !allowToolBlocks {
+			useBlocks = append(useBlocks, anthropic.NewTextBlock(
+				fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
+			))
+			resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
+				fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
+			))
+			continue
+		}
 		if cached := thoughts.Get(tc.CallId); len(cached) > 0 {
 			// Anthropic requires initial thinking/redacted_thinking blocks at
 			// the beginning of the assistant turn ahead of any text/tool_use.
@@ -356,8 +341,7 @@ func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall
 		resultBlocks = append(resultBlocks, newToolResultBlock(tc.CallId, tc.Result))
 	}
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
-	res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
-	return res
+	return appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
 }
 
 func toAnthropicTools(tools []*tool.Tool) ([]anthropic.ToolUnionParam, error) {

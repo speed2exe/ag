@@ -5,7 +5,6 @@ package a2a
 
 import (
 	"context"
-	stdjson "encoding/json" // required for *stdjson.SyntaxError returned by a2av0.NewAgentCardParser
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -22,8 +21,6 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-var errInvalidAgentCard = errors.New("agent card has no supported interfaces")
-
 type agent struct {
 	URL    string             `json:"url"`
 	Card   *a2acore.AgentCard `json:"agent_card"`
@@ -32,10 +29,10 @@ type agent struct {
 
 // Clients manages a collection of initialized A2A agent clients.
 type Clients struct {
-	agents        []*agent
-	httpClient    *http.Client
-	tools         []*tool.Tool
-	closeOnce     sync.Once
+	agents     []*agent
+	httpClient *http.Client
+	tools      []*tool.Tool
+	closeOnce  sync.Once
 }
 
 // New resolves agent cards and initializes A2A clients for each configured URL.
@@ -191,7 +188,7 @@ func parseAgentCard(body []byte) (*a2acore.AgentCard, error) {
 		return nil, err
 	}
 	if len(card.SupportedInterfaces) == 0 {
-		return nil, errInvalidAgentCard
+		return nil, errors.New("agent card has no supported interfaces")
 	}
 	return card, nil
 }
@@ -201,21 +198,13 @@ func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL strin
 	if err == nil {
 		return card, nil
 	}
-
-	// Fallback to the v0.3 well-known path (/.well-known/agent.json) for base URLs when
-	// the default v1.0 path returned 404/405 or a non-card response.
-	if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "file" && (u.Path == "" || u.Path == "/") && shouldFallbackToLegacyCardPath(err) {
-		if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(a2acompat.LegacyAgentCardPath)); legacyErr == nil {
-			return legacyCard, nil
+	// Fallback to the v0.3 well-known path (/.well-known/agent.json) for base URLs.
+	if ctx.Err() == nil {
+		if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "file" && (u.Path == "" || u.Path == "/") {
+			if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(a2acompat.LegacyAgentCardPath)); legacyErr == nil {
+				return legacyCard, nil
+			}
 		}
 	}
 	return nil, err
-}
-
-func shouldFallbackToLegacyCardPath(err error) bool {
-	if statusErr, ok := errors.AsType[*agentcard.ErrStatusNotOK](err); ok {
-		return statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusMethodNotAllowed
-	}
-	_, isSyntax := errors.AsType[*stdjson.SyntaxError](err)
-	return errors.Is(err, errInvalidAgentCard) || isSyntax
 }

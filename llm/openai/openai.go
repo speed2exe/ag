@@ -111,7 +111,7 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion) error {
 	case "response.refusal.delta":
 		s.refusal.WriteString(ev.Delta.OfString)
 	case "response.refusal.done":
-		if s.refusal.Len() == 0 && ev.Refusal != "" {
+		if s.refusal.Len() == 0 {
 			s.refusal.WriteString(ev.Refusal)
 		}
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
@@ -175,7 +175,7 @@ func (c *Client) GenerateStream(
 		return provider.ErrorStream(err)
 	}
 	params := responses.ResponseNewParams{
-		Model: openai.ResponsesModel(c.model),
+		Model: c.model,
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: inputItems,
 		},

@@ -115,7 +115,7 @@ func defaultSettings() Settings {
 		ContextTtl:                  7 * 24 * time.Hour,
 		HistoryMaxCount:             128,
 		BellOnDone:                  true,
-		MaxMessagesBeforeUserPrompt: 32,
+		MaxMessagesBeforeUserPrompt: 64,
 		MaxStepsAfterUserPrompt:     32,
 
 		A2aServerAddr:         ":8080",
@@ -131,7 +131,7 @@ func defaultSettings() Settings {
 	}
 }
 
-// Init parses CLI flags, environment variables, and (when piped) stdin for CLI mode.
+// Init parses CLI flags and environment variables for CLI mode.
 func Init() (*Settings, error) {
 	return initWithMode(modeCLI)
 }

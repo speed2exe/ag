@@ -3,7 +3,6 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -16,16 +15,6 @@ import (
 
 const streamBufferSize = 64
 
-func emit(ctx context.Context, events chan<- models.Event, ev models.Event) {
-	if ctx.Err() != nil {
-		return
-	}
-	select {
-	case events <- ev:
-	case <-ctx.Done():
-	}
-}
-
 // Stream runs a provider streaming function in a goroutine, returning a buffered
 // event channel that closes when run returns. If run returns a non-nil error
 // (or panics) while ctx is still active, the error is emitted as a *models.OutputErr.
@@ -34,7 +23,13 @@ func Stream(ctx context.Context, run func(emit func(models.Event)) error) <-chan
 	go func() {
 		defer close(events)
 		send := func(ev models.Event) {
-			emit(ctx, events, ev)
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case events <- ev:
+			case <-ctx.Done():
+			}
 		}
 		defer func() {
 			if r := recover(); r != nil {
@@ -71,20 +66,15 @@ func JoinInstructions(instructions []string) string {
 	return strings.Join(nonEmpty, "\n\n")
 }
 
-// UnmarshalToolSchema unmarshals a tool's JSON Schema object bytes into T.
-func UnmarshalToolSchema[T any](t *tool.Tool) (T, error) {
+func unmarshalToolSchema[T any](t *tool.Tool) (T, error) {
 	var schema T
 	if t == nil {
 		return schema, fmt.Errorf("missing tool input schema for tool <nil>")
 	}
-	trimmed := bytes.TrimSpace(t.InputSchema)
-	if len(trimmed) == 0 {
-		return schema, fmt.Errorf("missing tool input schema for tool %s", t.Name)
-	}
-	if jsontext.Value(trimmed).Kind() != '{' {
+	if jsontext.Value(t.InputSchema).Kind() != '{' {
 		return schema, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
 	}
-	if err := json.Unmarshal(trimmed, &schema); err != nil {
+	if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
 		return schema, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
 	}
 	return schema, nil
@@ -94,7 +84,7 @@ func UnmarshalToolSchema[T any](t *tool.Tool) (T, error) {
 func MapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, schema Schema) Out) ([]Out, error) {
 	res := make([]Out, len(tools))
 	for i, t := range tools {
-		schema, err := UnmarshalToolSchema[Schema](t)
+		schema, err := unmarshalToolSchema[Schema](t)
 		if err != nil {
 			return nil, err
 		}

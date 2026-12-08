@@ -1,26 +1,22 @@
 package a2a
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"iter"
+	"slices"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/speed2exe/ag/tool"
 )
 
 // ToolPrefix is prepended to every outbound A2A client tool name.
 const ToolPrefix = "a2a_"
-
-type agentRef struct {
-	AgentURL string `json:"agent_url" jsonschema:"URL of the A2A agent (from the agent cards listed in instructions)."`
-}
-
-func (r agentRef) agentURL() string { return r.AgentURL }
-
-// listTasksReq strips a2acore.ListTasksRequest's MarshalJSON method so encoding/json/v2 allows embedding it.
-type listTasksReq a2acore.ListTasksRequest
 
 type streamEventsOutput struct {
 	Events []a2acore.StreamResponse `json:"events"`
@@ -42,7 +38,7 @@ func (c *Clients) buildTools() []*tool.Tool {
 	return []*tool.Tool{
 		newTool(c, "send_message",
 			"Send a message to an A2A agent (non-streaming). Creates a new task, continues an existing task when taskId is set, or returns a direct message response.",
-			func(ctx context.Context, client *a2aclient.Client, in *sendMessageInput) (*a2acore.StreamResponse, error) {
+			func(client *a2aclient.Client, ctx context.Context, in *sendMessageInput) (*a2acore.StreamResponse, error) {
 				req, err := in.toRequest()
 				if err != nil {
 					return nil, err
@@ -55,7 +51,7 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "send_streaming_message",
 			"Send a message to an A2A agent using streaming and collect all streamed events until the stream completes. Automatically falls back to non-streaming if the agent does not support streaming.",
-			func(ctx context.Context, client *a2aclient.Client, in *sendMessageInput) (*streamEventsOutput, error) {
+			func(client *a2aclient.Client, ctx context.Context, in *sendMessageInput) (*streamEventsOutput, error) {
 				req, err := in.toRequest()
 				if err != nil {
 					return nil, err
@@ -64,51 +60,25 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "get_task",
 			"Get the current state, status, artifacts, and optional history of a task from an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.GetTaskRequest
-			}) (*a2acore.Task, error) {
-				return client.GetTask(ctx, &in.GetTaskRequest)
-			}),
+			(*a2aclient.Client).GetTask),
 		newTool(c, "list_tasks",
 			"List tasks from an A2A agent with optional filtering (status: TASK_STATE_SUBMITTED, TASK_STATE_WORKING, TASK_STATE_COMPLETED, TASK_STATE_FAILED, TASK_STATE_CANCELED, TASK_STATE_INPUT_REQUIRED, TASK_STATE_REJECTED, TASK_STATE_AUTH_REQUIRED; statusTimestampAfter: RFC3339) and pagination.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				listTasksReq
-			}) (*a2acore.ListTasksResponse, error) {
-				return client.ListTasks(ctx, (*a2acore.ListTasksRequest)(&in.listTasksReq))
-			}),
+			(*a2aclient.Client).ListTasks),
 		newTool(c, "cancel_task",
 			"Request cancellation of an ongoing task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.CancelTaskRequest
-			}) (*a2acore.Task, error) {
-				return client.CancelTask(ctx, &in.CancelTaskRequest)
-			}),
+			(*a2aclient.Client).CancelTask),
 		newTool(c, "subscribe_to_task",
 			"Subscribe to streaming updates for an existing task on an A2A agent and collect events until the stream finishes.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.SubscribeToTaskRequest
-			}) (*streamEventsOutput, error) {
-				return collectStream(client.SubscribeToTask(ctx, &in.SubscribeToTaskRequest))
+			func(client *a2aclient.Client, ctx context.Context, in *a2acore.SubscribeToTaskRequest) (*streamEventsOutput, error) {
+				return collectStream(client.SubscribeToTask(ctx, in))
 			}),
 		newTool(c, "get_task_push_config",
 			"Get a specific push notification configuration for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.GetTaskPushConfigRequest
-			}) (*a2acore.PushConfig, error) {
-				return client.GetTaskPushConfig(ctx, &in.GetTaskPushConfigRequest)
-			}),
+			(*a2aclient.Client).GetTaskPushConfig),
 		newTool(c, "list_task_push_configs",
 			"List push notification configurations for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.ListTaskPushConfigRequest
-			}) (*a2acore.ListTaskPushConfigResponse, error) {
-				configs, err := client.ListTaskPushConfigs(ctx, &in.ListTaskPushConfigRequest)
+			func(client *a2aclient.Client, ctx context.Context, in *a2acore.ListTaskPushConfigRequest) (*a2acore.ListTaskPushConfigResponse, error) {
+				configs, err := client.ListTaskPushConfigs(ctx, in)
 				if err != nil {
 					return nil, err
 				}
@@ -116,46 +86,78 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "create_task_push_config",
 			"Create a push notification configuration for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.PushConfig
-			}) (*a2acore.PushConfig, error) {
-				return client.CreateTaskPushConfig(ctx, &in.PushConfig)
-			}),
+			(*a2aclient.Client).CreateTaskPushConfig),
 		newTool(c, "delete_task_push_config",
 			"Delete a push notification configuration for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.DeleteTaskPushConfigRequest
-			}) (*deleteOutput, error) {
-				if err := client.DeleteTaskPushConfig(ctx, &in.DeleteTaskPushConfigRequest); err != nil {
+			func(client *a2aclient.Client, ctx context.Context, in *a2acore.DeleteTaskPushConfigRequest) (*deleteOutput, error) {
+				if err := client.DeleteTaskPushConfig(ctx, in); err != nil {
 					return nil, err
 				}
 				return &deleteOutput{Deleted: true}, nil
 			}),
 		newTool(c, "get_extended_agent_card",
 			"Fetch the authenticated extended agent card from an A2A agent (when supported by the agent).",
-			func(ctx context.Context, client *a2aclient.Client, in *struct {
-				agentRef
-				a2acore.GetExtendedAgentCardRequest
-			}) (*a2acore.AgentCard, error) {
-				return client.GetExtendedAgentCard(ctx, &in.GetExtendedAgentCardRequest)
-			}),
+			(*a2aclient.Client).GetExtendedAgentCard),
 	}
 }
 
-func newTool[In interface{ agentURL() string }, Out any](
+func newTool[Req, Out any](
 	c *Clients,
 	name, desc string,
-	fn func(context.Context, *a2aclient.Client, *In) (*Out, error),
+	fn func(*a2aclient.Client, context.Context, *Req) (*Out, error),
 ) *tool.Tool {
-	return tool.NewJSONTool(ToolPrefix+name, desc, func(ctx context.Context, in *In) (*Out, error) {
-		client, err := c.resolveClient((*in).agentURL())
-		if err != nil {
-			return nil, err
-		}
-		return fn(ctx, client, in)
-	})
+	fullName := ToolPrefix + name
+	s, err := jsonschema.For[Req](nil)
+	if err != nil {
+		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", fullName, err))
+	}
+	if s.Properties == nil {
+		s.Properties = make(map[string]*jsonschema.Schema)
+	}
+	s.Properties["agent_url"] = &jsonschema.Schema{
+		Type:        "string",
+		Description: "URL of the A2A agent (from the agent cards listed in instructions).",
+	}
+	if !slices.Contains(s.Required, "agent_url") {
+		s.Required = slices.Insert(s.Required, 0, "agent_url")
+	}
+	schema, err := s.MarshalJSON()
+	if err != nil {
+		panic(fmt.Errorf("failed to marshal json schema for tool %s: %w", fullName, err))
+	}
+
+	return &tool.Tool{
+		Name:        fullName,
+		Description: desc,
+		InputSchema: schema,
+		Call: func(ctx context.Context, args []byte) ([]byte, error) {
+			var target struct {
+				AgentURL string `json:"agent_url"`
+			}
+			var req Req
+			if len(bytes.TrimSpace(args)) > 0 {
+				if err := json.Unmarshal(args, &target); err != nil {
+					return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
+				}
+				if err := json.Unmarshal(args, &req); err != nil {
+					return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
+				}
+			}
+			client, err := c.resolveClient(target.AgentURL)
+			if err != nil {
+				return nil, fmt.Errorf("tool call failed: %w", err)
+			}
+			output, err := fn(client, ctx, &req)
+			if err != nil {
+				return nil, fmt.Errorf("tool call failed: %w", err)
+			}
+			bs, err := json.Marshal(output, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal tool output: %w", err)
+			}
+			return bs, nil
+		},
+	}
 }
 
 const maxStreamEvents = 10000

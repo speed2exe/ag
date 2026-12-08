@@ -30,23 +30,10 @@ type AgentInput struct {
 
 // AgentOutput is the JSON output returned by the agent built-in tool.
 type AgentOutput struct {
-	ContextId                  string  `json:"context_id,omitempty"`
-	TotalInputTokens           int     `json:"total_input_tokens"`
-	TotalInputTokensCached     int     `json:"total_input_tokens_cached"`
-	TotalOutputTokens          int     `json:"total_output_tokens"`
-	TotalOutputTokensReasoning int     `json:"total_output_tokens_reasoning"`
-	LastResponseText           string  `json:"last_response_text"`
-	Error                      *string `json:"error,omitempty"`
-}
-
-// TokenUsage returns the subagent's aggregate token counts as a TokenUsage.
-func (o AgentOutput) TokenUsage() TokenUsage {
-	return TokenUsage{
-		InputTokens:           o.TotalInputTokens,
-		InputTokensCached:     o.TotalInputTokensCached,
-		OutputTokens:          o.TotalOutputTokens,
-		OutputTokensReasoning: o.TotalOutputTokensReasoning,
-	}
+	ContextId        string     `json:"context_id,omitempty"`
+	Tokens           TokenUsage `json:",embed"`
+	LastResponseText string     `json:"last_response_text"`
+	Error            string     `json:"error,omitempty"`
 }
 
 // LuaInput is the JSON input schema for the lua built-in tool.

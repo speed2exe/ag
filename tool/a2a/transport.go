@@ -87,7 +87,7 @@ func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transpor
 	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2acore.AgentCard, iface *a2acore.AgentInterface) (a2aclient.Transport, error) {
 		_, target, useTLS, ok := parseInterfaceEndpoint(iface.URL, a2acore.TransportProtocolGRPC)
 		if !ok {
-			target, useTLS = iface.URL, true
+			return nil, fmt.Errorf("invalid gRPC endpoint %q", iface.URL)
 		}
 		creds := insecure.NewCredentials()
 		if useTLS {
@@ -150,24 +150,20 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 	if err != nil || u.Hostname() == "" {
 		return "", "", false, false
 	}
+	var defaultPort string
 	switch u.Scheme {
-	case "https":
-		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), true, true
-	case "http":
-		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), false, true
-	case "grpcs":
-		if protocol != a2acore.TransportProtocolGRPC {
-			return "", "", false, false
-		}
-		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), true, true
-	case "grpc":
-		if protocol != a2acore.TransportProtocolGRPC {
-			return "", "", false, false
-		}
-		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), false, true
+	case "https", "grpcs":
+		useTLS, defaultPort = true, "443"
+	case "http", "grpc":
+		useTLS, defaultPort = false, "80"
 	default:
 		return "", "", false, false
 	}
+	if (u.Scheme == "grpc" || u.Scheme == "grpcs") && protocol != a2acore.TransportProtocolGRPC {
+		return "", "", false, false
+	}
+	host = u.Hostname()
+	return host, net.JoinHostPort(host, cmp.Or(u.Port(), defaultPort)), useTLS, true
 }
 
 func isLoopbackHost(host string) bool {

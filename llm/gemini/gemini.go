@@ -73,21 +73,6 @@ func (s *streamState) addThoughtSignature(sig *string) {
 	}
 }
 
-func (s *streamState) recordHopUsage(u *interactions.Usage) {
-	if u == nil {
-		return
-	}
-	tu := models.TokenUsage{
-		InputTokens:           deref(u.TotalInputTokens),
-		InputTokensCached:     deref(u.TotalCachedTokens),
-		OutputTokens:          deref(u.TotalOutputTokens),
-		OutputTokensReasoning: deref(u.TotalThoughtTokens),
-	}
-	if !tu.IsZero() {
-		s.hopUsage = tu
-	}
-}
-
 func (s *streamState) beginHopIfEnded() {
 	if !s.hopEnded {
 		return
@@ -114,26 +99,25 @@ func (s *streamState) fnCallIndex(index int) int {
 	return slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
 }
 
-func (s *streamState) flushFnCall(index int) {
-	i := s.fnCallIndex(index)
-	if i < 0 {
-		return
-	}
-	call := s.fnCalls[i]
-	s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
-	s.emitFnCall(call)
-}
-
 func (s *streamState) flushAllFnCalls() {
-	calls := s.fnCalls
-	s.fnCalls = nil
-	for _, call := range calls {
+	for _, call := range s.fnCalls {
 		s.emitFnCall(call)
 	}
+	s.fnCalls = nil
 }
 
 func (s *streamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
-	s.recordHopUsage(u)
+	if u != nil {
+		tu := models.TokenUsage{
+			InputTokens:           deref(u.TotalInputTokens),
+			InputTokensCached:     deref(u.TotalCachedTokens),
+			OutputTokens:          deref(u.TotalOutputTokens),
+			OutputTokensReasoning: deref(u.TotalThoughtTokens),
+		}
+		if !tu.IsZero() {
+			s.hopUsage = tu
+		}
+	}
 	switch status {
 	case interactions.InteractionSseEventInteractionStatusRequiresContinuation:
 		s.flushAllFnCalls()
@@ -232,13 +216,15 @@ func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent)
 		return s.handleStepStart(ev.GetDataStepStart())
 	case interactions.InteractionSSEEventTypeStepDelta:
 		s.beginHopIfEnded()
-		if out := s.translateStepDelta(ev.GetDataStepDelta()); out != nil {
-			s.emit(out)
-		}
+		s.handleStepDelta(ev.GetDataStepDelta())
 	case interactions.InteractionSSEEventTypeStepStop:
 		s.beginHopIfEnded()
 		if stop := ev.GetDataStepStop(); stop != nil {
-			s.flushFnCall(stop.Index)
+			if i := s.fnCallIndex(stop.Index); i >= 0 {
+				call := s.fnCalls[i]
+				s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
+				s.emitFnCall(call)
+			}
 		}
 	case interactions.InteractionSSEEventTypeInteractionCompleted:
 		if completed := ev.GetDataInteractionCompleted(); completed != nil {
@@ -306,18 +292,18 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 	return nil
 }
 
-func (s *streamState) translateStepDelta(delta *interactions.StepDelta) models.Event {
+func (s *streamState) handleStepDelta(delta *interactions.StepDelta) {
 	if delta == nil {
-		return nil
+		return
 	}
 	switch delta.Delta.Type {
 	case interactions.StepDeltaDataTypeText:
 		if td := delta.GetDeltaText(); td != nil && td.Text != "" {
-			return &models.OutputText{Text: td.Text}
+			s.emit(&models.OutputText{Text: td.Text})
 		}
 	case interactions.StepDeltaDataTypeThoughtSummary:
 		if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil && thought.Text != "" {
-			return &models.OutputReasoning{Reasoning: thought.Text}
+			s.emit(&models.OutputReasoning{Reasoning: thought.Text})
 		}
 	case interactions.StepDeltaDataTypeThoughtSignature:
 		s.addThoughtSignature(delta.GetDeltaThoughtSignature().GetSignature())
@@ -328,7 +314,6 @@ func (s *streamState) translateStepDelta(delta *interactions.StepDelta) models.E
 			}
 		}
 	}
-	return nil
 }
 
 func textContent(text string) []interactions.Content {

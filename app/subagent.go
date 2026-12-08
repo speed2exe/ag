@@ -65,15 +65,11 @@ func (r *Runtime) newAgentTool(
 		}
 
 		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
-		if r.Store != nil {
-			if contextId != "" {
-				subAgent.Store = &preloadedContextStore{
-					ContextStore: r.Store,
-					preloadID:    contextId,
-					preloadMsg:   preloaded,
-				}
-			} else {
-				subAgent.Store = r.Store
+		if contextId != "" {
+			subAgent.Store = &preloadedContextStore{
+				ContextStore: r.Store,
+				preloadID:    contextId,
+				preloadMsg:   preloaded,
 			}
 		}
 		stream, nextCtxID := subAgent.Run(ctx, contextId, prompt)

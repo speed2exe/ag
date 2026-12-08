@@ -1,11 +1,15 @@
+// Package mcp loads Model Context Protocol server configurations (stdio,
+// Streamable HTTP, and legacy SSE) and adapts their tools into *tool.Tool.
 package mcp
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -17,6 +21,21 @@ import (
 )
 
 const mcpConnectTimeout = 30 * time.Second
+
+type serverConfig struct {
+	path string
+	name string
+
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	Env     map[string]string `json:"env"`
+
+	// "stdio", "http" (Streamable HTTP), or "sse" (legacy SSE).
+	Type string `json:"type"`
+}
 
 // Clients manages connected MCP client sessions and their discovered tools.
 type Clients struct {
@@ -49,14 +68,10 @@ func (c *Clients) Close() {
 // New parses MCP JSON config files in configPaths, connects to each configured
 // server concurrently, and returns a Clients handle owning all open sessions.
 func New(ctx context.Context, log func(string), configPaths []string) *Clients {
-	var logMu sync.Mutex
 	logf := func(format string, args ...any) {
-		if log == nil {
-			return
+		if log != nil {
+			log(fmt.Sprintf(format, args...))
 		}
-		logMu.Lock()
-		log(fmt.Sprintf(format, args...))
-		logMu.Unlock()
 	}
 	servers := loadMcpConfig(logf, configPaths)
 	serverNames := slices.Sorted(maps.Keys(servers))
@@ -64,6 +79,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	type serverResult struct {
 		session *mcp.ClientSession
 		tools   []*tool.Tool
+		logs    []string
 	}
 	results := make([]serverResult, len(serverNames))
 	var wg sync.WaitGroup
@@ -72,12 +88,17 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 		wg.Go(func() {
 			serverCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 			defer cancel()
-			session, tools, err := connectServer(serverCtx, logf, cfg)
+			var logs []string
+			recLog := func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			}
+			session, tools, err := connectServer(serverCtx, recLog, cfg)
 			if err != nil {
-				logf("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
+				recLog("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
+				results[i] = serverResult{logs: logs}
 				return
 			}
-			results[i] = serverResult{session: session, tools: tools}
+			results[i] = serverResult{session: session, tools: tools, logs: logs}
 		})
 	}
 	wg.Wait()
@@ -87,6 +108,11 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 		allTools []*tool.Tool
 	)
 	for _, r := range results {
+		for _, msg := range r.logs {
+			if log != nil {
+				log(msg)
+			}
+		}
 		if r.session != nil {
 			sessions = append(sessions, r.session)
 		}
@@ -95,13 +121,42 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	return &Clients{sessions: sessions, tools: allTools}
 }
 
+func loadMcpConfig(logf func(string, ...any), filePaths []string) map[string]*serverConfig {
+	merged := make(map[string]*serverConfig)
+	for _, path := range filePaths {
+		var cfg struct {
+			MCPServers map[string]*serverConfig `json:"mcpServers"`
+		}
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(data, &cfg)
+		}
+		if err != nil {
+			logf("warning: failed to load MCP config %q: %v; skipping\n", path, err)
+			continue
+		}
+		for k, v := range cfg.MCPServers {
+			if v == nil {
+				continue
+			}
+			v.name = k
+			v.path = path
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
 func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 	typ := strings.ToLower(strings.TrimSpace(cfg.Type))
 	switch {
 	case cfg.URL != "" && cfg.Command != "":
 		return nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
-		httpClient := httpClientWithHeaders(cfg.Headers)
+		var httpClient *http.Client
+		if len(cfg.Headers) > 0 {
+			httpClient = &http.Client{Transport: headerRoundTripper(cfg.Headers)}
+		}
 		switch typ {
 		case "sse":
 			return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
@@ -115,7 +170,12 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 			return nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
 		}
 		cmd := exec.Command(cfg.Command, cfg.Args...)
-		cmd.Env = buildEnv(cfg.Env)
+		if len(cfg.Env) > 0 {
+			cmd.Env = slices.Grow(os.Environ(), len(cfg.Env))
+			for k, v := range cfg.Env {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
 		return &mcp.CommandTransport{Command: cmd}, nil
 	default:
 		return nil, errors.New(`one of "url" or "command" must be set`)
@@ -158,13 +218,6 @@ func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverCo
 	}
 	keepSession = true
 	return session, tools, nil
-}
-
-func httpClientWithHeaders(headers map[string]string) *http.Client {
-	if len(headers) == 0 {
-		return nil
-	}
-	return &http.Client{Transport: headerRoundTripper(headers)}
 }
 
 type headerRoundTripper map[string]string

@@ -57,9 +57,6 @@ type Store struct {
 var (
 	// ErrContextNotFound indicates the requested context ID does not exist.
 	ErrContextNotFound = errors.New("context not found")
-	// ErrParentContextNotFound indicates an ancestor context referenced by a
-	// context chain does not exist.
-	ErrParentContextNotFound = errors.New("parent context not found")
 
 	errEmptyContextID = errors.New(`invalid context ID: ""`)
 )
@@ -269,19 +266,17 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 		visited[id] = true
 		defer delete(visited, id)
 
-		var exists int
-		if err := tx.QueryRow(`SELECT 1 FROM contexts WHERE id = ?`, id).Scan(&exists); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, fmt.Errorf("context %q: %w", id, ErrContextNotFound)
-			}
-			return nil, fmt.Errorf("failed to query context %q: %w", id, err)
-		}
-
 		// Materialize all rows and close the cursor before recursing into parent
 		// contexts so we never hold an open *sql.Rows across nested queries.
-		rawRows, err := readContextMessageRows(tx, id)
+		rawRows, found, err := readContextMessageRows(tx, id)
 		if err != nil {
 			return nil, err
+		}
+		if !found {
+			if depth > 0 {
+				return nil, fmt.Errorf("failed to load previous context %q: parent context not found", id)
+			}
+			return nil, fmt.Errorf("context %q: %w", id, ErrContextNotFound)
 		}
 
 		messages := make([]models.Message, 0, len(rawRows))
@@ -296,9 +291,6 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 			if ctxMsg, ok := msg.(*models.ContextId); ok {
 				prevCtxMessages, err := load(ctxMsg.Id, depth+1)
 				if err != nil {
-					if errors.Is(err, ErrContextNotFound) {
-						return nil, fmt.Errorf("failed to load previous context %q: %w", ctxMsg.Id, ErrParentContextNotFound)
-					}
 					return nil, err
 				}
 				if len(messages)+len(prevCtxMessages) > maxLoadedMessages {
@@ -318,28 +310,37 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	return load(contextId, 0)
 }
 
-func readContextMessageRows(tx *sql.Tx, contextId string) ([]encodedMessage, error) {
+func readContextMessageRows(tx *sql.Tx, contextId string) ([]encodedMessage, bool, error) {
 	rows, err := tx.Query(
-		`SELECT kind, payload FROM context_messages WHERE context_id = ? ORDER BY seq ASC LIMIT ?`,
+		`SELECT cm.kind, cm.payload
+		 FROM contexts c
+		 LEFT JOIN context_messages cm ON cm.context_id = c.id
+		 WHERE c.id = ?
+		 ORDER BY cm.seq ASC
+		 LIMIT ?`,
 		contextId, maxLoadedMessages+1,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query messages for context %q: %w", contextId, err)
+		return nil, false, fmt.Errorf("failed to query messages for context %q: %w", contextId, err)
 	}
 	defer func() { _ = rows.Close() }()
 
 	var result []encodedMessage
+	found := false
 	for rows.Next() {
-		var row encodedMessage
-		if err := rows.Scan(&row.kind, &row.payload); err != nil {
-			return nil, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
+		found = true
+		var kind, payload sql.NullString
+		if err := rows.Scan(&kind, &payload); err != nil {
+			return nil, false, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
 		}
-		result = append(result, row)
+		if kind.Valid {
+			result = append(result, encodedMessage{kind: kind.String, payload: payload.String})
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("failed iterating messages for context %q: %w", contextId, err)
+		return nil, false, fmt.Errorf("failed iterating messages for context %q: %w", contextId, err)
 	}
-	return result, nil
+	return result, found, nil
 }
 
 // RemoveOldContexts deletes contexts (and their messages via ON DELETE CASCADE)

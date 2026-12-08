@@ -10,16 +10,18 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-func TestEmitSkipsWhenContextCanceled(t *testing.T) {
+func TestStreamSkipsEmitWhenContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	ch := make(chan models.Event, 4)
-	for range 20 {
-		emit(ctx, ch, &models.OutputText{Text: "x"})
-	}
-	if len(ch) != 0 {
-		t.Fatalf("expected 0 events emitted, got %d", len(ch))
+	ch := Stream(ctx, func(emit func(models.Event)) error {
+		for range 20 {
+			emit(&models.OutputText{Text: "x"})
+		}
+		return nil
+	})
+	for ev := range ch {
+		t.Fatalf("unexpected event on canceled stream: %T", ev)
 	}
 }
 
@@ -139,13 +141,13 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := UnmarshalToolSchema[map[string]any](tc.tool); err == nil {
+			if _, err := unmarshalToolSchema[map[string]any](tc.tool); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
 	}
 
-	got, err := UnmarshalToolSchema[map[string]any](&tool.Tool{
+	got, err := unmarshalToolSchema[map[string]any](&tool.Tool{
 		Name:        "ok",
 		InputSchema: []byte(`  {"type":"object"}  `),
 	})

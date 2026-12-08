@@ -120,29 +120,6 @@ func (d *luaDecoder) readValue(index C.int, depth int) (any, error) {
 	}
 }
 
-func (d *luaDecoder) readTableKey() (strKey string, idxKey int, err error) {
-	switch C.lua_type(d.state, -2) {
-	case C.LUA_TSTRING:
-		s, err := d.readString(-2)
-		if err != nil {
-			return "", 0, err
-		}
-		return s, 0, nil
-	case C.LUA_TNUMBER:
-		// Lua 5.4 normalizes any exact-integer float key to integer subtype on table insert.
-		if C.lua_isinteger(d.state, -2) == 0 {
-			return "", 0, errLuaInvalidKey
-		}
-		n := int64(C.lua_tointegerx(d.state, -2, nil))
-		if n < 1 || n > int64(math.MaxInt) {
-			return "", 0, errLuaInvalidKey
-		}
-		return "", int(n), nil
-	default:
-		return "", 0, errLuaInvalidKey
-	}
-}
-
 func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 	absoluteIndex := C.lua_absindex(d.state, index)
 	pointer := C.lua_topointer(d.state, absoluteIndex)
@@ -167,27 +144,42 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 	defer C.lua_settop(d.state, top)
 	C.lua_pushnil(d.state)
 	for C.lua_next(d.state, absoluteIndex) != 0 {
-		strKey, idxKey, err := d.readTableKey()
-		if err != nil {
-			return nil, err
-		}
-		if (idxKey > 0 && obj != nil) || (idxKey == 0 && arr != nil) {
-			return nil, errLuaMixedTable
-		}
-		value, err := d.readValue(-1, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		if idxKey > 0 {
-			if arr == nil {
-				arr = make(map[int]any)
+		switch C.lua_type(d.state, -2) {
+		case C.LUA_TSTRING:
+			if arr != nil {
+				return nil, errLuaMixedTable
 			}
-			arr[idxKey] = value
-		} else {
+			key, err := d.readString(-2)
+			if err != nil {
+				return nil, err
+			}
+			value, err := d.readValue(-1, depth+1)
+			if err != nil {
+				return nil, err
+			}
 			if obj == nil {
 				obj = make(map[string]any)
 			}
-			obj[strKey] = value
+			obj[key] = value
+		case C.LUA_TNUMBER:
+			var isInt C.int
+			n := int64(C.lua_tointegerx(d.state, -2, &isInt))
+			if isInt == 0 || n < 1 || n > int64(math.MaxInt) {
+				return nil, errLuaInvalidKey
+			}
+			if obj != nil {
+				return nil, errLuaMixedTable
+			}
+			value, err := d.readValue(-1, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			if arr == nil {
+				arr = make(map[int]any)
+			}
+			arr[int(n)] = value
+		default:
+			return nil, errLuaInvalidKey
 		}
 		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
 	}

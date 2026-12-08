@@ -118,14 +118,11 @@ func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe Turn
 	}
 
 	out := &models.AgentOutput{
-		ContextId:                  persistedCtxId,
-		TotalInputTokens:           tokens.InputTokens,
-		TotalInputTokensCached:     tokens.InputTokensCached,
-		TotalOutputTokens:          tokens.OutputTokens,
-		TotalOutputTokensReasoning: tokens.OutputTokensReasoning,
+		ContextId: persistedCtxId,
+		Tokens:    tokens,
 	}
 	if lastErr != nil {
-		out.Error = new(fmt.Sprintf("error generating response: %s", lastErr.Err))
+		out.Error = fmt.Sprintf("error generating response: %s", lastErr.Err)
 	} else {
 		out.LastResponseText = lastText
 	}
@@ -139,7 +136,7 @@ func addNestedSubagentTokens(dst *models.TokenUsage, items []*models.ToolCall) {
 		}
 		var subOut models.AgentOutput
 		if err := json.Unmarshal([]byte(tc.Result), &subOut); err == nil {
-			dst.Add(subOut.TokenUsage())
+			dst.Add(subOut.Tokens)
 		}
 	}
 }

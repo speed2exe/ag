@@ -1,3 +1,10 @@
+// Package a2aserver exposes an ag app.Runtime as an A2A (Agent2Agent) protocol
+// server supporting JSON-RPC, HTTP+JSON REST, optional gRPC, and optional v0.3
+// compatibility endpoints.
+//
+// JSON encoding note: a2a-go types implement encoding/json v1 custom marshalers
+// and must be serialized with stdlib encoding/json (aliased as stdjson), while
+// internal ag maps/structs use encoding/json/v2.
 package a2aserver
 
 import (
@@ -8,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -19,11 +27,15 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/limiter"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/internal/a2acompat"
+	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // HTTP route paths mounted by Server.
@@ -35,9 +47,11 @@ const (
 )
 
 const (
-	httpReadHeaderTimeout = 30 * time.Second
-	httpIdleTimeout       = 120 * time.Second
-	shutdownTimeout       = 10 * time.Second
+	httpReadHeaderTimeout   = 30 * time.Second
+	httpIdleTimeout         = 120 * time.Second
+	shutdownTimeout         = 10 * time.Second
+	maxHTTPRequestBodyBytes = 16 << 20 // 16 MiB pre-auth body limit
+	maxReferenceTasks       = 16
 )
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
@@ -69,24 +83,41 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		apiKeyHeader: cmp.Or(strings.TrimSpace(s.A2aServerApiKeyHeader), defaultAPIKeyHeader),
 	}
 
-	taskStore, pushStore, contextMap, err := initStores(s.A2aServerDataDir, authCfg.enabled())
+	taskStore, err := newFileTaskStore(filepath.Join(s.A2aServerDataDir, "tasks"), authCfg.enabled())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
+	}
+	pushStore, err := newFilePushConfigStore(filepath.Join(s.A2aServerDataDir, "push_configs"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize A2A push config store: %w", err)
+	}
+	contextMap, err := newContextMapStore(filepath.Join(s.A2aServerDataDir, "contexts.json"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize A2A context store: %w", err)
 	}
 
-	httpLn, grpcLn, err := bindListeners(s.A2aServerAddr, s.A2aServerGrpcAddr)
-	if err != nil {
-		return nil, err
-	}
+	var httpLn, grpcLn net.Listener
 	defer func() {
 		if err == nil {
 			return
 		}
-		_ = httpLn.Close()
+		if httpLn != nil {
+			_ = httpLn.Close()
+		}
 		if grpcLn != nil {
 			_ = grpcLn.Close()
 		}
 	}()
+	httpLn, err = net.Listen("tcp", s.A2aServerAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen on HTTP address %q: %w", s.A2aServerAddr, err)
+	}
+	if s.A2aServerGrpcAddr != "" {
+		grpcLn, err = net.Listen("tcp", s.A2aServerGrpcAddr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to listen on gRPC address %q: %w", s.A2aServerGrpcAddr, err)
+		}
+	}
 
 	httpBaseURL := strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/")
 	if httpBaseURL == "" {
@@ -152,37 +183,6 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		executor:     executor,
 		closed:       make(chan struct{}),
 	}, nil
-}
-
-func initStores(dataDir string, requireAuth bool) (*fileTaskStore, *filePushConfigStore, *contextMapStore, error) {
-	taskStore, err := newFileTaskStore(filepath.Join(dataDir, "tasks"), requireAuth)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
-	}
-	pushStore, err := newFilePushConfigStore(filepath.Join(dataDir, "push_configs"))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to initialize A2A push config store: %w", err)
-	}
-	contextMap, err := newContextMapStore(filepath.Join(dataDir, "contexts.json"))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to initialize A2A context store: %w", err)
-	}
-	return taskStore, pushStore, contextMap, nil
-}
-
-func bindListeners(httpAddr, grpcAddr string) (httpLn, grpcLn net.Listener, err error) {
-	httpLn, err = net.Listen("tcp", httpAddr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to listen on HTTP address %q: %w", httpAddr, err)
-	}
-	if grpcAddr != "" {
-		grpcLn, err = net.Listen("tcp", grpcAddr)
-		if err != nil {
-			_ = httpLn.Close()
-			return nil, nil, fmt.Errorf("failed to listen on gRPC address %q: %w", grpcAddr, err)
-		}
-	}
-	return httpLn, grpcLn, nil
 }
 
 func normalizeListenAddr(listenAddr string) string {
@@ -280,9 +280,7 @@ func buildHTTPMux(
 		mux.Handle(PathV1RESTPrefix, a2av0.NewRESTHandler(reqHandler, transportOpts...))
 	}
 
-	// Fallback to v1.0 HTTP+JSON REST routes (/message:send, /message:stream,
-	// /tasks, /tasks/{id}, /tasks/{id}:cancel, /tasks/{id}:subscribe,
-	// /tasks/{id}/pushNotificationConfigs, /extendedAgentCard).
+	// Fallback to v1.0 HTTP+JSON REST routes.
 	mux.Handle("/", v1REST)
 	return mux
 }
@@ -398,4 +396,61 @@ func (s *Server) shutdown() {
 			_ = s.grpcListener.Close()
 		}
 	})
+}
+
+func recoverPanic(r any) error {
+	log.Errorf("a2aserver: recovered panic: %v\n%s", r, debug.Stack())
+	return a2a.ErrInternalError
+}
+
+func recoverGRPCPanic(errp *error) {
+	if r := recover(); r != nil {
+		_ = recoverPanic(r)
+		*errp = status.Error(codes.Internal, "internal server error")
+	}
+}
+
+func grpcUnaryPanicRecovery(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer recoverGRPCPanic(&err)
+	return handler(ctx, req)
+}
+
+func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer recoverGRPCPanic(&err)
+	return handler(srv, ss)
+}
+
+// cappedReferencedTasksLoader implements a2asrv.ExecutorContextInterceptor to
+// deduplicate and load up to limit referenced tasks into execCtx.RelatedTasks
+// without mutating execCtx.Message.ReferenceTasks.
+type cappedReferencedTasksLoader struct {
+	store taskstore.Store
+	limit int
+}
+
+var _ a2asrv.ExecutorContextInterceptor = (*cappedReferencedTasksLoader)(nil)
+
+func (c *cappedReferencedTasksLoader) Intercept(ctx context.Context, execCtx *a2asrv.ExecutorContext) (context.Context, error) {
+	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 || c.store == nil || c.limit <= 0 {
+		return ctx, nil
+	}
+	capHint := min(len(execCtx.Message.ReferenceTasks), c.limit)
+	seen := make(map[a2a.TaskID]bool, capHint)
+	tasks := make([]*a2a.Task, 0, capHint)
+	for _, id := range execCtx.Message.ReferenceTasks {
+		if id == "" || seen[id] {
+			continue
+		}
+		if len(seen) >= c.limit {
+			break
+		}
+		seen[id] = true
+		if stored, err := c.store.Get(ctx, id); err == nil && stored != nil && stored.Task != nil {
+			tasks = append(tasks, stored.Task)
+		}
+	}
+	if len(tasks) > 0 {
+		execCtx.RelatedTasks = tasks
+	}
+	return ctx, nil
 }

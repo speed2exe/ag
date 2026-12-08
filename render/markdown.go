@@ -81,7 +81,7 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	lines := strings.Split(rendered, "\n")
 	start, end := -1, 0
 	for i, line := range lines {
-		lines[i] = trimANSISpace(line, trimLeft && start == -1, true)
+		lines[i] = trimANSISpace(line, trimLeft && start == -1)
 		if lines[i] != "" {
 			if start == -1 {
 				start = i
@@ -98,9 +98,9 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	return strings.Join(lines[start:end], "\n"), nil
 }
 
-// trimANSISpace trims whitespace from the requested sides of s while keeping
-// surrounding ANSI escape sequences intact.
-func trimANSISpace(s string, left, right bool) string {
+// trimANSISpace trims trailing (and optionally leading) whitespace from s while
+// keeping surrounding ANSI escape sequences intact.
+func trimANSISpace(s string, trimLeft bool) string {
 	var leadingANSI, trailingANSI strings.Builder
 	firstStart, lastEnd := -1, -1
 	offset := 0
@@ -112,10 +112,10 @@ func trimANSISpace(s string, left, right bool) string {
 		}
 		if seq[0] == '\x1b' {
 			if firstStart == -1 {
-				if left {
+				if trimLeft {
 					leadingANSI.WriteString(seq)
 				}
-			} else if right {
+			} else {
 				trailingANSI.WriteString(seq)
 			}
 		} else if strings.TrimSpace(seq) != "" {
@@ -123,9 +123,7 @@ func trimANSISpace(s string, left, right bool) string {
 				firstStart = offset
 			}
 			lastEnd = offset + size
-			if right {
-				trailingANSI.Reset()
-			}
+			trailingANSI.Reset()
 		}
 		state = nextState
 		offset += size
@@ -134,20 +132,14 @@ func trimANSISpace(s string, left, right bool) string {
 	if firstStart == -1 {
 		return ""
 	}
-	start, end := 0, len(s)
-	if left {
+	start := 0
+	if trimLeft {
 		start = firstStart
 	}
-	if right {
-		end = lastEnd
-	}
-	if start == 0 && end == len(s) {
+	if start == 0 && lastEnd == len(s) {
 		return s
 	}
-	if leadingANSI.Len() == 0 && trailingANSI.Len() == 0 {
-		return s[start:end]
-	}
-	return leadingANSI.String() + s[start:end] + trailingANSI.String()
+	return leadingANSI.String() + s[start:lastEnd] + trailingANSI.String()
 }
 
 func clearStylePrimitive(s *ansi.StylePrimitive) {

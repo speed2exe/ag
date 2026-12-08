@@ -90,7 +90,7 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
 			// Subagent output was already streamed interactively via SubagentObserver;
 			// only roll its token usage into the parent total.
-			ep.totalTokens.Add(out.TokenUsage())
+			ep.totalTokens.Add(out.Tokens)
 			return
 		}
 	}

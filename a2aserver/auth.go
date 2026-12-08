@@ -29,16 +29,21 @@ func (c authConfig) enabled() bool {
 	return c.bearerToken != "" || c.apiKey != ""
 }
 
-func (c authConfig) securitySchemes() a2a.NamedSecuritySchemes {
+// security returns the A2A SecuritySchemes and SecurityRequirementsOptions
+// matching c. When both Bearer token and API key are configured, either
+// satisfies the requirement.
+func (c authConfig) security() (a2a.NamedSecuritySchemes, a2a.SecurityRequirementsOptions) {
 	if !c.enabled() {
-		return nil
+		return nil, nil
 	}
 	schemes := make(a2a.NamedSecuritySchemes)
+	var reqs a2a.SecurityRequirementsOptions
 	if c.bearerToken != "" {
 		schemes[schemeNameBearerAuth] = a2a.HTTPAuthSecurityScheme{
 			Scheme:      "bearer",
 			Description: "HTTP Bearer token authentication via the Authorization header.",
 		}
+		reqs = append(reqs, a2a.SecurityRequirements{schemeNameBearerAuth: a2a.SecuritySchemeScopes{}})
 	}
 	if c.apiKey != "" {
 		schemes[schemeNameAPIKeyAuth] = a2a.APIKeySecurityScheme{
@@ -46,25 +51,9 @@ func (c authConfig) securitySchemes() a2a.NamedSecuritySchemes {
 			Name:        c.apiKeyHeader,
 			Description: "API key authentication via HTTP header or gRPC metadata.",
 		}
+		reqs = append(reqs, a2a.SecurityRequirements{schemeNameAPIKeyAuth: a2a.SecuritySchemeScopes{}})
 	}
-	return schemes
-}
-
-// securityRequirements returns the A2A SecurityRequirementsOptions matching c.
-// When both Bearer token and API key are configured, either satisfies the requirement.
-func (c authConfig) securityRequirements() a2a.SecurityRequirementsOptions {
-	var reqs a2a.SecurityRequirementsOptions
-	if c.bearerToken != "" {
-		reqs = append(reqs, a2a.SecurityRequirements{
-			schemeNameBearerAuth: a2a.SecuritySchemeScopes{},
-		})
-	}
-	if c.apiKey != "" {
-		reqs = append(reqs, a2a.SecurityRequirements{
-			schemeNameAPIKeyAuth: a2a.SecuritySchemeScopes{},
-		})
-	}
-	return reqs
+	return schemes, reqs
 }
 
 // authInterceptor enforces configured Bearer token and/or API key authentication
@@ -80,22 +69,20 @@ func (a *authInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallContex
 	if callCtx == nil || callCtx.ServiceParams() == nil {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}
-	userName, scheme, ok := a.authenticate(callCtx.ServiceParams())
-	if !ok {
+	userName := a.authenticate(callCtx.ServiceParams())
+	if userName == "" {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}
-	callCtx.User = a2asrv.NewAuthenticatedUser(userName, map[string]any{
-		"scheme": string(scheme),
-	})
+	callCtx.User = a2asrv.NewAuthenticatedUser(userName, nil)
 	return ctx, nil, nil
 }
 
-func (a *authInterceptor) authenticate(params *a2asrv.ServiceParams) (string, a2a.SecuritySchemeName, bool) {
+func (a *authInterceptor) authenticate(params *a2asrv.ServiceParams) string {
 	if a.cfg.bearerToken != "" {
 		vals, _ := params.Get("authorization")
 		for _, raw := range vals {
 			if token, ok := parseBearerToken(raw); ok && constantTimeEqual(token, a.cfg.bearerToken) {
-				return authUserNameBearer, schemeNameBearerAuth, true
+				return authUserNameBearer
 			}
 		}
 	}
@@ -103,11 +90,11 @@ func (a *authInterceptor) authenticate(params *a2asrv.ServiceParams) (string, a2
 		vals, _ := params.Get(a.cfg.apiKeyHeader)
 		for _, raw := range vals {
 			if constantTimeEqual(strings.TrimSpace(raw), a.cfg.apiKey) {
-				return authUserNameAPIKey, schemeNameAPIKeyAuth, true
+				return authUserNameAPIKey
 			}
 		}
 	}
-	return "", "", false
+	return ""
 }
 
 func parseBearerToken(headerVal string) (string, bool) {

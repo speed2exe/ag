@@ -11,14 +11,13 @@ import (
 //   - AgentResponse, AgentReasoning, and interleaved OutputErr messages, and
 //   - collected tool calls for the step.
 type stepCollector struct {
-	reasoning       strings.Builder
-	text            strings.Builder
-	messages        []models.Message
-	currentCallId   string
-	currentToolName string
-	currentArgs     strings.Builder
-	toolCalls       []*models.ToolCall
-	hasErr          bool
+	reasoning   strings.Builder
+	text        strings.Builder
+	messages    []models.Message
+	currentTool *models.ToolCall
+	currentArgs strings.Builder
+	toolCalls   []*models.ToolCall
+	hasErr      bool
 }
 
 func (c *stepCollector) collect(event models.Event) {
@@ -26,10 +25,11 @@ func (c *stepCollector) collect(event models.Event) {
 	case *models.OutputFnCall:
 		c.flushOutput()
 		c.flushToolCall()
-		c.currentCallId = e.CallId
-		c.currentToolName = e.Name
+		if e.CallId != "" && e.Name != "" {
+			c.currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
+		}
 	case *models.OutputFnArgs:
-		if c.currentCallId != "" {
+		if c.currentTool != nil {
 			c.currentArgs.WriteString(e.Args)
 		}
 	case *models.OutputReasoning:
@@ -75,22 +75,17 @@ func (c *stepCollector) flushReasoning() {
 }
 
 func (c *stepCollector) flushToolCall() {
-	if c.currentCallId != "" && c.currentToolName != "" {
+	if c.currentTool != nil {
 		// Some models (e.g. GLM) emit an empty arguments string for tools that
 		// take no parameters instead of "{}". Default to an empty JSON object so
 		// downstream JSON decoding does not fail and the call is not dropped.
-		args := cmp.Or(strings.TrimSpace(c.currentArgs.String()), "{}")
-		c.toolCalls = append(c.toolCalls, &models.ToolCall{
-			CallId: c.currentCallId,
-			Name:   c.currentToolName,
-			Args:   args,
-		})
+		c.currentTool.Args = cmp.Or(strings.TrimSpace(c.currentArgs.String()), "{}")
+		c.toolCalls = append(c.toolCalls, c.currentTool)
 	}
 	c.discardToolCall()
 }
 
 func (c *stepCollector) discardToolCall() {
-	c.currentCallId = ""
-	c.currentToolName = ""
+	c.currentTool = nil
 	c.currentArgs.Reset()
 }

@@ -141,11 +141,13 @@ func TestLuaCaptureErrors(t *testing.T) {
 
 func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	nestedOut, _ := json.Marshal(models.AgentOutput{
-		TotalInputTokens:           100,
-		TotalInputTokensCached:     20,
-		TotalOutputTokens:          30,
-		TotalOutputTokensReasoning: 5,
-		LastResponseText:           "nested",
+		Tokens: models.TokenUsage{
+			InputTokens:           100,
+			InputTokensCached:     20,
+			OutputTokens:          30,
+			OutputTokensReasoning: 5,
+		},
+		LastResponseText: "nested",
 	})
 
 	var observedEvents int
@@ -178,7 +180,7 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	if out.LastResponseText != "final answer" {
 		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
 	}
-	if out.TotalInputTokens != 300 || out.TotalInputTokensCached != 70 || out.TotalOutputTokens != 70 || out.TotalOutputTokensReasoning != 15 {
+	if out.Tokens != (models.TokenUsage{InputTokens: 300, InputTokensCached: 70, OutputTokens: 70, OutputTokensReasoning: 15}) {
 		t.Fatalf("unexpected token totals: %+v", out)
 	}
 	if observedEvents != 5 || observedCtxID != "ctx-123" {

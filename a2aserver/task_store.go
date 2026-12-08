@@ -3,16 +3,23 @@ package a2aserver
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	stdjson "encoding/json" // required for a2a-go v1 custom JSON marshalers
 	"fmt"
-	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/internal/fileutil"
+)
+
+const (
+	defaultListPageSize      = 50
+	maxListPageSize          = 100
+	defaultListHistoryLength = 100
 )
 
 // fileTaskStore is a disk-backed implementation of taskstore.Store that persists
@@ -26,9 +33,8 @@ type fileTaskStore struct {
 	requireAuth  bool
 	timeProvider func() time.Time
 
-	mu        sync.RWMutex
-	tasks     map[a2a.TaskID]*persistedTask
-	taskLocks keyedLock[a2a.TaskID]
+	mu    sync.RWMutex
+	tasks map[a2a.TaskID]*persistedTask
 }
 
 type persistedTask struct {
@@ -41,25 +47,16 @@ type persistedTask struct {
 var _ taskstore.Store = (*fileTaskStore)(nil)
 
 func newFileTaskStore(dir string, requireAuth bool) (*fileTaskStore, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("failed to create task store directory %s: %w", dir, err)
-	}
 	s := &fileTaskStore{
 		dir:          dir,
 		requireAuth:  requireAuth,
 		timeProvider: func() time.Time { return time.Now().UTC() },
 		tasks:        make(map[a2a.TaskID]*persistedTask),
 	}
-
-	if err := forEachJSONFile(dir, func(name string, data []byte) error {
-		var rec persistedTask
-		if err := stdjson.Unmarshal(data, &rec); err != nil {
-			return fmt.Errorf("failed to unmarshal task file %s: %w", name, err)
-		}
+	if err := loadJSONDir(dir, func(rec persistedTask) {
 		if rec.Task != nil && rec.Task.ID != "" {
 			s.tasks[rec.Task.ID] = &rec
 		}
-		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("failed to load task store %s: %w", dir, err)
 	}
@@ -76,7 +73,7 @@ func (s *fileTaskStore) resolveUser(ctx context.Context) (string, error) {
 	return "", nil
 }
 
-func (s *fileTaskStore) persistTask(task *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
+func (s *fileTaskStore) persistTaskLocked(task *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
 	rec := persistedTask{
 		Task:        task,
 		Version:     version,
@@ -93,14 +90,10 @@ func (s *fileTaskStore) persistTask(task *a2a.Task, version taskstore.TaskVersio
 	if err := stdjson.Unmarshal(data, &stored); err != nil {
 		return taskstore.TaskVersionMissing, fmt.Errorf("task copy failed: %w", err)
 	}
-	// Perform disk I/O + fsync outside s.mu while serialized per task ID by
-	// taskLocks so concurrent reads/writes to other tasks are not blocked.
 	if err := fileutil.WriteAtomic(jsonFilePath(s.dir, task.ID), data); err != nil {
 		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", task.ID, err)
 	}
-	s.mu.Lock()
 	s.tasks[task.ID] = &stored
-	s.mu.Unlock()
 	return stored.Version, nil
 }
 
@@ -114,16 +107,12 @@ func (s *fileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.T
 		return taskstore.TaskVersionMissing, err
 	}
 
-	unlock := s.taskLocks.lockUninterruptible(task.ID)
-	defer unlock()
-
-	s.mu.RLock()
-	_, exists := s.tasks[task.ID]
-	s.mu.RUnlock()
-	if exists {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.tasks[task.ID]; exists {
 		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
 	}
-	return s.persistTask(task, taskstore.TaskVersion(1), userName)
+	return s.persistTaskLocked(task, taskstore.TaskVersion(1), userName)
 }
 
 // Update implements taskstore.Store.
@@ -136,12 +125,9 @@ func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 		return taskstore.TaskVersionMissing, err
 	}
 
-	unlock := s.taskLocks.lockUninterruptible(req.Task.ID)
-	defer unlock()
-
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	stored := s.tasks[req.Task.ID]
-	s.mu.RUnlock()
 	if stored == nil || stored.User != userName {
 		// Mask ownership mismatch as ErrTaskNotFound per A2A spec §3.3.2.
 		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
@@ -149,7 +135,7 @@ func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 	if req.PrevVersion != taskstore.TaskVersionMissing && stored.Version != req.PrevVersion {
 		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 	}
-	return s.persistTask(req.Task, stored.Version+1, stored.User)
+	return s.persistTaskLocked(req.Task, stored.Version+1, stored.User)
 }
 
 // Get implements taskstore.Store.
@@ -178,6 +164,11 @@ func (s *fileTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.
 	}, nil
 }
 
+type pageCursor struct {
+	updated time.Time
+	id      a2a.TaskID
+}
+
 // List implements taskstore.Store.
 func (s *fileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
 	if req == nil {
@@ -203,20 +194,106 @@ func (s *fileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 	filtered := s.filterTasks(userName, req)
 	totalSize := len(filtered)
 	slices.SortFunc(filtered, func(a, b *persistedTask) int {
-		return compareTaskDesc(a.LastUpdated, a.Task.ID, b.LastUpdated, b.Task.ID)
+		return cmp.Or(b.LastUpdated.Compare(a.LastUpdated), cmp.Compare(b.Task.ID, a.Task.ID))
 	})
 
-	page, nextPageToken := paginateTasks(filtered, cursor, pageSize)
+	page := filtered
+	if cursor != nil {
+		idx, found := slices.BinarySearchFunc(filtered, *cursor, func(rec *persistedTask, c pageCursor) int {
+			return cmp.Or(c.updated.Compare(rec.LastUpdated), cmp.Compare(c.id, rec.Task.ID))
+		})
+		if found {
+			idx++
+		}
+		page = filtered[idx:]
+	}
+
+	var nextPageToken string
+	if len(page) > pageSize {
+		last := page[pageSize-1]
+		raw := fmt.Appendf(nil, "%s_%s", last.LastUpdated.UTC().Format(time.RFC3339Nano), last.Task.ID)
+		nextPageToken = base64.URLEncoding.EncodeToString(raw)
+		page = page[:pageSize]
+	}
 
 	result, err := projectTaskPage(page, req)
 	if err != nil {
 		return nil, err
 	}
-
 	return &a2a.ListTasksResponse{
 		Tasks:         result,
 		TotalSize:     totalSize,
 		PageSize:      pageSize,
 		NextPageToken: nextPageToken,
 	}, nil
+}
+
+func (s *fileTaskStore) filterTasks(userName string, req *a2a.ListTasksRequest) []*persistedTask {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	filtered := make([]*persistedTask, 0, len(s.tasks))
+	for _, rec := range s.tasks {
+		if rec.User != userName {
+			continue
+		}
+		if req.ContextID != "" && rec.Task.ContextID != req.ContextID {
+			continue
+		}
+		if req.Status != a2a.TaskStateUnspecified && rec.Task.Status.State != req.Status {
+			continue
+		}
+		if req.StatusTimestampAfter != nil && cmp.Or(rec.Task.Status.Timestamp, &rec.LastUpdated).Before(*req.StatusTimestampAfter) {
+			continue
+		}
+		filtered = append(filtered, rec)
+	}
+	return filtered
+}
+
+func projectTaskPage(page []*persistedTask, req *a2a.ListTasksRequest) ([]*a2a.Task, error) {
+	historyLen := defaultListHistoryLength
+	if req.HistoryLength != nil {
+		historyLen = *req.HistoryLength
+	}
+	result := make([]*a2a.Task, 0, len(page))
+	for _, rec := range page {
+		// Shallow-copy and prune before deep-copying so omitted artifacts and
+		// truncated history messages aren't serialized and discarded.
+		projected := *rec.Task
+		if historyLen <= 0 {
+			projected.History = nil
+		} else if len(projected.History) > historyLen {
+			projected.History = projected.History[len(projected.History)-historyLen:]
+		}
+		if !req.IncludeArtifacts {
+			projected.Artifacts = nil
+		}
+
+		taskCopy, err := deepCopyA2A(&projected)
+		if err != nil {
+			return nil, err
+		}
+		if historyLen <= 0 {
+			taskCopy.History = []*a2a.Message{}
+		}
+		result = append(result, taskCopy)
+	}
+	return result, nil
+}
+
+func decodePageToken(token string) (*pageCursor, error) {
+	decoded, err := base64.URLEncoding.DecodeString(token)
+	if err != nil {
+		return nil, a2a.ErrParseError
+	}
+	timePart, idPart, ok := strings.Cut(string(decoded), "_")
+	if !ok || idPart == "" {
+		return nil, a2a.ErrParseError
+	}
+	ts, err := time.Parse(time.RFC3339Nano, timePart)
+	if err != nil {
+		return nil, a2a.ErrParseError
+	}
+	return &pageCursor{updated: ts, id: a2a.TaskID(idPart)}, nil
 }

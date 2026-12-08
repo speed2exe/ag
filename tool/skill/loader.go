@@ -6,7 +6,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,56 +42,43 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 		return true
 	}
 
-	var walkRoot func(root string)
-	walkRoot = func(root string) {
-		_ = filepath.WalkDir(root, func(leaf string, d fs.DirEntry, err error) error {
+	var walk func(path string)
+	walk = func(path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			logf("warning: walking skill path %q: %v\n", path, err)
+			return
+		}
+		if info.IsDir() {
+			if !markVisited(path) {
+				return
+			}
+			entries, err := os.ReadDir(path)
 			if err != nil {
-				logf("warning: walking skill path %q: %v\n", leaf, err)
-				return nil
+				logf("warning: walking skill path %q: %v\n", path, err)
+				return
 			}
-			if d.IsDir() {
-				if !markVisited(leaf) {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if d.Type()&fs.ModeSymlink != 0 {
-				info, statErr := os.Stat(leaf)
-				if statErr != nil {
-					logf("warning: walking skill path %q: %v\n", leaf, statErr)
-					return nil
-				}
-				if info.IsDir() {
-					if !markVisited(leaf) {
-						return nil
-					}
-					entries, readErr := os.ReadDir(leaf)
-					if readErr != nil {
-						logf("warning: walking skill path %q: %v\n", leaf, readErr)
-						return nil
-					}
-					for _, entry := range entries {
-						walkRoot(filepath.Join(leaf, entry.Name()))
-					}
-					return nil
+			for _, entry := range entries {
+				if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || entry.Name() == "SKILL.md" {
+					walk(filepath.Join(path, entry.Name()))
 				}
 			}
-			if d.Name() != "SKILL.md" || !markVisited(leaf) {
-				return nil
-			}
-			v, err := parse(leaf)
-			if err != nil {
-				logf("warning: skill %q: %v\n", leaf, err)
-				return nil
-			}
-			result[leaf] = v
-			return nil
-		})
+			return
+		}
+		if filepath.Base(path) != "SKILL.md" || !markVisited(path) {
+			return
+		}
+		v, err := parse(path)
+		if err != nil {
+			logf("warning: skill %q: %v\n", path, err)
+			return
+		}
+		result[path] = v
 	}
 
 	for _, root := range roots {
 		before := len(result)
-		walkRoot(root)
+		walk(root)
 		logf("%s %d skills from %s\n", verb, len(result)-before, root)
 	}
 	return result

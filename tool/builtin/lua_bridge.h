@@ -6,13 +6,18 @@
 
 #include <lua.h>
 
+enum {
+	AG_STREAM_STDIN = 0,
+	AG_STREAM_STDOUT = 1,
+	AG_STREAM_STDERR = 2,
+	AG_STREAM_COUNT = 3
+};
+
 typedef struct ag_cancel_flag ag_cancel_flag;
 
 typedef struct {
 	lua_State *state;
-	FILE *stdin_file;
-	FILE *stdout_file;
-	FILE *stderr_file;
+	FILE *streams[AG_STREAM_COUNT];
 } ag_lua_session;
 
 ag_cancel_flag *ag_cancel_flag_new(void);
@@ -27,6 +32,6 @@ int ag_lua_run(
 	ag_cancel_flag *cancel_flag,
 	char **error_message
 );
-char *ag_lua_read_file(FILE *file, size_t *size);
+char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncated);
 
 #endif // AG_LUA_BRIDGE_H

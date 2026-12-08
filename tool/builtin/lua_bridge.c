@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define AG_LUA_MAX_OUTPUT_BYTES (10 * 1024 * 1024)
 #define AG_LUA_CANCEL_HOOK_COUNT 10000
 
 struct ag_cancel_flag {
@@ -28,9 +27,7 @@ void ag_cancel_flag_set(ag_cancel_flag *flag) {
 }
 
 static int ag_cancel_flag_is_set(lua_State *state) {
-	lua_getfield(state, LUA_REGISTRYINDEX, "ag_cancel_flag");
-	ag_cancel_flag *flag = (ag_cancel_flag *)lua_touserdata(state, -1);
-	lua_pop(state, 1);
+	ag_cancel_flag *flag = *(ag_cancel_flag **)lua_getextraspace(state);
 	return flag != NULL && atomic_load_explicit(&flag->canceled, memory_order_acquire) != 0;
 }
 
@@ -75,41 +72,33 @@ static void ag_open_safe_libs(lua_State *state) {
 	}
 }
 
-char *ag_lua_read_file(FILE *file, size_t *size) {
+char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncated) {
 	*size = 0;
+	*truncated = 0;
 	if (fflush(file) != 0 || fseek(file, 0, SEEK_END) != 0) {
 		return NULL;
 	}
-
 	long length = ftell(file);
 	if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
 		return NULL;
 	}
 	clearerr(file);
 
-	const char *trunc_marker = "\n... (output truncated)";
-	size_t trunc_len = 0;
 	size_t read_len = (size_t)length;
-	if (read_len > AG_LUA_MAX_OUTPUT_BYTES) {
-		read_len = AG_LUA_MAX_OUTPUT_BYTES;
-		trunc_len = strlen(trunc_marker);
+	if (read_len > max_bytes) {
+		read_len = max_bytes;
+		*truncated = 1;
 	}
 
-	char *buffer = malloc(read_len + trunc_len + 1);
+	char *buffer = malloc(read_len > 0 ? read_len : 1);
 	if (buffer == NULL) {
 		return NULL;
 	}
-
 	size_t bytes_read = fread(buffer, 1, read_len, file);
 	if (bytes_read != read_len || ferror(file)) {
 		free(buffer);
 		return NULL;
 	}
-	if (trunc_len > 0) {
-		memcpy(buffer + bytes_read, trunc_marker, trunc_len);
-		bytes_read += trunc_len;
-	}
-	buffer[bytes_read] = '\0';
 	*size = bytes_read;
 	return buffer;
 }
@@ -160,37 +149,28 @@ static int ag_configure_runtime(lua_State *state) {
 		"end "
 		"function coroutine.wrap(fn) "
 		"  local co = safe_create(fn) "
-		"  return function(...) "
-		"    return check_resume(resume(co, ...)) "
-		"  end "
+		"  return function(...) return check_resume(resume(co, ...)) end "
 		"end "
 		"local function check_cancel(ok, ...) "
 		"  if not ok and is_cancelled() then error('Lua execution cancelled') end "
 		"  return ok, ... "
 		"end "
-		"local orig_pcall = pcall "
-		"function pcall(fn, ...) "
-		"  return check_cancel(orig_pcall(fn, ...)) "
+		"local function wrap_pcall(orig) "
+		"  return function(...) return check_cancel(orig(...)) end "
 		"end "
-		"local orig_xpcall = xpcall "
-		"function xpcall(fn, msgh, ...) "
-		"  return check_cancel(orig_xpcall(fn, msgh, ...)) "
+		"pcall, xpcall = wrap_pcall(pcall), wrap_pcall(xpcall) "
+		"local function check_text_mode(mode) "
+		"  return mode == nil or mode == 't' "
 		"end "
 		"local orig_load = load "
 		"function load(chunk, chunkname, mode, ...) "
-		"  if mode ~= nil and mode ~= 't' then "
-		"    return nil, 'binary chunks are not allowed' "
-		"  end "
+		"  if not check_text_mode(mode) then return nil, 'binary chunks are not allowed' end "
 		"  return orig_load(chunk, chunkname, 't', ...) "
 		"end "
 		"local orig_loadfile = loadfile "
 		"local function safe_loadfile(filename, mode, ...) "
-		"  if type(filename) ~= 'string' then "
-		"    return nil, 'filename must be a string' "
-		"  end "
-		"  if mode ~= nil and mode ~= 't' then "
-		"    return nil, 'binary chunks are not allowed' "
-		"  end "
+		"  if type(filename) ~= 'string' then return nil, 'filename must be a string' end "
+		"  if not check_text_mode(mode) then return nil, 'binary chunks are not allowed' end "
 		"  return orig_loadfile(filename, 't', ...) "
 		"end "
 		"loadfile = safe_loadfile "
@@ -201,17 +181,8 @@ static int ag_configure_runtime(lua_State *state) {
 		"end "
 		"local pkg, searchpath = package, package.searchpath "
 		"package.searchers[2] = function(name) "
-		"  if type(name) ~= 'string' then "
-		"    error('module name must be a string', 2) "
-		"  end "
-		"  local path = pkg.path "
-		"  if type(path) ~= 'string' then "
-		"    error(\"'package.path' must be a string\", 2) "
-		"  end "
-		"  local filename, err = searchpath(name, path) "
-		"  if not filename then "
-		"    return err "
-		"  end "
+		"  local filename, err = searchpath(name, pkg.path) "
+		"  if not filename then return err end "
 		"  local fn, load_err = safe_loadfile(filename) "
 		"  if not fn then "
 		"    error(\"error loading module '\" .. name .. \"' from file '\" .. filename .. \"':\\n\\t\" .. tostring(load_err), 2) "
@@ -233,17 +204,11 @@ void ag_lua_close(ag_lua_session *sess) {
 		lua_close(sess->state);
 		sess->state = NULL;
 	}
-	if (sess->stdin_file != NULL) {
-		fclose(sess->stdin_file);
-		sess->stdin_file = NULL;
-	}
-	if (sess->stdout_file != NULL) {
-		fclose(sess->stdout_file);
-		sess->stdout_file = NULL;
-	}
-	if (sess->stderr_file != NULL) {
-		fclose(sess->stderr_file);
-		sess->stderr_file = NULL;
+	for (int i = 0; i < AG_STREAM_COUNT; i++) {
+		if (sess->streams[i] != NULL) {
+			fclose(sess->streams[i]);
+			sess->streams[i] = NULL;
+		}
 	}
 }
 
@@ -255,6 +220,7 @@ int ag_lua_run(
 	ag_cancel_flag *cancel_flag,
 	char **error_message
 ) {
+	static const char *const stream_names[AG_STREAM_COUNT] = {"stdin", "stdout", "stderr"};
 	*error_message = NULL;
 
 	sess->state = luaL_newstate();
@@ -262,26 +228,25 @@ int ag_lua_run(
 		*error_message = strdup("failed to create Lua state");
 		return 1;
 	}
+	*(ag_cancel_flag **)lua_getextraspace(sess->state) = cancel_flag;
 
-	sess->stdin_file = tmpfile();
-	sess->stdout_file = tmpfile();
-	sess->stderr_file = tmpfile();
-	if (sess->stdin_file == NULL || sess->stdout_file == NULL || sess->stderr_file == NULL) {
-		*error_message = strdup("failed to create Lua IO buffers");
-		return 1;
+	for (int i = 0; i < AG_STREAM_COUNT; i++) {
+		sess->streams[i] = tmpfile();
+		if (sess->streams[i] == NULL) {
+			*error_message = strdup("failed to create Lua IO buffers");
+			return 1;
+		}
 	}
 
 	ag_open_safe_libs(sess->state);
-	if (!ag_set_io_stream(sess->state, "stdin", sess->stdin_file) ||
-		!ag_set_io_stream(sess->state, "stdout", sess->stdout_file) ||
-		!ag_set_io_stream(sess->state, "stderr", sess->stderr_file)) {
-		*error_message = strdup("failed to redirect Lua IO streams");
-		return 1;
+	for (int i = 0; i < AG_STREAM_COUNT; i++) {
+		if (!ag_set_io_stream(sess->state, stream_names[i], sess->streams[i])) {
+			*error_message = strdup("failed to redirect Lua IO streams");
+			return 1;
+		}
 	}
 
 	if (cancel_flag != NULL) {
-		lua_pushlightuserdata(sess->state, cancel_flag);
-		lua_setfield(sess->state, LUA_REGISTRYINDEX, "ag_cancel_flag");
 		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
 	}
 

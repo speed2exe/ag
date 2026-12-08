@@ -65,19 +65,18 @@ func TestRenderTextBulletListNotWrappedAsYAML(t *testing.T) {
 
 func TestTrimANSISpace(t *testing.T) {
 	tests := []struct {
-		in          string
-		left, right bool
-		want        string
+		in       string
+		trimLeft bool
+		want     string
 	}{
-		{"\x1b[31m  hello  \x1b[0m", false, true, "\x1b[31m  hello\x1b[0m"},
-		{"\x1b[31m  hello  \x1b[0m", true, false, "\x1b[31mhello  \x1b[0m"},
-		{"\x1b[31m  hello  \x1b[0m", true, true, "\x1b[31mhello\x1b[0m"},
-		{"\x1b[31m   \x1b[0m", true, true, ""},
-		{"plain", true, true, "plain"},
+		{"\x1b[31m  hello  \x1b[0m", false, "\x1b[31m  hello\x1b[0m"},
+		{"\x1b[31m  hello  \x1b[0m", true, "\x1b[31mhello\x1b[0m"},
+		{"\x1b[31m   \x1b[0m", true, ""},
+		{"plain", true, "plain"},
 	}
 	for _, tc := range tests {
-		if got := trimANSISpace(tc.in, tc.left, tc.right); got != tc.want {
-			t.Fatalf("trimANSISpace(%q, %v, %v) = %q, want %q", tc.in, tc.left, tc.right, got, tc.want)
+		if got := trimANSISpace(tc.in, tc.trimLeft); got != tc.want {
+			t.Fatalf("trimANSISpace(%q, %v) = %q, want %q", tc.in, tc.trimLeft, got, tc.want)
 		}
 	}
 }
