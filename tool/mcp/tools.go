@@ -26,7 +26,7 @@ func convertGoSDKTool(session *mcp.ClientSession, serverName string, mt *mcp.Too
 	}
 	return &tool.Tool{
 		Name:        serverName + "_" + mt.Name,
-		Description: new(mt.Description),
+		Description: mt.Description,
 		InputSchema: schema,
 		Call: func(ctx context.Context, args []byte) ([]byte, error) {
 			var arguments map[string]any

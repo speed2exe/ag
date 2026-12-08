@@ -56,16 +56,11 @@ type usageAccumulator struct {
 }
 
 func (u *usageAccumulator) update(input, cacheCreate, cacheRead, output, reasoning int64) {
-	set := func(dst *int, v int64) {
-		if v > 0 {
-			*dst = int(v)
-		}
-	}
-	set(&u.inputTokens, input)
-	set(&u.cacheCreationTokens, cacheCreate)
-	set(&u.cacheReadTokens, cacheRead)
-	set(&u.outputTokens, output)
-	set(&u.outputTokensReasoning, reasoning)
+	u.inputTokens = cmp.Or(int(max(input, 0)), u.inputTokens)
+	u.cacheCreationTokens = cmp.Or(int(max(cacheCreate, 0)), u.cacheCreationTokens)
+	u.cacheReadTokens = cmp.Or(int(max(cacheRead, 0)), u.cacheReadTokens)
+	u.outputTokens = cmp.Or(int(max(output, 0)), u.outputTokens)
+	u.outputTokensReasoning = cmp.Or(int(max(reasoning, 0)), u.outputTokensReasoning)
 }
 
 func (u *usageAccumulator) toModel() *models.TokenUsage {
@@ -211,19 +206,22 @@ func (c *Client) GenerateStream(
 		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
 	}
 
-	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
+	return provider.Stream(ctx, func(emit func(models.Event)) error {
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer stream.Close()
 
 		state := streamState{thoughts: &c.thoughts}
 		for stream.Next() {
-			if out := state.handleEvent(stream.Current()); out != nil && !emit(out) {
+			if out := state.handleEvent(stream.Current()); out != nil {
+				emit(out)
+			}
+			if ctx.Err() != nil {
 				return nil
 			}
 		}
 
-		if u := state.usage.toModel(); !u.IsZero() && !emit(u) {
-			return nil
+		if u := state.usage.toModel(); !u.IsZero() {
+			emit(u)
 		}
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
@@ -344,29 +342,18 @@ func appendFlattenedToolCalls(res []anthropic.MessageParam, items []*models.Tool
 func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall, thoughts *thoughtCache) []anthropic.MessageParam {
 	useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 	resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-	var leadingThoughts []anthropic.ContentBlockParamUnion
 	for i, tc := range items {
-		if cached, ok := thoughts.Get(tc.CallId); ok {
-			if i == 0 {
-				leadingThoughts = cached
+		if cached := thoughts.Get(tc.CallId); len(cached) > 0 {
+			// Anthropic requires initial thinking/redacted_thinking blocks at
+			// the beginning of the assistant turn ahead of any text/tool_use.
+			if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
+				res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
 			} else {
-				// Preserve interleaved thinking blocks in their exact position
-				// before the subsequent tool_use block.
 				useBlocks = append(useBlocks, cached...)
 			}
 		}
 		useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
 		resultBlocks = append(resultBlocks, newToolResultBlock(tc.CallId, tc.Result))
-	}
-	// Anthropic requires the initial thinking/redacted_thinking blocks to
-	// appear at the beginning of the assistant turn preceding any text or
-	// tool_use blocks.
-	if len(leadingThoughts) > 0 {
-		if n := len(res); n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[n-1].Content) {
-			res[n-1].Content = slices.Concat(leadingThoughts, res[n-1].Content)
-		} else {
-			useBlocks = slices.Concat(leadingThoughts, useBlocks)
-		}
 	}
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
 	res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
@@ -374,12 +361,7 @@ func appendToolCallBlocks(res []anthropic.MessageParam, items []*models.ToolCall
 }
 
 func toAnthropicTools(tools []*tool.Tool) ([]anthropic.ToolUnionParam, error) {
-	toolParams := make([]anthropic.ToolUnionParam, len(tools))
-	for i, t := range tools {
-		schema, err := provider.UnmarshalToolSchema[anthropic.ToolInputSchemaParam](t)
-		if err != nil {
-			return nil, err
-		}
+	return provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
 		// Drop non-functional JSON Schema metadata like $schema to keep
 		// ExtraFields deterministic for prompt caching.
 		delete(schema.ExtraFields, "$schema")
@@ -387,21 +369,19 @@ func toAnthropicTools(tools []*tool.Tool) ([]anthropic.ToolUnionParam, error) {
 			InputSchema: schema,
 			Name:        t.Name,
 		}
-		if t.Description != nil {
-			tp.Description = anthropic.String(*t.Description)
+		if t.Description != "" {
+			tp.Description = anthropic.String(t.Description)
 		}
-		toolParams[i] = anthropic.ToolUnionParam{OfTool: tp}
-	}
-	return toolParams, nil
+		return anthropic.ToolUnionParam{OfTool: tp}
+	})
 }
 
 func toSystemPrompt(instructions []string) []anthropic.TextBlockParam {
 	blocks := make([]anthropic.TextBlockParam, 0, len(instructions))
 	for _, instruction := range instructions {
-		if instruction == "" {
-			continue
+		if instruction != "" {
+			blocks = append(blocks, anthropic.TextBlockParam{Text: instruction})
 		}
-		blocks = append(blocks, anthropic.TextBlockParam{Text: instruction})
 	}
 	return blocks
 }

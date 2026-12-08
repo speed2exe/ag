@@ -286,7 +286,7 @@ func TestStoreRemoveOldContextsPreservesChainedAncestors(t *testing.T) {
 	}
 }
 
-func TestLoadContextAllowsDAGDiamondAndHasContext(t *testing.T) {
+func TestLoadContextAllowsDAGDiamond(t *testing.T) {
 	st := openTestStore(t, ":memory:")
 
 	if err := st.SaveContext("base", []models.Message{&models.UserPrompt{Text: "root"}}); err != nil {
@@ -308,12 +308,6 @@ func TestLoadContextAllowsDAGDiamondAndHasContext(t *testing.T) {
 	}
 	if len(msgs) != 4 {
 		t.Fatalf("len(msgs) = %d, want 4", len(msgs))
-	}
-	if ok, err := st.HasContext("top"); err != nil || !ok {
-		t.Fatalf("HasContext(top) = %v, %v; want true, nil", ok, err)
-	}
-	if ok, err := st.HasContext("missing"); err != nil || ok {
-		t.Fatalf("HasContext(missing) = %v, %v; want false, nil", ok, err)
 	}
 }
 

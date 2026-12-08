@@ -22,45 +22,6 @@ func (r agentRef) agentURL() string { return r.AgentURL }
 // listTasksReq strips a2acore.ListTasksRequest's MarshalJSON method so encoding/json/v2 allows embedding it.
 type listTasksReq a2acore.ListTasksRequest
 
-type (
-	getTaskInput struct {
-		agentRef
-		a2acore.GetTaskRequest
-	}
-	listTasksInput struct {
-		agentRef
-		listTasksReq
-	}
-	cancelTaskInput struct {
-		agentRef
-		a2acore.CancelTaskRequest
-	}
-	subscribeTaskInput struct {
-		agentRef
-		a2acore.SubscribeToTaskRequest
-	}
-	getPushConfigInput struct {
-		agentRef
-		a2acore.GetTaskPushConfigRequest
-	}
-	listPushConfigsInput struct {
-		agentRef
-		a2acore.ListTaskPushConfigRequest
-	}
-	createPushConfigInput struct {
-		agentRef
-		a2acore.PushConfig
-	}
-	deletePushConfigInput struct {
-		agentRef
-		a2acore.DeleteTaskPushConfigRequest
-	}
-	getExtendedCardInput struct {
-		agentRef
-		a2acore.GetExtendedAgentCardRequest
-	}
-)
-
 type streamEventsOutput struct {
 	Events []a2acore.StreamResponse `json:"events"`
 }
@@ -103,32 +64,50 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "get_task",
 			"Get the current state, status, artifacts, and optional history of a task from an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *getTaskInput) (*a2acore.Task, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.GetTaskRequest
+			}) (*a2acore.Task, error) {
 				return client.GetTask(ctx, &in.GetTaskRequest)
 			}),
 		newTool(c, "list_tasks",
 			"List tasks from an A2A agent with optional filtering (status: TASK_STATE_SUBMITTED, TASK_STATE_WORKING, TASK_STATE_COMPLETED, TASK_STATE_FAILED, TASK_STATE_CANCELED, TASK_STATE_INPUT_REQUIRED, TASK_STATE_REJECTED, TASK_STATE_AUTH_REQUIRED; statusTimestampAfter: RFC3339) and pagination.",
-			func(ctx context.Context, client *a2aclient.Client, in *listTasksInput) (*a2acore.ListTasksResponse, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				listTasksReq
+			}) (*a2acore.ListTasksResponse, error) {
 				return client.ListTasks(ctx, (*a2acore.ListTasksRequest)(&in.listTasksReq))
 			}),
 		newTool(c, "cancel_task",
 			"Request cancellation of an ongoing task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *cancelTaskInput) (*a2acore.Task, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.CancelTaskRequest
+			}) (*a2acore.Task, error) {
 				return client.CancelTask(ctx, &in.CancelTaskRequest)
 			}),
 		newTool(c, "subscribe_to_task",
 			"Subscribe to streaming updates for an existing task on an A2A agent and collect events until the stream finishes.",
-			func(ctx context.Context, client *a2aclient.Client, in *subscribeTaskInput) (*streamEventsOutput, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.SubscribeToTaskRequest
+			}) (*streamEventsOutput, error) {
 				return collectStream(client.SubscribeToTask(ctx, &in.SubscribeToTaskRequest))
 			}),
 		newTool(c, "get_task_push_config",
 			"Get a specific push notification configuration for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *getPushConfigInput) (*a2acore.PushConfig, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.GetTaskPushConfigRequest
+			}) (*a2acore.PushConfig, error) {
 				return client.GetTaskPushConfig(ctx, &in.GetTaskPushConfigRequest)
 			}),
 		newTool(c, "list_task_push_configs",
 			"List push notification configurations for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *listPushConfigsInput) (*a2acore.ListTaskPushConfigResponse, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.ListTaskPushConfigRequest
+			}) (*a2acore.ListTaskPushConfigResponse, error) {
 				configs, err := client.ListTaskPushConfigs(ctx, &in.ListTaskPushConfigRequest)
 				if err != nil {
 					return nil, err
@@ -137,12 +116,18 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "create_task_push_config",
 			"Create a push notification configuration for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *createPushConfigInput) (*a2acore.PushConfig, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.PushConfig
+			}) (*a2acore.PushConfig, error) {
 				return client.CreateTaskPushConfig(ctx, &in.PushConfig)
 			}),
 		newTool(c, "delete_task_push_config",
 			"Delete a push notification configuration for a task on an A2A agent.",
-			func(ctx context.Context, client *a2aclient.Client, in *deletePushConfigInput) (*deleteOutput, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.DeleteTaskPushConfigRequest
+			}) (*deleteOutput, error) {
 				if err := client.DeleteTaskPushConfig(ctx, &in.DeleteTaskPushConfigRequest); err != nil {
 					return nil, err
 				}
@@ -150,7 +135,10 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "get_extended_agent_card",
 			"Fetch the authenticated extended agent card from an A2A agent (when supported by the agent).",
-			func(ctx context.Context, client *a2aclient.Client, in *getExtendedCardInput) (*a2acore.AgentCard, error) {
+			func(ctx context.Context, client *a2aclient.Client, in *struct {
+				agentRef
+				a2acore.GetExtendedAgentCardRequest
+			}) (*a2acore.AgentCard, error) {
 				return client.GetExtendedAgentCard(ctx, &in.GetExtendedAgentCardRequest)
 			}),
 	}

@@ -3,11 +3,41 @@
 package main
 
 import (
+	"bytes"
 	"os"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/speed2exe/ag/printer"
 )
+
+func TestFocusParser(t *testing.T) {
+	tests := []struct {
+		name   string
+		chunks [][]byte
+		want   bool
+	}{
+		{name: "initial state is focused", chunks: nil, want: true},
+		{name: "focus out", chunks: [][]byte{[]byte("\033[O")}, want: false},
+		{name: "focus out then focus in", chunks: [][]byte{[]byte("\033[O"), []byte("\033[I")}, want: true},
+		{name: "focus out split across reads", chunks: [][]byte{[]byte("\033"), []byte("["), []byte("O")}, want: false},
+		{name: "repeated ESC before CSI O", chunks: [][]byte{[]byte("\033\033[O")}, want: false},
+		{name: "CSI ESC followed by CSI O", chunks: [][]byte{[]byte("\033[\033[O")}, want: false},
+		{name: "interleaved keystrokes and other CSI sequences ignored", chunks: [][]byte{[]byte("hello\033[A\033[1;5O\033[Oworld\033[1;5I")}, want: false},
+		{name: "multiple events in single read", chunks: [][]byte{[]byte("\033[O\033[I\033[O")}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := focusParser{focused: true}
+			for _, chunk := range tc.chunks {
+				p.feed(chunk)
+			}
+			if p.focused != tc.want {
+				t.Fatalf("focused = %v, want %v", p.focused, tc.want)
+			}
+		})
+	}
+}
 
 func TestFocusWatcherLifecycle(t *testing.T) {
 	r, w, err := os.Pipe()
@@ -17,13 +47,8 @@ func TestFocusWatcherLifecycle(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	var beforeCalls, afterCalls atomic.Int32
-	ft, err := startFocusWatcher(
-		int(r.Fd()),
-		false,
-		func() { beforeCalls.Add(1) },
-		func() { afterCalls.Add(1) },
-	)
+	var out bytes.Buffer
+	ft, err := startFocusWatcher(int(r.Fd()), false, printer.New(&out), nil)
 	if err != nil {
 		t.Fatalf("startFocusWatcher: %v", err)
 	}
@@ -49,11 +74,8 @@ func TestFocusWatcherLifecycle(t *testing.T) {
 	if ft.Stop() {
 		t.Fatal("second Stop() = true, want false")
 	}
-	if got := beforeCalls.Load(); got != 1 {
-		t.Fatalf("beforeStop calls = %d, want 1", got)
-	}
-	if got := afterCalls.Load(); got != 1 {
-		t.Fatalf("afterStop calls = %d, want 1", got)
+	if out.String() != disableFocusReporting {
+		t.Fatalf("got disable output %q, want %q", out.String(), disableFocusReporting)
 	}
 }
 

@@ -2,12 +2,10 @@ package setting
 
 import (
 	"errors"
-	"io"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"testing/iotest"
 )
 
 func emptyEnv(string) (string, bool) { return "", false }
@@ -16,11 +14,9 @@ func parseConfig(
 	m mode,
 	argv []string,
 	lookupEnv func(string) (string, bool),
-	stdinIsTerm bool,
-	stdin io.Reader,
 ) (*Settings, error) {
 	p := defaultSettings()
-	if err := p.parse(m, argv, lookupEnv, stdinIsTerm, stdin); err != nil {
+	if err := p.parse(m, argv, lookupEnv); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -34,7 +30,7 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 		"--bell-on-done=false",
 		"--skill-paths", "a,b",
 		"--skill-paths=c",
-	}, emptyEnv, true, nil)
+	}, emptyEnv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -56,17 +52,17 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 }
 
 func TestParseConfigHelpAndDashValue(t *testing.T) {
-	if _, err := parseConfig(modeCLI, []string{"-h"}, emptyEnv, true, nil); !errors.Is(err, errHelp) {
+	if _, err := parseConfig(modeCLI, []string{"-h"}, emptyEnv); !errors.Is(err, errHelp) {
 		t.Fatalf("expected errHelp for -h, got %v", err)
 	}
-	if _, err := parseConfig(modeCLI, []string{"--help"}, emptyEnv, true, nil); !errors.Is(err, errHelp) {
+	if _, err := parseConfig(modeCLI, []string{"--help"}, emptyEnv); !errors.Is(err, errHelp) {
 		t.Fatalf("expected errHelp for --help, got %v", err)
 	}
 
 	s, err := parseConfig(modeA2AServer, []string{
 		"--llm-provider", "anthropic",
 		"--a2a-description", "-h",
-	}, emptyEnv, true, nil)
+	}, emptyEnv)
 	if err != nil {
 		t.Fatalf("value -h for --a2a-description should not trigger help: %v", err)
 	}
@@ -79,7 +75,7 @@ func TestParseConfigSliceMissingValueErrors(t *testing.T) {
 	_, err := parseConfig(modeA2AServer, []string{
 		"--llm-provider", "anthropic",
 		"--a2a-input-modes",
-	}, emptyEnv, true, nil)
+	}, emptyEnv)
 	if err == nil {
 		t.Fatal("expected error for missing value on --a2a-input-modes, got nil")
 	}
@@ -99,7 +95,7 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 		"--llm-provider=openai",
 		"--context-ttl=1h",
 		"--skill-paths=cli1",
-	}, lookup, true, nil)
+	}, lookup)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -112,7 +108,7 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 }
 
 func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
-	s, err := parseConfig(modeCLI, []string{"--llm-provider=openai"}, emptyEnv, true, nil)
+	s, err := parseConfig(modeCLI, []string{"--llm-provider=openai"}, emptyEnv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -121,7 +117,7 @@ func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
 		t.Fatalf("default DBPath = %q, want suffix %q", s.DBPath, wantSuffix)
 	}
 
-	s2, err := parseConfig(modeCLI, []string{"--llm-provider=openai", "--db-path=/tmp/custom.db"}, emptyEnv, true, nil)
+	s2, err := parseConfig(modeCLI, []string{"--llm-provider=openai", "--db-path=/tmp/custom.db"}, emptyEnv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -134,14 +130,14 @@ func TestParseConfigRejectsMalformedEarlierRepeatedFlag(t *testing.T) {
 	if _, err := parseConfig(modeCLI, []string{
 		"--llm-provider=bogus",
 		"--llm-provider=openai",
-	}, emptyEnv, true, nil); err == nil {
+	}, emptyEnv); err == nil {
 		t.Fatal("expected error for invalid earlier --llm-provider value")
 	}
 	if _, err := parseConfig(modeCLI, []string{
 		"--llm-provider=openai",
 		"--logging-enabled=notabool",
 		"--logging-enabled",
-	}, emptyEnv, true, nil); err == nil {
+	}, emptyEnv); err == nil {
 		t.Fatal("expected error for invalid earlier --logging-enabled value")
 	}
 }
@@ -153,7 +149,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 			"--llm-provider=openai",
 			"--session-key=my-session",
 			"--session-path=" + sp,
-		}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--session-path") {
+		}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--session-path") {
 			t.Fatalf("SessionPath=%q: got err=%v, want error mentioning --session-path", sp, err)
 		}
 	}
@@ -164,7 +160,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 	if err := p.parse(modeCLI, []string{
 		"--llm-provider=openai",
 		"--session-key=my-session",
-	}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--session-path") {
+	}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--session-path") {
 		t.Fatalf("missing default SessionPath with --session-key: got err=%v, want error mentioning --session-path", err)
 	}
 
@@ -173,7 +169,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 	p2.SessionPath = ""
 	if err := p2.parse(modeCLI, []string{
 		"--llm-provider=openai",
-	}, emptyEnv, true, nil); err != nil {
+	}, emptyEnv); err != nil {
 		t.Fatalf("expected empty SessionPath without --session-key to succeed, got %v", err)
 	}
 }
@@ -183,7 +179,7 @@ func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
 		if _, err := parseConfig(modeA2AServer, []string{
 			"--llm-provider=anthropic",
 			"--a2a-data-dir=" + dir,
-		}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
+		}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
 			t.Fatalf("A2aServerDataDir=%q: got err=%v, want error mentioning --a2a-data-dir", dir, err)
 		}
 	}
@@ -193,18 +189,18 @@ func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
 	p.A2aServerDataDir = ""
 	if err := p.parse(modeA2AServer, []string{
 		"--llm-provider=anthropic",
-	}, emptyEnv, true, nil); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
+	}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
 		t.Fatalf("missing default A2aServerDataDir: got err=%v, want error mentioning --a2a-data-dir", err)
 	}
 }
 
-func TestParseConfigHelpFalseAndValidationBeforeStdin(t *testing.T) {
+func TestParseConfigHelpFlag(t *testing.T) {
 	for _, args := range [][]string{
 		{"--help=false", "--llm-provider=anthropic"},
 		{"--help", "false", "--llm-provider=anthropic"},
 		{"-h", "false", "--llm-provider=anthropic"},
 	} {
-		s, err := parseConfig(modeCLI, args, emptyEnv, true, nil)
+		s, err := parseConfig(modeCLI, args, emptyEnv)
 		if err != nil {
 			t.Fatalf("%v failed: %v", args, err)
 		}
@@ -212,19 +208,11 @@ func TestParseConfigHelpFalseAndValidationBeforeStdin(t *testing.T) {
 			t.Fatalf("%v: LlmProvider = %q, want anthropic", args, s.LlmProvider)
 		}
 	}
-	if _, err := parseConfig(modeCLI, []string{"--help", "true"}, emptyEnv, true, nil); !errors.Is(err, errHelp) {
+	if _, err := parseConfig(modeCLI, []string{"--help", "true"}, emptyEnv); !errors.Is(err, errHelp) {
 		t.Fatalf("expected errHelp for --help true, got %v", err)
 	}
-	if _, err := parseConfig(modeCLI, []string{"--help", "notabool"}, emptyEnv, true, nil); err == nil || errors.Is(err, errHelp) {
+	if _, err := parseConfig(modeCLI, []string{"--help", "notabool"}, emptyEnv); err == nil || errors.Is(err, errHelp) {
 		t.Fatalf("expected parse error for --help notabool, got %v", err)
 	}
 
-	_, err := parseConfig(modeCLI, []string{
-		"--llm-provider=anthropic",
-		"--session-key=s1",
-		"--context-id=c1",
-	}, emptyEnv, false, iotest.ErrReader(errors.New("stdin should not have been read")))
-	if err == nil || !strings.Contains(err.Error(), "cannot specify both") {
-		t.Fatalf("expected mutual exclusion error before reading stdin, got: %v", err)
-	}
 }

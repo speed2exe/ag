@@ -16,7 +16,7 @@ import (
 // output bytes.
 type Tool struct {
 	Name        string
-	Description *string
+	Description string
 	InputSchema []byte
 	Call        func(ctx context.Context, args []byte) ([]byte, error)
 }

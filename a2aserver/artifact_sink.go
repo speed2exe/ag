@@ -18,9 +18,8 @@ type artifactSink struct {
 	outputMediaType string
 	yield           func(a2a.Event, error) bool
 
-	fullText     strings.Builder
+	buf          strings.Builder
 	fallbackText string
-	pendingBuf   strings.Builder
 	lastFlush    time.Time
 	artifactID   a2a.ArtifactID
 }
@@ -36,11 +35,11 @@ func (a *artifactSink) heartbeat() bool {
 func (a *artifactSink) onToolCalls() {
 	// In JSON mode, discard intermediate preamble text before tool calls so it
 	// does not corrupt the final step's JSON payload.
-	if a.isJSON() && a.fullText.Len() > 0 {
-		if text := a.fullText.String(); strings.TrimSpace(text) != "" {
+	if a.isJSON() && a.buf.Len() > 0 {
+		if text := a.buf.String(); strings.TrimSpace(text) != "" {
 			a.fallbackText = text
 		}
-		a.fullText.Reset()
+		a.buf.Reset()
 	}
 }
 
@@ -49,51 +48,50 @@ func (a *artifactSink) writeText(chunk string) (bool, error) {
 		return true, nil
 	}
 	if a.isJSON() {
-		if a.fullText.Len()+len(chunk) > maxJSONBufferBytes {
+		if a.buf.Len()+len(chunk) > maxJSONBufferBytes {
 			return false, fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
 		}
-		a.fullText.WriteString(chunk)
+		a.buf.WriteString(chunk)
 		return true, nil
 	}
-	if a.pendingBuf.Len() == 0 {
+	if a.buf.Len() == 0 {
 		a.lastFlush = time.Now()
-	} else if a.pendingBuf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval {
-		flushed := a.pendingBuf.String()
-		a.pendingBuf.Reset()
+	} else if a.buf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval {
+		flushed := a.buf.String()
+		a.buf.Reset()
 		a.lastFlush = time.Now()
 		if !a.emitTextChunk(flushed, false) {
 			return false, nil
 		}
 	}
-	a.pendingBuf.WriteString(chunk)
+	a.buf.WriteString(chunk)
 	return true, nil
 }
 
 func (a *artifactSink) finish(failed bool) bool {
 	if a.isJSON() {
-		if failed || (a.fullText.Len() == 0 && a.fallbackText == "") {
+		if failed || (a.buf.Len() == 0 && a.fallbackText == "") {
 			return true
 		}
 		return a.emitJSON()
 	}
-	if a.pendingBuf.Len() == 0 {
+	if a.buf.Len() == 0 {
 		return true
 	}
-	chunk := a.pendingBuf.String()
-	a.pendingBuf.Reset()
+	chunk := a.buf.String()
+	a.buf.Reset()
 	return a.emitTextChunk(chunk, true)
 }
 
 func (a *artifactSink) emitTextChunk(chunk string, last bool) bool {
-	part := &a2a.Part{
+	return a.emitArtifactPart(&a2a.Part{
 		Content:   a2a.Text(chunk),
 		MediaType: a.outputMediaType,
-	}
-	return a.emitArtifactPart(part, last)
+	}, last)
 }
 
 func (a *artifactSink) emitJSON() bool {
-	text := a.fullText.String()
+	text := a.buf.String()
 	if strings.TrimSpace(text) == "" {
 		text = a.fallbackText
 	}
@@ -101,11 +99,10 @@ func (a *artifactSink) emitJSON() bool {
 	if json.Unmarshal([]byte(text), &payload) != nil {
 		payload = map[string]any{"text": text}
 	}
-	part := &a2a.Part{
+	return a.emitArtifactPart(&a2a.Part{
 		Content:   a2a.Data{Value: payload},
 		MediaType: jsonOutputMimeType,
-	}
-	return a.emitArtifactPart(part, true)
+	}, true)
 }
 
 func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {

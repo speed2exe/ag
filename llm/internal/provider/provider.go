@@ -16,27 +16,25 @@ import (
 
 const streamBufferSize = 64
 
-func emit(ctx context.Context, events chan<- models.Event, ev models.Event) bool {
+func emit(ctx context.Context, events chan<- models.Event, ev models.Event) {
 	if ctx.Err() != nil {
-		return false
+		return
 	}
 	select {
 	case events <- ev:
-		return true
 	case <-ctx.Done():
-		return false
 	}
 }
 
 // Stream runs a provider streaming function in a goroutine, returning a buffered
 // event channel that closes when run returns. If run returns a non-nil error
 // (or panics) while ctx is still active, the error is emitted as a *models.OutputErr.
-func Stream(ctx context.Context, run func(emit func(models.Event) bool) error) <-chan models.Event {
+func Stream(ctx context.Context, run func(emit func(models.Event)) error) <-chan models.Event {
 	events := make(chan models.Event, streamBufferSize)
 	go func() {
 		defer close(events)
-		send := func(ev models.Event) bool {
-			return emit(ctx, events, ev)
+		send := func(ev models.Event) {
+			emit(ctx, events, ev)
 		}
 		defer func() {
 			if r := recover(); r != nil {
@@ -92,6 +90,19 @@ func UnmarshalToolSchema[T any](t *tool.Tool) (T, error) {
 	return schema, nil
 }
 
+// MapTools unmarshals each tool's JSON Schema into Schema and maps it via build.
+func MapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, schema Schema) Out) ([]Out, error) {
+	res := make([]Out, len(tools))
+	for i, t := range tools {
+		schema, err := UnmarshalToolSchema[Schema](t)
+		if err != nil {
+			return nil, err
+		}
+		res[i] = build(t, schema)
+	}
+	return res, nil
+}
+
 // ParseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil
 // map suitable for provider APIs that require a JSON object input.
 func ParseToolArgsMap(raw string) map[string]any {
@@ -123,18 +134,15 @@ type MessageHandler struct {
 }
 
 // EmitFnCall emits an OutputFnCall followed by its OutputFnArgs (if non-empty).
-// It is a no-op (returning true) when callID or name is empty.
-func EmitFnCall(callID, name, args string, emit func(models.Event) bool) bool {
+// It is a no-op when callID or name is empty.
+func EmitFnCall(callID, name, args string, emit func(models.Event)) {
 	if callID == "" || name == "" {
-		return true
+		return
 	}
-	if !emit(&models.OutputFnCall{CallId: callID, Name: name}) {
-		return false
-	}
+	emit(&models.OutputFnCall{CallId: callID, Name: name})
 	if args != "" {
-		return emit(&models.OutputFnArgs{Args: args})
+		emit(&models.OutputFnArgs{Args: args})
 	}
-	return true
 }
 
 // WalkMessages translates canonical conversation history messages for an LLM

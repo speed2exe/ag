@@ -49,21 +49,21 @@ type pendingFnCall struct {
 	emitted     bool
 }
 
-func (c *pendingFnCall) emit(emit func(models.Event) bool) bool {
+func (c *pendingFnCall) emit(emit func(models.Event)) {
 	if c.emitted || c.callID == "" || c.name == "" {
-		return true
+		return
 	}
 	c.emitted = true
-	return provider.EmitFnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.addedArgs), emit)
+	provider.EmitFnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.addedArgs), emit)
 }
 
-// streamState tracks streaming refusal text, completion state, and in-flight
-// function calls reconciled across both item ID and output index (so a missing
-// item.id on output_item.added followed by a present item.id on delta/done
-// events updates the same pendingFnCall entry).
+// streamState tracks streaming refusal text, completion state, usage, and
+// in-flight function calls reconciled across both item ID and output index.
 type streamState struct {
+	emit      func(models.Event)
 	refusal   strings.Builder
 	completed bool
+	usage     responses.ResponseUsage
 	order     []*pendingFnCall
 }
 
@@ -90,11 +90,23 @@ func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCa
 	return call
 }
 
-func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit func(models.Event) bool) (cont bool, err error) {
+func (s *streamState) emitUsage() {
+	u := &models.TokenUsage{
+		InputTokens:           int(s.usage.InputTokens),
+		InputTokensCached:     int(s.usage.InputTokensDetails.CachedTokens),
+		OutputTokens:          int(s.usage.OutputTokens),
+		OutputTokensReasoning: int(s.usage.OutputTokensDetails.ReasoningTokens),
+	}
+	if !u.IsZero() {
+		s.emit(u)
+	}
+}
+
+func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion) error {
 	switch ev.Type {
 	case "response.output_text.delta":
-		if ev.Delta.OfString != "" && !emit(&models.OutputText{Text: ev.Delta.OfString}) {
-			return false, nil
+		if ev.Delta.OfString != "" {
+			s.emit(&models.OutputText{Text: ev.Delta.OfString})
 		}
 	case "response.refusal.delta":
 		s.refusal.WriteString(ev.Delta.OfString)
@@ -103,66 +115,48 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion, emit fu
 			s.refusal.WriteString(ev.Refusal)
 		}
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-		if ev.Delta.OfString != "" && !emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString}) {
-			return false, nil
+		if ev.Delta.OfString != "" {
+			s.emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
 		}
-	case "response.output_item.added":
+	case "response.output_item.added", "response.output_item.done":
 		if ev.Item.Type == "function_call" {
 			call := s.getOrCreate(ev.Item.ID, ev.OutputIndex)
 			call.callID = cmp.Or(call.callID, ev.Item.CallID)
 			call.name = cmp.Or(call.name, ev.Item.Name)
-			call.addedArgs = cmp.Or(call.addedArgs, ev.Item.Arguments)
+			if ev.Type == "response.output_item.done" {
+				call.addedArgs = cmp.Or(ev.Item.Arguments, call.addedArgs)
+				call.emit(s.emit)
+			} else {
+				call.addedArgs = cmp.Or(call.addedArgs, ev.Item.Arguments)
+			}
 		}
 	case "response.function_call_arguments.delta":
 		if ev.Delta.OfString != "" {
-			call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
-			call.deltaArgs.WriteString(ev.Delta.OfString)
+			s.getOrCreate(ev.ItemID, ev.OutputIndex).deltaArgs.WriteString(ev.Delta.OfString)
 		}
 	case "response.function_call_arguments.done":
 		call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
 		call.addedArgs = cmp.Or(ev.Arguments, call.addedArgs)
-		if !call.emit(emit) {
-			return false, nil
-		}
-	case "response.output_item.done":
-		if ev.Item.Type == "function_call" {
-			call := s.getOrCreate(ev.Item.ID, ev.OutputIndex)
-			call.callID = cmp.Or(call.callID, ev.Item.CallID)
-			call.name = cmp.Or(call.name, ev.Item.Name)
-			call.addedArgs = cmp.Or(ev.Item.Arguments, call.addedArgs)
-			if !call.emit(emit) {
-				return false, nil
-			}
-		}
+		call.emit(s.emit)
 	case "response.completed":
 		s.completed = true
-		if s.refusal.Len() == 0 {
-			for _, call := range s.order {
-				if !call.emit(emit) {
-					return false, nil
-				}
-			}
-		}
-		if !emitUsage(ev.Response.Usage, emit) {
-			return false, nil
-		}
+		s.usage = ev.Response.Usage
 		if s.refusal.Len() > 0 {
-			return false, fmt.Errorf("response refused: %s", s.refusal.String())
+			return fmt.Errorf("response refused: %s", s.refusal.String())
+		}
+		for _, call := range s.order {
+			call.emit(s.emit)
 		}
 	case "response.incomplete":
-		if !emitUsage(ev.Response.Usage, emit) {
-			return false, nil
-		}
-		return false, fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
+		s.usage = ev.Response.Usage
+		return fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
 	case "response.failed":
-		if !emitUsage(ev.Response.Usage, emit) {
-			return false, nil
-		}
-		return false, fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
+		s.usage = ev.Response.Usage
+		return fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
 	case "error":
-		return false, fmt.Errorf("response error: %s", cmp.Or(ev.Message, ev.Code, "unknown error"))
+		return fmt.Errorf("response error: %s", cmp.Or(ev.Message, ev.Code, "unknown error"))
 	}
-	return true, nil
+	return nil
 }
 
 // GenerateStream streams an OpenAI Responses API generation as models.Event values.
@@ -191,14 +185,18 @@ func (c *Client) GenerateStream(
 		params.Instructions = openai.String(joined)
 	}
 
-	return provider.Stream(ctx, func(emit func(models.Event) bool) error {
+	return provider.Stream(ctx, func(emit func(models.Event)) error {
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		var state streamState
+		state := streamState{emit: emit}
+		defer state.emitUsage()
 		for stream.Next() {
-			if cont, err := state.handleEvent(stream.Current(), emit); !cont || err != nil {
+			if err := state.handleEvent(stream.Current()); err != nil {
 				return err
+			}
+			if ctx.Err() != nil {
+				return nil
 			}
 		}
 
@@ -210,16 +208,6 @@ func (c *Client) GenerateStream(
 		}
 		return nil
 	})
-}
-
-func emitUsage(usage responses.ResponseUsage, emit func(models.Event) bool) bool {
-	u := &models.TokenUsage{
-		InputTokens:           int(usage.InputTokens),
-		InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
-		OutputTokens:          int(usage.OutputTokens),
-		OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
-	}
-	return u.IsZero() || emit(u)
 }
 
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
@@ -244,21 +232,15 @@ func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 }
 
 func toResponsesTools(tools []*tool.Tool) ([]responses.ToolUnionParam, error) {
-	result := make([]responses.ToolUnionParam, 0, len(tools))
-	for _, t := range tools {
-		params, err := provider.UnmarshalToolSchema[map[string]any](t)
-		if err != nil {
-			return nil, err
-		}
+	return provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
 		fn := &responses.FunctionToolParam{
 			Name:       t.Name,
 			Parameters: params,
 			Strict:     openai.Bool(false),
 		}
-		if t.Description != nil {
-			fn.Description = openai.String(*t.Description)
+		if t.Description != "" {
+			fn.Description = openai.String(t.Description)
 		}
-		result = append(result, responses.ToolUnionParam{OfFunction: fn})
-	}
-	return result, nil
+		return responses.ToolUnionParam{OfFunction: fn}
+	})
 }

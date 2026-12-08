@@ -59,7 +59,6 @@ func (ep *EventPrinter) spin() {
 		return
 	}
 
-	ep.printer.Flush()
 	stop := make(chan struct{})
 	ep.stopSpin = stop
 
@@ -77,7 +76,6 @@ func (ep *EventPrinter) spin() {
 				return
 			case <-ticker.C:
 				ep.printer.Print(printer.ClearLine, printer.ColorYellow, elapsed(), printer.Reset)
-				ep.printer.Flush()
 			}
 		}
 	})

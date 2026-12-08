@@ -258,8 +258,8 @@ func TestGenerateStreamSSE(t *testing.T) {
 		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42", usage)
 	}
 	// Verify thinking block was cached for call_1 so next turn preserves it.
-	if cached, ok := c.thoughts.Get("call_1"); !ok || len(cached) != 1 || cached[0].OfThinking == nil {
-		t.Fatalf("expected cached thinking block for call_1, got ok=%v blocks=%+v", ok, cached)
+	if cached := c.thoughts.Get("call_1"); len(cached) != 1 || cached[0].OfThinking == nil {
+		t.Fatalf("expected cached thinking block for call_1, got blocks=%+v", cached)
 	}
 }
 

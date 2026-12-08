@@ -484,9 +484,10 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 	}
 	agent := rt.NewAgent(AgentOptions{RestrictSubagentContexts: true})
 
-	turn1Ctx, s1 := agent.Run(t.Context(), "", "parent turn 1")
+	s1, turn1CtxFn := agent.Run(t.Context(), "", "parent turn 1")
 	for range s1 {
 	}
+	turn1Ctx := turn1CtxFn()
 	if !strings.Contains(restrictedErr, "not found or not accessible") {
 		t.Fatalf("expected cross-tenant error, got %q", restrictedErr)
 	}
@@ -497,7 +498,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 		t.Fatalf("continuedSubReply = %q, want %q", continuedSubReply, "sub-reply:sub:one|sub:two")
 	}
 
-	_, s2 := agent.Run(t.Context(), turn1Ctx, "parent turn 2")
+	s2, _ := agent.Run(t.Context(), turn1Ctx, "parent turn 2")
 	for range s2 {
 	}
 	if nextTurnSubReply != "sub-reply:sub:one|sub:three" {

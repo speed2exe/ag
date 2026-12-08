@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -11,16 +12,15 @@ import (
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/setting"
+	"golang.org/x/term"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	p := printer.New(os.Stdout)
-	defer p.Close()
 	if err := mainErr(ctx, p); err != nil {
 		p.Print(printer.ColorRed, err.Error(), printer.Reset, "\n")
-		p.Flush()
 		os.Exit(1)
 	}
 }
@@ -47,11 +47,15 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		runtime: rt,
 		agent:   agent,
 	}
-	if setting.StdinIsTerm {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
 		runner.runInteractive(ctx)
 	} else {
+		input, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return fmt.Errorf("error reading user input from stdin: %w", err)
+		}
 		ctxId := resolveInitialContextId(settings)
-		persistSessionIfEnabled(settings, runner.processPrompt(ctx, ctxId, settings.UserInput, false))
+		persistSessionIfEnabled(settings, runner.processPrompt(ctx, ctxId, string(input), false))
 	}
 	return nil
 }

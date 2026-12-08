@@ -84,7 +84,7 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 		Instructions: []string{"sys"},
 	}
 
-	ctxID, stream := agent.Run(t.Context(), "missing-ctx", "hi")
+	stream, contextID := agent.Run(t.Context(), "missing-ctx", "hi")
 	var gotWarn bool
 	var gotText string
 	for ev := range stream {
@@ -103,7 +103,7 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 	if gotText != "hello back" {
 		t.Fatalf("gotText = %q, want %q", gotText, "hello back")
 	}
-	saved, ok := store.contexts[ctxID]
+	saved, ok := store.contexts[contextID()]
 	if !ok || len(saved) != 2 {
 		t.Fatalf("saved context = %+v, want [UserPrompt, AgentResponse]", saved)
 	}
@@ -202,12 +202,17 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
 			},
-			events:     events,
-			messages:   history,
-			compactReq: compactRequest{requested: true},
+			events:              events,
+			messages:            history,
+			compactReq:          compactRequest{requested: true},
+			step:                1,
+			nextAutoCompactStep: 5,
 		}
-		if outcome := runner.maybeCompactMessages(t.Context(), 1, runner.agent.MaxStepsAfterUserPrompt); outcome != compactSucceeded {
-			t.Fatalf("got outcome=%v, want %v", outcome, compactSucceeded)
+		if ok := runner.maybeCompactMessages(t.Context()); !ok {
+			t.Fatal("maybeCompactMessages returned false")
+		}
+		if runner.step != 0 || runner.nextAutoCompactStep != 5 {
+			t.Fatalf("post-compact step=%d nextAutoCompactStep=%d, want 0, 5", runner.step, runner.nextAutoCompactStep)
 		}
 		if len(runner.messages) != 2 {
 			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
@@ -230,11 +235,16 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
 			},
-			events:   events,
-			messages: history,
+			events:              events,
+			messages:            history,
+			step:                5,
+			nextAutoCompactStep: 5,
 		}
-		if outcome := runner.maybeCompactMessages(t.Context(), 5, runner.agent.MaxStepsAfterUserPrompt); outcome != compactSucceeded {
-			t.Fatalf("got outcome=%v, want %v", outcome, compactSucceeded)
+		if ok := runner.maybeCompactMessages(t.Context()); !ok {
+			t.Fatal("maybeCompactMessages returned false")
+		}
+		if runner.step != 0 || runner.nextAutoCompactStep != 5 {
+			t.Fatalf("post-checkpoint step=%d nextAutoCompactStep=%d, want 0, 5", runner.step, runner.nextAutoCompactStep)
 		}
 		if len(runner.messages) != 2 {
 			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
@@ -269,7 +279,7 @@ func TestRunToolLoopAbortsOnOutputErr(t *testing.T) {
 		Model: model,
 		Tools: []*tool.Tool{dummyTool},
 	}
-	_, ch := agent.Run(t.Context(), "ctx-err", "hi")
+	ch, _ := agent.Run(t.Context(), "ctx-err", "hi")
 	var gotErr string
 	for ev := range ch {
 		if oe, ok := ev.(*models.OutputErr); ok {
@@ -447,7 +457,7 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 		Store: store,
 		Tools: []*tool.Tool{probeTool},
 	}
-	_, stream := agent.Run(t.Context(), "prior-1", "turn 2")
+	stream, _ := agent.Run(t.Context(), "prior-1", "turn 2")
 	for range stream {
 	}
 
@@ -519,7 +529,7 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 
 	// LoadContext error emits LogWarn into the 1-buffered events channel,
 	// causing the subsequent initial Spin emit to block until cancelled.
-	newCtxID, stream := agent.Run(ctx, "missing", "hello")
+	stream, contextID := agent.Run(ctx, "missing", "hello")
 	deadline := time.Now().Add(time.Second)
 	for len(stream) == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -542,8 +552,8 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 	if gotSpin {
 		t.Fatal("expected initial Spin not to be emitted after cancellation")
 	}
-	if _, saved := store.contexts[newCtxID]; saved {
-		t.Fatalf("unexpectedly persisted context %s on cancellation during initial Spin", newCtxID)
+	if gotID := contextID(); gotID != "" || len(store.contexts) != 0 {
+		t.Fatalf("unexpectedly persisted context %q (%d stored) on cancellation during initial Spin", gotID, len(store.contexts))
 	}
 	if len(model.calls) != 0 {
 		t.Fatalf("expected 0 model calls, got %d", len(model.calls))
@@ -551,23 +561,28 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 }
 
 func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
-	t.Run("maybeCompactMessages outcome", func(t *testing.T) {
-		makeRunner := func() *turnRunner {
+	t.Run("maybeCompactMessages backoff", func(t *testing.T) {
+		makeRunner := func(step int) *turnRunner {
 			return &turnRunner{
 				agent: &Agent{
-					Model: &fakeModel{events: []models.Event{&models.OutputErr{Err: "compact failed"}}},
+					Model:                   &fakeModel{events: []models.Event{&models.OutputErr{Err: "compact failed"}}},
+					MaxStepsAfterUserPrompt: 5,
 				},
-				events:     make(chan models.Event, 16),
-				messages:   []models.Message{&models.UserPrompt{Text: "task"}},
-				compactReq: compactRequest{requested: true},
+				events:              make(chan models.Event, 16),
+				messages:            []models.Message{&models.UserPrompt{Text: "task"}},
+				compactReq:          compactRequest{requested: true},
+				step:                step,
+				nextAutoCompactStep: 5,
 			}
 		}
 
-		if outcome := makeRunner().maybeCompactMessages(t.Context(), 4, 5); outcome != compactAutoFailed {
-			t.Fatalf("at threshold: got %v, want %v", outcome, compactAutoFailed)
+		atThreshold := makeRunner(4)
+		if !atThreshold.maybeCompactMessages(t.Context()) || atThreshold.nextAutoCompactStep != 9 {
+			t.Fatalf("at threshold: nextAutoCompactStep=%d, want 9", atThreshold.nextAutoCompactStep)
 		}
-		if outcome := makeRunner().maybeCompactMessages(t.Context(), 2, 5); outcome != compactNotNeeded {
-			t.Fatalf("before threshold: got %v, want %v", outcome, compactNotNeeded)
+		beforeThreshold := makeRunner(2)
+		if !beforeThreshold.maybeCompactMessages(t.Context()) || beforeThreshold.nextAutoCompactStep != 5 {
+			t.Fatalf("before threshold: nextAutoCompactStep=%d, want 5", beforeThreshold.nextAutoCompactStep)
 		}
 	})
 

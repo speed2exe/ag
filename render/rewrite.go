@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	xansi "github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 	"github.com/speed2exe/ag/printer"
 )
 
@@ -27,21 +26,26 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 		}
 	}
 	normalize()
-	for _, r := range xansi.Strip(text) {
-		switch r {
-		case '\n', '\r':
-			if r == '\n' {
+	for state, rest := xansi.NormalState, text; len(rest) > 0; {
+		seq, w, size, nextState := xansi.DecodeSequence(rest, state, nil)
+		state = nextState
+		rest = rest[max(size, 1):]
+		switch seq {
+		case "\n", "\r":
+			if seq == "\n" {
 				lines++
 			}
 			col = leftOffset
 			normalize()
-		case '\t':
+		case "\t":
 			col = ((col / 8) + 1) * 8
 			if termWidth > 0 {
 				col = min(col, termWidth)
 			}
 		default:
-			w := runewidth.RuneWidth(r)
+			if w == 0 {
+				continue
+			}
 			if termWidth > 0 && col+w > termWidth {
 				lines++
 				col = w

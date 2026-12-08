@@ -73,9 +73,8 @@ func TestEmitPendingFnCallOrderAndFallback(t *testing.T) {
 	c1.deltaArgs.WriteString(`{"command":"ls"}`)
 
 	var events []models.Event
-	emit := func(ev models.Event) bool {
+	emit := func(ev models.Event) {
 		events = append(events, ev)
-		return true
 	}
 	c1.emit(emit)
 	c1.emit(emit) // idempotent
@@ -310,14 +309,8 @@ func TestOpenAISkipsEmptyMessagesAndIncompleteFnCalls(t *testing.T) {
 	}
 
 	var emitted []models.Event
-	emit := func(ev models.Event) bool {
-		emitted = append(emitted, ev)
-		return true
-	}
 	call := &pendingFnCall{callID: "call_only", addedArgs: `{}`}
-	if !call.emit(emit) {
-		t.Fatal("expected call.emit to return true")
-	}
+	call.emit(func(ev models.Event) { emitted = append(emitted, ev) })
 	if len(emitted) != 0 || call.emitted {
 		t.Fatalf("expected incomplete call to be skipped, got emitted=%v flag=%v", emitted, call.emitted)
 	}

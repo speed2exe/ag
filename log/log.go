@@ -5,18 +5,17 @@ package log
 
 import (
 	"fmt"
-	stdlog "log"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
 	enabled atomic.Bool
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	logFile *os.File
-	logger  *stdlog.Logger
 )
 
 // Init truncates or creates path and directs package log output to it.
@@ -38,7 +37,6 @@ func Init(path string) error {
 	}
 	oldFile := logFile
 	logFile = f
-	logger = stdlog.New(f, "", stdlog.LstdFlags)
 	enabled.Store(true)
 	if oldFile != nil {
 		_ = oldFile.Close()
@@ -55,7 +53,6 @@ func Close() error {
 
 func closeLocked() error {
 	enabled.Store(false)
-	logger = nil
 	if logFile == nil {
 		return nil
 	}
@@ -68,12 +65,16 @@ func logf(prefix, format string, v ...any) {
 	if !enabled.Load() {
 		return
 	}
-	mu.RLock()
-	defer mu.RUnlock()
-	if logger == nil {
+	mu.Lock()
+	defer mu.Unlock()
+	if logFile == nil {
 		return
 	}
-	logger.Printf(prefix+format, v...)
+	msg := fmt.Sprintf(format, v...)
+	if len(msg) == 0 || msg[len(msg)-1] != '\n' {
+		msg += "\n"
+	}
+	_, _ = fmt.Fprintf(logFile, "%s %s%s", time.Now().Format("2006/01/02 15:04:05"), prefix, msg)
 }
 
 // Infof logs a formatted message at INFO level. It is a no-op when logging is disabled.

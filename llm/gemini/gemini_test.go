@@ -18,15 +18,14 @@ func sseEvent[T interactions.InteractionSSEEventMember](ev T) *interactions.Inte
 
 func runSSE(t *testing.T, c *Client, stream []*interactions.InteractionSSEStreamEvent) ([]models.Event, *streamState) {
 	t.Helper()
-	state := streamState{thoughts: &c.thoughts}
 	var events []models.Event
-	emit := func(ev models.Event) bool {
-		events = append(events, ev)
-		return true
+	state := streamState{
+		thoughts: &c.thoughts,
+		emit:     func(ev models.Event) { events = append(events, ev) },
 	}
 	for i, ev := range stream {
-		if ok, err := state.handleSSEEvent(ev, emit); !ok || err != nil {
-			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
+		if err := state.handleSSEEvent(ev); err != nil {
+			t.Fatalf("event %d: err=%v", i, err)
 		}
 	}
 	return events, &state
@@ -508,14 +507,14 @@ func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T
 	if args := events[1].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
 		t.Fatalf("events[1] = %+v", args)
 	}
-	if _, ok := c.thoughts.Get(""); ok {
+	if len(c.thoughts.Get("")) > 0 {
 		t.Fatal("unexpected thought cached under empty call ID")
 	}
-	if _, ok := c.thoughts.Get("bad"); ok {
+	if len(c.thoughts.Get("bad")) > 0 {
 		t.Fatal("unexpected thought cached under nameless call ID")
 	}
-	if cached, ok := c.thoughts.Get("c1"); !ok || len(cached) != 1 {
-		t.Fatalf("expected preserved thought cached under c1, got ok=%v len=%d", ok, len(cached))
+	if cached := c.thoughts.Get("c1"); len(cached) != 1 {
+		t.Fatalf("expected preserved thought cached under c1, got len=%d", len(cached))
 	}
 }
 

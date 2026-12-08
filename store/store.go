@@ -12,7 +12,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -148,36 +147,37 @@ func buildDSN(dbPath string) (string, string, error) {
 	if dbPath == ":memory:" {
 		dbPath = "file::memory:"
 	}
+	var (
+		u       *url.URL
+		absPath string
+		err     error
+	)
 	if strings.HasPrefix(dbPath, "file:") {
-		u, err := url.Parse(dbPath)
+		u, err = url.Parse(dbPath)
 		if err != nil {
 			return "", "", fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
 		}
-		q := u.Query()
-		if !q.Has("_foreign_keys") {
-			q.Set("_foreign_keys", "on")
+	} else {
+		absPath, err = filepath.Abs(dbPath)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
 		}
-		if !q.Has("_busy_timeout") {
-			q.Set("_busy_timeout", "5000")
+		if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+			return "", "", fmt.Errorf("failed to create database directory: %w", err)
 		}
-		if !q.Has("_txlock") {
-			q.Set("_txlock", "immediate")
-		}
-		u.RawQuery = q.Encode()
-		return u.String(), "", nil
+		u = &url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}
 	}
-	absPath, err := filepath.Abs(dbPath)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
+	q := u.Query()
+	if !q.Has("_foreign_keys") {
+		q.Set("_foreign_keys", "on")
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-		return "", "", fmt.Errorf("failed to create database directory: %w", err)
+	if !q.Has("_busy_timeout") {
+		q.Set("_busy_timeout", "5000")
 	}
-	u := &url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: "_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate",
+	if absPath != "" && !q.Has("_journal_mode") {
+		q.Set("_journal_mode", "WAL")
 	}
+	u.RawQuery = q.Encode()
 	return u.String(), absPath, nil
 }
 
@@ -244,26 +244,11 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	if contextId == "" {
 		return nil, errEmptyContextID
 	}
-	ctx := context.Background()
-	conn, err := s.db.Conn(ctx)
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("failed to acquire sqlite connection: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	// Use explicit BEGIN DEFERRED instead of sql.DB.BeginTx so reads acquire a
-	// shared snapshot rather than a write lock (go-sqlite3 applies _txlock=immediate
-	// even when TxOptions.ReadOnly is true).
-	if _, err := conn.ExecContext(ctx, `BEGIN DEFERRED`); err != nil {
 		return nil, fmt.Errorf("failed to begin read transaction: %w", err)
 	}
-	defer func() {
-		if _, rbErr := conn.ExecContext(ctx, `ROLLBACK`); rbErr != nil && !errors.Is(rbErr, sql.ErrConnDone) {
-			// Force the single-connection pool to discard a connection stuck in
-			// an open transaction instead of poisoning subsequent queries.
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-	}()
+	defer func() { _ = tx.Rollback() }()
 
 	visited := make(map[string]bool)
 	cache := make(map[string][]models.Message)
@@ -285,7 +270,7 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 		defer delete(visited, id)
 
 		var exists int
-		if err := conn.QueryRowContext(ctx, `SELECT 1 FROM contexts WHERE id = ?`, id).Scan(&exists); err != nil {
+		if err := tx.QueryRow(`SELECT 1 FROM contexts WHERE id = ?`, id).Scan(&exists); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("context %q: %w", id, ErrContextNotFound)
 			}
@@ -294,7 +279,7 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 
 		// Materialize all rows and close the cursor before recursing into parent
 		// contexts so we never hold an open *sql.Rows across nested queries.
-		rawRows, err := readContextMessageRowsConn(ctx, conn, id)
+		rawRows, err := readContextMessageRows(tx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -333,25 +318,8 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	return load(contextId, 0)
 }
 
-// HasContext reports whether contextId exists in the store.
-func (s *Store) HasContext(contextId string) (bool, error) {
-	if contextId == "" {
-		return false, nil
-	}
-	var exists int
-	err := s.db.QueryRow(`SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func readContextMessageRowsConn(ctx context.Context, conn *sql.Conn, contextId string) ([]encodedMessage, error) {
-	rows, err := conn.QueryContext(
-		ctx,
+func readContextMessageRows(tx *sql.Tx, contextId string) ([]encodedMessage, error) {
+	rows, err := tx.Query(
 		`SELECT kind, payload FROM context_messages WHERE context_id = ? ORDER BY seq ASC LIMIT ?`,
 		contextId, maxLoadedMessages+1,
 	)

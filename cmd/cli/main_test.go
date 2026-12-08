@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,93 +17,63 @@ import (
 	"github.com/speed2exe/ag/setting"
 )
 
-func TestSubagentObserverPostTurnCancellationAndIsolation(t *testing.T) {
-	buf := &bytes.Buffer{}
-	p := printer.New(buf)
-	defer p.Flush()
+func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
+	var buf bytes.Buffer
+	p := printer.New(&buf)
 	obs := newSubagentObserver(p)
 
-	// Calling Observe outside an active turn must be a no-op.
-	noopEvent, noopDone := obs.Observe()
-	noopEvent(&models.OutputText{Text: "before-turn"})
-	noopDone("ctx-before")
-	p.Flush()
-	if got := buf.String(); got != "" {
-		t.Fatalf("expected no output before beginTurn, got %q", got)
-	}
-
-	// Turn 1: observe subagent, print during turn, then endTurn.
-	endTurn1 := obs.beginTurn()
 	onEvent1, onDone1 := obs.Observe()
+	if p.IndentWidth() != 2 {
+		t.Fatalf("indent = %d, want 2", p.IndentWidth())
+	}
 	onEvent1(&models.OutputText{Text: "sub1-active"})
-	endTurn1()
-	p.Flush()
 
-	afterEnd1 := buf.String()
-	if !strings.Contains(afterEnd1, "sub1-active") {
-		t.Fatalf("expected sub1-active in output, got %q", afterEnd1)
-	}
-	if p.IndentWidth() != 0 {
-		t.Fatalf("expected indent reset to 0 after endTurn1, got %d", p.IndentWidth())
-	}
-
-	// Post-turn callbacks from turn 1 must not print or alter indent.
-	onEvent1(&models.OutputText{Text: "sub1-late"})
-	onEvent1(&models.Spin{})
-	onDone1("ctx-late-1")
-	p.Flush()
-	if got := buf.String(); got != afterEnd1 {
-		t.Fatalf("expected no output after endTurn1, got extra %q", got[len(afterEnd1):])
-	}
-	if p.IndentWidth() != 0 {
-		t.Fatalf("expected indent 0 after late callbacks, got %d", p.IndentWidth())
-	}
-
-	// Turn 2: stale turn 1 callbacks must not hijack turn 2.
-	endTurn2 := obs.beginTurn()
+	// Nested subagent increases indent and restores it on completion.
 	onEvent2, onDone2 := obs.Observe()
-	onEvent1(&models.OutputText{Text: "sub1-hijack"})
-	onDone1("ctx-hijack")
+	if p.IndentWidth() != 4 {
+		t.Fatalf("nested indent = %d, want 4", p.IndentWidth())
+	}
 	onEvent2(&models.OutputText{Text: "sub2-active"})
 	onDone2("ctx-2")
-	endTurn2()
-	p.Flush()
+	onDone2("ctx-2-dup") // idempotent
+	if p.IndentWidth() != 2 {
+		t.Fatalf("indent after nested done = %d, want 2", p.IndentWidth())
+	}
 
-	finalOut := buf.String()
-	if strings.Contains(finalOut, "sub1-hijack") || strings.Contains(finalOut, "ctx-hijack") {
-		t.Fatalf("turn 1 callbacks hijacked turn 2 output: %q", finalOut)
-	}
-	if !strings.Contains(finalOut, "sub2-active") || !strings.Contains(finalOut, "--context-id ctx-2") {
-		t.Fatalf("expected turn 2 output and context ID, got %q", finalOut)
-	}
+	onDone1("ctx-1")
+	onDone1("ctx-1-dup") // idempotent
 	if p.IndentWidth() != 0 {
-		t.Fatalf("expected indent 0 after endTurn2, got %d", p.IndentWidth())
+		t.Fatalf("indent after done = %d, want 0", p.IndentWidth())
+	}
+
+	out := buf.String()
+	for _, want := range []string{"sub1-active", "sub2-active", "--context-id ctx-2", "--context-id ctx-1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q: %q", want, out)
+		}
+	}
+	if strings.Contains(out, "dup") {
+		t.Fatalf("duplicate onDone printed banner: %q", out)
 	}
 }
 
-func TestSubagentObserverConcurrentEndTurnRace(t *testing.T) {
-	p := printer.New(io.Discard)
-	defer p.Flush()
+func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
+	var buf bytes.Buffer
+	p := printer.New(&buf)
 	obs := newSubagentObserver(p)
 
-	for range 20 {
-		endTurn := obs.beginTurn()
-		onEvent, onDone := obs.Observe()
+	_, onDone := obs.Observe()
+	onDone("")
 
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			for range 10 {
-				onEvent(&models.Spin{})
-				onEvent(&models.OutputText{Text: "chunk"})
-			}
-			onDone("ctx-race")
-		})
-		wg.Go(endTurn)
-		wg.Wait()
+	if strings.Contains(buf.String(), "--context-id") {
+		t.Fatalf("expected empty ctxID not to print --context-id banner, got %q", buf.String())
 	}
-	p.Flush()
-	if p.IndentWidth() != 0 {
-		t.Fatalf("expected indent 0 after concurrent turns, got %d", p.IndentWidth())
+}
+
+func TestNilFocusTrackerStop(t *testing.T) {
+	var nilTracker *focusTracker
+	if !nilTracker.Stop() {
+		t.Fatal("(*focusTracker)(nil).Stop() = false, want true")
 	}
 }
 
@@ -223,21 +192,5 @@ func TestResolveInitialContextId(t *testing.T) {
 		SessionPath: corruptPath,
 	}); got != "" {
 		t.Fatalf("got %q, want empty string", got)
-	}
-}
-
-func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
-	var buf bytes.Buffer
-	p := printer.New(&buf)
-	obs := newSubagentObserver(p)
-
-	endTurn := obs.beginTurn()
-	_, onDone := obs.Observe()
-	onDone("")
-	endTurn()
-	p.Flush()
-
-	if strings.Contains(buf.String(), "--context-id") {
-		t.Fatalf("expected empty ctxID not to print --context-id banner, got %q", buf.String())
 	}
 }

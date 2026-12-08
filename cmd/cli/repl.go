@@ -37,7 +37,6 @@ func (r *cliRunner) runInteractive(ctx context.Context) {
 	}
 
 	for {
-		r.printer.Flush() // flush before blocking for user input to ensure all output is visible
 		userPrompt, ok := getUserPrompt(ctx)
 		if !ok || ctx.Err() != nil {
 			return
@@ -72,28 +71,18 @@ func (r *cliRunner) processPrompt(
 		defer focus.Stop()
 	}
 
-	endTurn := r.subObs.beginTurn()
-	defer endTurn()
-	nextCtxId, eventStream := r.agent.Run(ctx, contextId, userPrompt)
+	eventStream, getCtxId := r.agent.Run(ctx, contextId, userPrompt)
 	for ev := range eventStream {
 		r.subObs.printRoot(ev)
 	}
-	endTurn()
 	r.subObs.finishRoot()
 
-	persisted, err := r.runtime.Store.HasContext(nextCtxId)
-	if err != nil {
-		log.Warnf("failed to check whether context %s was persisted: %v", nextCtxId, err)
-	}
-	if persisted {
+	nextCtxId := getCtxId()
+	if nextCtxId != "" {
 		r.printer.Print(printer.ColorPurple, "--context-id ", nextCtxId, printer.Reset, "\n")
 	}
 	if !focus.Stop() && ctx.Err() == nil {
 		r.printer.Print(printer.Bell)
-		r.printer.Flush()
-	}
-	if !persisted {
-		return ""
 	}
 	return nextCtxId
 }

@@ -73,7 +73,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	taskStore, contextMap := newTestStores(t)
 
 	agent := &core.Agent{Model: model}
-	exec := newAgentExecutor(agent, contextMap, []string{"text/plain"}, nil)
+	exec := newAgentExecutor(agent, contextMap, []string{"text/plain"})
 	reqHandler := a2asrv.NewHandler(
 		exec,
 		a2asrv.WithTaskStore(taskStore),
@@ -243,7 +243,7 @@ func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 
 	taskStore, contextMap := newTestStores(t)
 
-	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"}, nil)
+	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"})
 	handler := a2asrv.NewHandler(
 		exec,
 		a2asrv.WithTaskStore(taskStore),
@@ -406,7 +406,7 @@ func TestCappedReferencedTasksLoaderDoesNotMutateMessage(t *testing.T) {
 }
 
 func TestExecutorShutdownBeforeSubmitYieldsError(t *testing.T) {
-	exec := newAgentExecutor(nil, nil, []string{"text/plain"}, nil)
+	exec := newAgentExecutor(nil, nil, []string{"text/plain"})
 	exec.shuttingDown = true
 
 	var gotEvent a2a.Event
@@ -492,9 +492,8 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 			if len(*artifacts) != 0 || sink.artifactID != "" {
 				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(*artifacts), sink.artifactID)
 			}
-			if sink.pendingBuf.Len() != 0 || sink.fullText.Len() != 0 {
-				t.Fatalf("expected zero buffered text after inputReq, got pendingBuf=%d fullText=%d",
-					sink.pendingBuf.Len(), sink.fullText.Len())
+			if sink.buf.Len() != 0 {
+				t.Fatalf("expected zero buffered text after inputReq, got buf=%d", sink.buf.Len())
 			}
 		})
 	}

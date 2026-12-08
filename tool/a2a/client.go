@@ -33,7 +33,7 @@ type agent struct {
 // Clients manages a collection of initialized A2A agent clients.
 type Clients struct {
 	agents        []*agent
-	httpTransport *http.Transport
+	httpClient    *http.Client
 	tools         []*tool.Tool
 	closeOnce     sync.Once
 }
@@ -56,7 +56,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	}
 
 	const a2aDiscoveryTimeout = 30 * time.Second
-	httpClient, httpTransport := newHTTPClient()
+	httpClient := newHTTPClient()
 	resolver := &agentcard.Resolver{
 		Client:     httpClient,
 		CardParser: parseAgentCard,
@@ -90,7 +90,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	}
 	wg.Wait()
 
-	c := &Clients{httpTransport: httpTransport}
+	c := &Clients{httpClient: httpClient}
 	for i, a := range results {
 		if log != nil && logs[i] != "" {
 			log(logs[i])
@@ -117,8 +117,8 @@ func (c *Clients) Close() {
 				_ = a.client.Destroy()
 			}
 		}
-		if c.httpTransport != nil {
-			c.httpTransport.CloseIdleConnections()
+		if c.httpClient != nil {
+			c.httpClient.CloseIdleConnections()
 		}
 	})
 }

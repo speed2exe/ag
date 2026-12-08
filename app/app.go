@@ -8,11 +8,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-
-	"github.com/speed2exe/ag/agentsmd"
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/log"
@@ -235,7 +234,7 @@ func (r *Runtime) buildInstructions() []string {
 	if content := r.loadInstructionFile(r.Settings.InstructionPath); content != "" {
 		instructions = append(instructions, content)
 	}
-	if s := agentsmd.Load(r.logFn, "."); s != "" {
+	if s := r.loadAgentsMD("."); s != "" {
 		instructions = append(instructions, s)
 	}
 	instructions = append(instructions, r.Skills.BuildInstructions()...)
@@ -262,4 +261,43 @@ func (r *Runtime) loadInstructionFile(path string) string {
 	}
 	r.logf("loaded %s\n", path)
 	return content
+}
+
+// loadAgentsMD discovers and concatenates all AGENTS.md files from the nearest
+// .git root down to dir (or only dir if no .git root is found), outermost-first.
+func (r *Runtime) loadAgentsMD(dir string) string {
+	const filename = "AGENTS.md"
+	var dirs []string
+	if abs, err := filepath.Abs(dir); err != nil {
+		dirs = []string{dir}
+	} else {
+		for cur := abs; ; {
+			dirs = append(dirs, cur)
+			if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+				slices.Reverse(dirs)
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				dirs = []string{abs}
+				break
+			}
+			cur = parent
+		}
+	}
+	var sections []string
+	for _, d := range dirs {
+		data, err := os.ReadFile(filepath.Join(d, filename))
+		if err != nil {
+			continue
+		}
+		if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+			r.logf("loaded %s from %s\n", filename, d)
+			sections = append(sections, trimmed)
+		}
+	}
+	if len(sections) == 0 {
+		return ""
+	}
+	return "The following project instructions come from " + filename + " files found in this project:\n\n" + strings.Join(sections, "\n\n")
 }

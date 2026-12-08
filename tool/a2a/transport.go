@@ -24,20 +24,19 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func newHTTPClient() (*http.Client, *http.Transport) {
+func newHTTPClient() *http.Client {
 	// Use ResponseHeaderTimeout instead of http.Client.Timeout so long-lived
 	// streaming responses (SendStreamingMessage / SubscribeToTask) are bounded
 	// by context cancellation rather than cut off after a fixed wall-clock duration.
-	var transport *http.Transport
 	httpClient := &http.Client{
 		CheckRedirect: safeRedirectPolicy,
 	}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = dt.Clone()
+		transport := dt.Clone()
 		transport.ResponseHeaderTimeout = 3 * time.Minute
 		httpClient.Transport = transport
 	}
-	return httpClient, transport
+	return httpClient
 }
 
 func newClientFactory(httpClient *http.Client) *a2aclient.Factory {
@@ -86,7 +85,14 @@ func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
 
 func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transport) a2aclient.TransportFactory {
 	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2acore.AgentCard, iface *a2acore.AgentInterface) (a2aclient.Transport, error) {
-		target, creds := parseGRPCTarget(iface.URL)
+		_, target, useTLS, ok := parseInterfaceEndpoint(iface.URL, a2acore.TransportProtocolGRPC)
+		if !ok {
+			target, useTLS = iface.URL, true
+		}
+		creds := insecure.NewCredentials()
+		if useTLS {
+			creds = credentials.NewTLS(&tls.Config{})
+		}
 		conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
 		if err != nil {
 			return nil, err
@@ -116,8 +122,8 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 		if iface == nil || iface.URL == "" {
 			continue
 		}
-		host, ok := validateInterfaceHost(iface, requireTLS)
-		if !ok {
+		host, _, useTLS, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
+		if !ok || (requireTLS && !useTLS) {
 			continue
 		}
 		if !isFileCard && !strings.EqualFold(host, baseHost) {
@@ -132,54 +138,36 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	return nil
 }
 
-func validateInterfaceHost(iface *a2acore.AgentInterface, requireTLS bool) (string, bool) {
-	if !strings.Contains(iface.URL, "://") && iface.ProtocolBinding == a2acore.TransportProtocolGRPC {
-		host, port, err := net.SplitHostPort(iface.URL)
-		if err != nil || !isValidSchemelessGRPCHost(host) || !isValidPort(port) {
-			return "", false
+func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (host, grpcTarget string, useTLS, ok bool) {
+	if !strings.Contains(rawURL, "://") && protocol == a2acore.TransportProtocolGRPC {
+		h, port, err := net.SplitHostPort(rawURL)
+		if err != nil || !isValidSchemelessGRPCHost(h) || !isValidPort(port) {
+			return "", "", false, false
 		}
-		if requireTLS && isLoopbackHost(host) {
-			return "", false
-		}
-		return host, true
+		return h, rawURL, !isLoopbackHost(h), true
 	}
-	u, err := url.Parse(iface.URL)
+	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
-		return "", false
+		return "", "", false, false
 	}
 	switch u.Scheme {
 	case "https":
+		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), true, true
 	case "http":
-		if requireTLS {
-			return "", false
-		}
+		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), false, true
 	case "grpcs":
-		if iface.ProtocolBinding != a2acore.TransportProtocolGRPC {
-			return "", false
+		if protocol != a2acore.TransportProtocolGRPC {
+			return "", "", false, false
 		}
+		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), true, true
 	case "grpc":
-		if requireTLS || iface.ProtocolBinding != a2acore.TransportProtocolGRPC {
-			return "", false
+		if protocol != a2acore.TransportProtocolGRPC {
+			return "", "", false, false
 		}
+		return u.Hostname(), net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), false, true
 	default:
-		return "", false
+		return "", "", false, false
 	}
-	return u.Hostname(), true
-}
-
-func parseGRPCTarget(rawURL string) (string, credentials.TransportCredentials) {
-	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-		switch u.Scheme {
-		case "http", "grpc":
-			return net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80")), insecure.NewCredentials()
-		case "https", "grpcs":
-			return net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), credentials.NewTLS(&tls.Config{})
-		}
-	}
-	if host, _, err := net.SplitHostPort(rawURL); err == nil && isLoopbackHost(host) {
-		return rawURL, insecure.NewCredentials()
-	}
-	return rawURL, credentials.NewTLS(&tls.Config{})
 }
 
 func isLoopbackHost(host string) bool {

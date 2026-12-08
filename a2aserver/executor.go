@@ -45,7 +45,6 @@ type agentExecutor struct {
 	outputModes []string
 	contextMap  *contextMapStore
 	ctxLocks    keyedLock[string]
-	hasContext  func(string) bool
 
 	mu           sync.Mutex
 	shuttingDown bool
@@ -58,13 +57,11 @@ func newAgentExecutor(
 	agent *core.Agent,
 	contextMap *contextMapStore,
 	outputModes []string,
-	hasContext func(string) bool,
 ) *agentExecutor {
 	return &agentExecutor{
 		agent:       agent,
 		outputModes: parseOutputModes(outputModes),
 		contextMap:  contextMap,
-		hasContext:  hasContext,
 		active:      make(map[a2a.TaskID]*activeRun),
 	}
 }
@@ -77,24 +74,17 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
 			return
 		}
-		validated, ok := validatedSendFrom(ctx)
-		if !ok {
-			var err error
-			if validated.outputMediaType, err = negotiateOutputMode(e.outputModes, execCtx.AcceptedOutputModes); err != nil {
-				yield(nil, err)
-				return
-			}
-			if validated.messageText, err = formatMessageParts(execCtx.Message.Parts); err != nil {
-				yield(nil, err)
-				return
-			}
-		}
-		prompt, err := assemblePrompt(execCtx, validated.messageText)
+		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		e.executeTurn(ctx, execCtx, validated.outputMediaType, prompt, yield)
+		prompt, err := assemblePrompt(execCtx, msgText)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		e.executeTurn(ctx, execCtx, outputMediaType, prompt, yield)
 	}
 }
 
@@ -201,7 +191,7 @@ func (e *agentExecutor) executeTurn(
 	genCtx := withInputRequest(streamCtx, inputReq)
 
 	prevAgCtxID := e.contextMap.get(contextKey)
-	nextAgCtxID, eventStream := e.agent.Run(genCtx, prevAgCtxID, prompt)
+	eventStream, getNextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
 	sink := &artifactSink{
 		execCtx:         execCtx,
@@ -224,7 +214,7 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	if e.hasContext == nil || e.hasContext(nextAgCtxID) {
+	if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" {
 		if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
 			log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
 		}

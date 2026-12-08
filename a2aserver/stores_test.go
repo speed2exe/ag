@@ -266,7 +266,7 @@ func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *test
 }
 
 func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
-	exec := newAgentExecutor(nil, nil, []string{"text/plain"}, nil)
+	exec := newAgentExecutor(nil, nil, []string{"text/plain"})
 	ctx, cancel := context.WithCancelCause(t.Context())
 	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	if !exec.registerRun("t1", run) {

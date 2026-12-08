@@ -10,17 +10,11 @@ package setting
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-
-	"golang.org/x/term"
 )
-
-// StdinIsTerm reports whether standard input is connected to an interactive terminal.
-var StdinIsTerm = term.IsTerminal(int(os.Stdin.Fd()))
 
 // mode selects which set of CLI flags and defaults to register.
 type mode int
@@ -60,9 +54,6 @@ type Settings struct {
 	BellOnDone                  bool
 	MaxMessagesBeforeUserPrompt int
 	MaxStepsAfterUserPrompt     int
-
-	// Piped stdin prompt populated in modeCLI when StdinIsTerm is false.
-	UserInput string
 
 	// LLM provider selection and per-provider credentials/models.
 	LlmProvider LlmProvider
@@ -152,9 +143,10 @@ func InitA2AServer() (*Settings, error) {
 
 func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
-	if err := p.parse(m, os.Args[1:], os.LookupEnv, StdinIsTerm, os.Stdin); err != nil {
+	defs := p.flagDefsForMode(m)
+	if err := p.parseWithDefs(m, defs, os.Args[1:], os.LookupEnv); err != nil {
 		if errors.Is(err, errHelp) {
-			printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(m), m)
+			printHelp(os.Stdout, os.Args[0], defs, m)
 			os.Exit(0)
 		}
 		return nil, err
@@ -162,14 +154,16 @@ func initWithMode(m mode) (*Settings, error) {
 	return &p, nil
 }
 
-func (p *Settings) parse(
+func (p *Settings) parse(m mode, argv []string, lookupEnv func(string) (string, bool)) error {
+	return p.parseWithDefs(m, p.flagDefsForMode(m), argv, lookupEnv)
+}
+
+func (p *Settings) parseWithDefs(
 	m mode,
+	defs []flagDef,
 	argv []string,
 	lookupEnv func(string) (string, bool),
-	stdinIsTerm bool,
-	stdin io.Reader,
 ) error {
-	defs := p.flagDefsForMode(m)
 	cliArgs, err := parseCliArgs(argv, defs)
 	if err != nil {
 		return fmt.Errorf("error parsing command-line arguments: %w", err)
@@ -205,13 +199,6 @@ func (p *Settings) parse(
 		}
 		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
 			return fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
-		}
-		if !stdinIsTerm && stdin != nil {
-			bs, err := io.ReadAll(stdin)
-			if err != nil {
-				return fmt.Errorf("error reading user input from stdin: %w", err)
-			}
-			p.UserInput = string(bs)
 		}
 	case modeA2AServer:
 		if strings.TrimSpace(p.A2aServerDataDir) == "" {

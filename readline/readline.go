@@ -18,10 +18,8 @@ static atomic_int got_sigint = 0;
 static atomic_int got_sigterm = 0;
 static atomic_int got_sigwinch = 0;
 
-static struct sigaction old_sigint_action;
-static struct sigaction old_sigterm_action;
-static struct sigaction old_sighup_action;
-static struct sigaction old_sigwinch_action;
+static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
+static struct sigaction old_actions[4];
 
 static void native_signal_handler(int signo) {
 	if (signo == SIGINT) {
@@ -70,10 +68,9 @@ static void setup_signal_handlers(void) {
 	action.sa_flags = SA_ONSTACK;
 	sigemptyset(&action.sa_mask);
 
-	sigaction(SIGINT, &action, &old_sigint_action);
-	sigaction(SIGTERM, &action, &old_sigterm_action);
-	sigaction(SIGHUP, &action, &old_sighup_action);
-	sigaction(SIGWINCH, &action, &old_sigwinch_action);
+	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
+		sigaction(handled_signals[i], &action, &old_actions[i]);
+	}
 	rl_event_hook = signal_event_hook;
 }
 
@@ -82,10 +79,9 @@ static void setup_signal_handlers(void) {
 // Returns 2 for SIGTERM/SIGHUP, 1 for SIGINT, or 0 if no signal fired.
 static int restore_signal_handlers(void) {
 	rl_event_hook = NULL;
-	sigaction(SIGINT, &old_sigint_action, NULL);
-	sigaction(SIGTERM, &old_sigterm_action, NULL);
-	sigaction(SIGHUP, &old_sighup_action, NULL);
-	sigaction(SIGWINCH, &old_sigwinch_action, NULL);
+	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
+		sigaction(handled_signals[i], &old_actions[i], NULL);
+	}
 	if (atomic_load_explicit(&got_sigterm, memory_order_acquire)) {
 		return 2;
 	}

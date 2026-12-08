@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/speed2exe/ag/llm"
@@ -114,12 +115,14 @@ func allowSubagentContextsFromMessages(scope *turnContextScope, messages []model
 // post-compaction snapshot) persisted to ContextStore, and compactReq captures
 // on-demand compaction requests from the compact tool.
 type turnRunner struct {
-	agent      *Agent
-	events     chan<- models.Event
-	ctxScope   turnContextScope
-	messages   []models.Message
-	recorded   []models.Message
-	compactReq compactRequest
+	agent               *Agent
+	events              chan<- models.Event
+	ctxScope            turnContextScope
+	messages            []models.Message
+	recorded            []models.Message
+	compactReq          compactRequest
+	step                int
+	nextAutoCompactStep int
 }
 
 func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
@@ -164,25 +167,27 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
 }
 
-func (r *turnRunner) saveHistory(ctx context.Context, newCtxId string) {
+func (r *turnRunner) saveHistory(ctx context.Context, newCtxId string) bool {
 	if err := r.agent.Store.SaveContext(newCtxId, r.recorded); err != nil {
 		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
 		log.Errorf("%s", msg)
 		r.emitBestEffort(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
-	} else {
-		log.Infof("saved context for id %s", newCtxId)
+		return false
 	}
+	log.Infof("saved context for id %s", newCtxId)
+	return true
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
 // conversation ctxId.
 //
-// It returns the newly generated context ID and a streaming event channel that
-// closes once the turn finishes (and the new context has been persisted, if
-// a.Store is non-nil).
-func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <-chan models.Event) {
+// It returns a streaming event channel that closes once the turn finishes (and
+// the new context has been persisted, if a.Store is non-nil), along with a
+// function returning the persisted context ID (or "" if nothing was persisted).
+func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan models.Event, func() string) {
 	newCtxId := newContextID()
 	events := make(chan models.Event, 1)
+	var saved atomic.Bool
 
 	go func() {
 		defer close(events)
@@ -206,13 +211,23 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (string, <
 		runner.recorded = append(runner.recorded, userPrompt)
 		runner.messages = append(runner.messages, userPrompt)
 		if a.Store != nil {
-			defer runner.saveHistory(ctx, newCtxId)
+			defer func() {
+				if runner.saveHistory(ctx, newCtxId) {
+					saved.Store(true)
+					AllowTurnContext(ctx, newCtxId)
+				}
+			}()
 		}
 
 		runner.runToolLoop(ctx)
 	}()
 
-	return newCtxId, events
+	return events, func() string {
+		if saved.Load() {
+			return newCtxId
+		}
+		return ""
+	}
 }
 
 // runToolLoop executes repeated LLM calls and tool invocations until the model
@@ -227,28 +242,17 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			toolsByName[t.Name] = t
 		}
 	}
-	maxSteps := r.agent.MaxStepsAfterUserPrompt
-	nextAutoCompactStep := maxSteps
-	step := 0
+	r.step = 0
+	r.nextAutoCompactStep = r.agent.MaxStepsAfterUserPrompt
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-
-		switch r.maybeCompactMessages(ctx, step, nextAutoCompactStep) {
-		case compactCancelled:
+		if !r.maybeCompactMessages(ctx) {
 			return
-		case compactSucceeded:
-			r.recorded = slices.Clone(r.messages)
-			step = 0
-			nextAutoCompactStep = maxSteps
-		case compactAutoFailed:
-			// Back off auto-compaction by another full step window rather than
-			// retrying a failing summarization call on every subsequent step.
-			nextAutoCompactStep = step + maxSteps
 		}
 
-		step++
+		r.step++
 		collector := r.runModelStep(ctx, slices.Clip(r.messages))
 		if collector == nil {
 			return

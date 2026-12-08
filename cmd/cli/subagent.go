@@ -12,48 +12,16 @@ import (
 // subagentObserver coordinates terminal rendering and indentation between the
 // root agent and any nested subagents running during a turn.
 type subagentObserver struct {
-	p          *printer.Printer
-	mu         sync.Mutex
-	root       *render.EventPrinter
-	subagents  []*render.EventPrinter
-	nextTurn   uint64
-	activeTurn uint64
+	p         *printer.Printer
+	mu        sync.Mutex
+	root      *render.EventPrinter
+	subagents []*render.EventPrinter
 }
 
 func newSubagentObserver(p *printer.Printer) *subagentObserver {
 	return &subagentObserver{
 		p:    p,
 		root: render.NewEventPrinter(p),
-	}
-}
-
-func (o *subagentObserver) resetSubagentsLocked() {
-	if len(o.subagents) == 0 {
-		return
-	}
-	for _, ep := range o.subagents {
-		ep.FinishCurrentOutput()
-	}
-	clear(o.subagents)
-	o.subagents = o.subagents[:0]
-	o.p.ResetIndent()
-}
-
-func (o *subagentObserver) beginTurn() func() {
-	o.mu.Lock()
-	o.resetSubagentsLocked()
-	o.nextTurn++
-	turnID := o.nextTurn
-	o.activeTurn = turnID
-	o.mu.Unlock()
-
-	return func() {
-		o.mu.Lock()
-		if o.activeTurn == turnID {
-			o.activeTurn = 0
-			o.resetSubagentsLocked()
-		}
-		o.mu.Unlock()
 	}
 }
 
@@ -73,11 +41,6 @@ func (o *subagentObserver) finishRoot() {
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.mu.Lock()
-	turnID := o.activeTurn
-	if turnID == 0 {
-		o.mu.Unlock()
-		return func(models.Event) {}, func(string) {}
-	}
 	parentEP := o.root
 	if len(o.subagents) > 0 {
 		parentEP = o.subagents[len(o.subagents)-1]
@@ -91,17 +54,11 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	onEvent := func(ev models.Event) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if o.activeTurn != turnID {
-			return
-		}
 		ep.Print(ev)
 	}
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		if o.activeTurn != turnID {
-			return
-		}
 		idx := slices.Index(o.subagents, ep)
 		if idx < 0 {
 			return

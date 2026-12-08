@@ -1,64 +1,38 @@
-// Package render formats streaming agent events, Markdown, HTML, JSON, YAML,
+// Package render formats streaming agent events, Markdown, JSON, YAML,
 // and fenced code blocks for ANSI terminal output.
 package render
 
 import (
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"fmt"
 	"strings"
 	"sync"
 
-	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
 	xansi "github.com/charmbracelet/x/ansi"
 )
 
-const (
-	maxRenderDepth     = 4
-	maxCachedRenderers = 16
-)
+const maxCachedRenderers = 16
 
 var (
 	rendererMu   sync.Mutex
 	glamourCache = make(map[int]*glamour.TermRenderer)
 )
 
-// renderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
-// wrapped to termWidth columns.
+// renderText renders Markdown, JSON, or YAML text for an ANSI terminal wrapped
+// to termWidth columns.
 func renderText(termWidth int, s string) (string, error) {
-	for depth := 0; ; depth++ {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return "", nil
-		}
-		if depth == maxRenderDepth {
-			break
-		}
-		switch s[0] {
-		case '-':
-			if strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n") {
-				return renderMarkdown(termWidth, fencedCodeBlock("yaml", s), false)
-			}
-		case '"':
-			var un string
-			if err := json.Unmarshal([]byte(s), &un); err == nil {
-				s = sanitizeTerminal(un)
-				continue
-			}
-		case '{':
-			if jsontext.Value(s).IsValid() {
-				return renderMarkdown(termWidth, fencedCodeBlock("json", s), false)
-			}
-		case '<': // likely HTML
-			if md, err := htmltomarkdown.ConvertString(s); err == nil && md != s {
-				s = sanitizeTerminal(md)
-				continue
-			}
-		}
-		break
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	switch {
+	case strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n"):
+		s = fencedCodeBlock("yaml", s)
+	case s[0] == '{' && jsontext.Value(s).IsValid():
+		s = fencedCodeBlock("json", s)
 	}
 	return renderMarkdown(termWidth, s, false)
 }

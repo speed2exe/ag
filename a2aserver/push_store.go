@@ -18,17 +18,10 @@ import (
 const maxPushConfigsPerTask = 50
 
 // filePushConfigStore is a disk-backed implementation of push.ConfigStore.
-//
-// Concurrency invariant: per-task mutations are serialized via taskLocks so
-// disk I/O runs outside mu, and per-task config maps and *a2a.PushConfig values
-// are immutable once published into configs (Save/Delete always copy-on-write
-// and replace the inner map wholesale), so Get and List may safely deep-copy
-// after releasing mu.RLock.
 type filePushConfigStore struct {
-	dir       string
-	mu        sync.RWMutex
-	configs   map[a2a.TaskID]map[string]*a2a.PushConfig
-	taskLocks keyedLock[a2a.TaskID]
+	dir     string
+	mu      sync.RWMutex
+	configs map[a2a.TaskID]map[string]*a2a.PushConfig
 }
 
 var _ push.ConfigStore = (*filePushConfigStore)(nil)
@@ -87,13 +80,10 @@ func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 	}
 	toSave.TaskID = taskID
 
-	unlock := s.taskLocks.lockUninterruptible(taskID)
-	defer unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	s.mu.RLock()
 	configs := s.configs[taskID]
-	s.mu.RUnlock()
-
 	if _, exists := configs[toSave.ID]; !exists && len(configs) >= maxPushConfigsPerTask {
 		return nil, fmt.Errorf("%w: task %s already has the maximum number of push notification configs (%d)", a2a.ErrInvalidParams, taskID, maxPushConfigsPerTask)
 	}
@@ -103,10 +93,10 @@ func (s *filePushConfigStore) Save(_ context.Context, taskID a2a.TaskID, config 
 		next = make(map[string]*a2a.PushConfig, 1)
 	}
 	next[toSave.ID] = toSave
-
-	if err := s.commitTaskConfigs(taskID, next); err != nil {
+	if err := writeStdJSONAtomic(jsonFilePath(s.dir, taskID), next); err != nil {
 		return nil, fmt.Errorf("failed to persist push config for task %s: %w", taskID, err)
 	}
+	s.configs[taskID] = next
 	return clonePushConfig(toSave), nil
 }
 
@@ -138,48 +128,38 @@ func (s *filePushConfigStore) List(_ context.Context, taskID a2a.TaskID) ([]*a2a
 
 // Delete implements push.ConfigStore.
 func (s *filePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, configID string) error {
-	unlock := s.taskLocks.lockUninterruptible(taskID)
-	defer unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	s.mu.RLock()
 	configs := s.configs[taskID]
-	s.mu.RUnlock()
-
 	if _, ok := configs[configID]; !ok {
 		return nil
 	}
 	if len(configs) == 1 {
-		return s.removeAllForTask(taskID)
+		if err := os.Remove(jsonFilePath(s.dir, taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		delete(s.configs, taskID)
+		return nil
 	}
 	next := maps.Clone(configs)
 	delete(next, configID)
-	return s.commitTaskConfigs(taskID, next)
+	if err := writeStdJSONAtomic(jsonFilePath(s.dir, taskID), next); err != nil {
+		return err
+	}
+	s.configs[taskID] = next
+	return nil
 }
 
 // DeleteAll implements push.ConfigStore.
 func (s *filePushConfigStore) DeleteAll(_ context.Context, taskID a2a.TaskID) error {
-	unlock := s.taskLocks.lockUninterruptible(taskID)
-	defer unlock()
-	return s.removeAllForTask(taskID)
-}
-
-func (s *filePushConfigStore) commitTaskConfigs(taskID a2a.TaskID, next map[string]*a2a.PushConfig) error {
-	if err := writeStdJSONAtomic(jsonFilePath(s.dir, taskID), next); err != nil {
-		return err
-	}
 	s.mu.Lock()
-	s.configs[taskID] = next
-	s.mu.Unlock()
-	return nil
-}
+	defer s.mu.Unlock()
 
-func (s *filePushConfigStore) removeAllForTask(taskID a2a.TaskID) error {
 	if err := os.Remove(jsonFilePath(s.dir, taskID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	s.mu.Lock()
 	delete(s.configs, taskID)
-	s.mu.Unlock()
 	return nil
 }
 

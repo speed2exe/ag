@@ -12,6 +12,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/speed2exe/ag/internal/fileutil"
 )
 
 // fileTaskStore is a disk-backed implementation of taskstore.Store that persists
@@ -75,74 +76,71 @@ func (s *fileTaskStore) resolveUser(ctx context.Context) (string, error) {
 	return "", nil
 }
 
-func (s *fileTaskStore) prepareTask(ctx context.Context, task *a2a.Task) (string, *a2a.Task, error) {
-	if task == nil || task.ID == "" {
-		return "", nil, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
-	}
-	userName, err := s.resolveUser(ctx)
-	if err != nil {
-		return "", nil, err
-	}
-	taskCopy, err := deepCopyA2A(task)
-	if err != nil {
-		return "", nil, fmt.Errorf("task copy failed: %w", err)
-	}
-	return userName, taskCopy, nil
-}
-
-func (s *fileTaskStore) persistTask(taskCopy *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
-	rec := &persistedTask{
-		Task:        taskCopy,
+func (s *fileTaskStore) persistTask(task *a2a.Task, version taskstore.TaskVersion, user string) (taskstore.TaskVersion, error) {
+	rec := persistedTask{
+		Task:        task,
 		Version:     version,
 		User:        user,
 		LastUpdated: s.timeProvider(),
 	}
+	data, err := stdjson.Marshal(&rec)
+	if err != nil {
+		return taskstore.TaskVersionMissing, fmt.Errorf("failed to marshal task %s: %w", task.ID, err)
+	}
+	// Unmarshal back into an independent in-memory copy so caller mutations
+	// cannot alias stored state while marshaling only once.
+	var stored persistedTask
+	if err := stdjson.Unmarshal(data, &stored); err != nil {
+		return taskstore.TaskVersionMissing, fmt.Errorf("task copy failed: %w", err)
+	}
 	// Perform disk I/O + fsync outside s.mu while serialized per task ID by
 	// taskLocks so concurrent reads/writes to other tasks are not blocked.
-	if err := writeStdJSONAtomic(jsonFilePath(s.dir, taskCopy.ID), rec); err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", taskCopy.ID, err)
+	if err := fileutil.WriteAtomic(jsonFilePath(s.dir, task.ID), data); err != nil {
+		return taskstore.TaskVersionMissing, fmt.Errorf("failed to persist task %s: %w", task.ID, err)
 	}
 	s.mu.Lock()
-	s.tasks[taskCopy.ID] = rec
+	s.tasks[task.ID] = &stored
 	s.mu.Unlock()
-	return rec.Version, nil
+	return stored.Version, nil
 }
 
 // Create implements taskstore.Store.
 func (s *fileTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
-	userName, taskCopy, err := s.prepareTask(ctx, task)
+	if task == nil || task.ID == "" {
+		return taskstore.TaskVersionMissing, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
+	}
+	userName, err := s.resolveUser(ctx)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}
 
-	unlock := s.taskLocks.lockUninterruptible(taskCopy.ID)
+	unlock := s.taskLocks.lockUninterruptible(task.ID)
 	defer unlock()
 
 	s.mu.RLock()
-	_, exists := s.tasks[taskCopy.ID]
+	_, exists := s.tasks[task.ID]
 	s.mu.RUnlock()
 	if exists {
 		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
 	}
-	return s.persistTask(taskCopy, taskstore.TaskVersion(1), userName)
+	return s.persistTask(task, taskstore.TaskVersion(1), userName)
 }
 
 // Update implements taskstore.Store.
 func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
-	var task *a2a.Task
-	if req != nil {
-		task = req.Task
+	if req == nil || req.Task == nil || req.Task.ID == "" {
+		return taskstore.TaskVersionMissing, fmt.Errorf("task ID is required: %w", a2a.ErrInvalidParams)
 	}
-	userName, taskCopy, err := s.prepareTask(ctx, task)
+	userName, err := s.resolveUser(ctx)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}
 
-	unlock := s.taskLocks.lockUninterruptible(taskCopy.ID)
+	unlock := s.taskLocks.lockUninterruptible(req.Task.ID)
 	defer unlock()
 
 	s.mu.RLock()
-	stored := s.tasks[taskCopy.ID]
+	stored := s.tasks[req.Task.ID]
 	s.mu.RUnlock()
 	if stored == nil || stored.User != userName {
 		// Mask ownership mismatch as ErrTaskNotFound per A2A spec §3.3.2.
@@ -151,7 +149,7 @@ func (s *fileTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 	if req.PrevVersion != taskstore.TaskVersionMissing && stored.Version != req.PrevVersion {
 		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 	}
-	return s.persistTask(taskCopy, stored.Version+1, stored.User)
+	return s.persistTask(req.Task, stored.Version+1, stored.User)
 }
 
 // Get implements taskstore.Store.

@@ -178,25 +178,18 @@ const (
 )
 
 func formatRelatedTasks(tasks []*a2a.Task) string {
-	if len(tasks) == 0 {
-		return ""
-	}
 	var sb strings.Builder
 	sb.WriteString("[Referenced Tasks]")
-	seen := make(map[a2a.TaskID]bool, len(tasks))
-	count := 0
+	wrote := false
 	for _, t := range tasks {
-		if t == nil || (t.ID != "" && seen[t.ID]) {
+		if t == nil {
 			continue
 		}
-		if t.ID != "" {
-			seen[t.ID] = true
-		}
-		if count >= maxReferenceTasks || sb.Len() >= maxRelatedTasksBytes {
+		if sb.Len() >= maxRelatedTasksBytes {
 			sb.WriteString("\n... (referenced tasks truncated)")
 			break
 		}
-		count++
+		wrote = true
 		fmt.Fprintf(&sb, "\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State)
 		if t.Status.Message != nil {
 			if txt, err := formatMessageParts(t.Status.Message.Parts); err == nil && txt != "" {
@@ -216,7 +209,7 @@ func formatRelatedTasks(tasks []*a2a.Task) string {
 			}
 		}
 	}
-	if count == 0 {
+	if !wrote {
 		return ""
 	}
 	return sb.String()

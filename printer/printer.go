@@ -1,34 +1,27 @@
-// Package printer provides thread-safe, buffered ANSI terminal output with
-// lazy periodic flushing and nested indentation support.
+// Package printer provides thread-safe ANSI terminal output with nested
+// indentation support.
 package printer
 
 import (
-	"bufio"
+	"bytes"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/speed2exe/ag/log"
 	"golang.org/x/term"
 )
 
-const flushInterval = 177 * time.Millisecond
-
-// Printer wraps an io.Writer in a buffered, mutex-protected writer with
-// optional left indentation. Writes to non-discard writers arm a one-shot
-// flush timer so streaming chunks flush promptly without keeping an idle
-// background goroutine running. Callers should still call Flush (or Close on
-// shutdown) before blocking for interactive input. All methods are safe for
-// concurrent use.
+// Printer wraps an io.Writer in a mutex-protected writer with optional left
+// indentation. Each Print call formats into a reusable buffer and flushes it
+// atomically to the underlying writer. All methods are safe for concurrent use.
 type Printer struct {
 	mu          sync.Mutex
-	output      *bufio.Writer
-	autoFlush   bool
+	output      io.Writer
+	buf         bytes.Buffer
 	ttyFD       int
-	flushTimer  *time.Timer
 	indentStr   string
 	atLineStart bool
 }
@@ -37,15 +30,13 @@ type Printer struct {
 func New(w io.Writer) *Printer {
 	ttyFD := -1
 	if f, ok := w.(*os.File); ok {
-		fd := int(f.Fd())
-		if term.IsTerminal(fd) {
+		if fd := int(f.Fd()); term.IsTerminal(fd) {
 			ttyFD = fd
 		}
 	}
 	return &Printer{
-		output:    bufio.NewWriter(w),
-		autoFlush: w != io.Discard,
-		ttyFD:     ttyFD,
+		output: w,
+		ttyFD:  ttyFD,
 	}
 }
 
@@ -70,14 +61,7 @@ func (p *Printer) Width() int {
 	return 0
 }
 
-func (p *Printer) scheduleFlushLocked() {
-	if !p.autoFlush || p.flushTimer != nil || p.output.Buffered() == 0 {
-		return
-	}
-	p.flushTimer = time.AfterFunc(flushInterval, p.Flush)
-}
-
-func (p *Printer) writeStringLocked(s string) error {
+func (p *Printer) writeStringLocked(s string) {
 	for len(s) > 0 {
 		idx := strings.IndexAny(s, "\r\n")
 		chunk := s
@@ -86,25 +70,18 @@ func (p *Printer) writeStringLocked(s string) error {
 		}
 		if len(chunk) > 0 {
 			if p.atLineStart && p.indentStr != "" {
-				if _, err := p.output.WriteString(p.indentStr); err != nil {
-					return err
-				}
+				p.buf.WriteString(p.indentStr)
 			}
 			p.atLineStart = false
-			if _, err := p.output.WriteString(chunk); err != nil {
-				return err
-			}
+			p.buf.WriteString(chunk)
 		}
 		if idx == -1 {
-			return nil
+			return
 		}
-		if err := p.output.WriteByte(s[idx]); err != nil {
-			return err
-		}
+		p.buf.WriteByte(s[idx])
 		p.atLineStart = true
 		s = s[idx+1:]
 	}
-	return nil
 }
 
 // Indent increases the left indentation level by one (2 spaces).
@@ -123,45 +100,11 @@ func (p *Printer) UnIndent() {
 	}
 }
 
-// ResetIndent resets the left indentation level to 0.
-func (p *Printer) ResetIndent() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.indentStr = ""
-}
-
 // IndentWidth returns the current left indentation width in columns.
 func (p *Printer) IndentWidth() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.indentStr)
-}
-
-// Flush writes any buffered bytes to the underlying io.Writer and cancels any
-// pending auto-flush timer.
-func (p *Printer) Flush() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.flushLocked()
-}
-
-// Close stops any pending auto-flush timer, disables future auto-flush timers,
-// and flushes any remaining buffered bytes.
-func (p *Printer) Close() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.autoFlush = false
-	p.flushLocked()
-}
-
-func (p *Printer) flushLocked() {
-	if p.flushTimer != nil {
-		p.flushTimer.Stop()
-		p.flushTimer = nil
-	}
-	if err := p.output.Flush(); err != nil {
-		log.Errorf("failed to flush output stream: %v", err)
-	}
 }
 
 // Log writes str highlighted in yellow.
@@ -177,12 +120,15 @@ func (p *Printer) Log(str string) {
 func (p *Printer) Print(strs ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.buf.Reset()
 	for _, s := range strs {
-		if err := p.writeStringLocked(s); err != nil {
-			break
+		p.writeStringLocked(s)
+	}
+	if p.buf.Len() > 0 {
+		if _, err := p.output.Write(p.buf.Bytes()); err != nil {
+			log.Errorf("failed to write output stream: %v", err)
 		}
 	}
-	p.scheduleFlushLocked()
 }
 
 // ANSI escape sequences for terminal colors, backgrounds, and cursor control.

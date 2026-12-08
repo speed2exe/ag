@@ -17,18 +17,6 @@ import (
 
 const maxHTTPRequestBodyBytes = 16 << 20 // 16 MiB pre-auth body limit
 
-type validatedSendKey struct{}
-
-type validatedSend struct {
-	outputMediaType string
-	messageText     string
-}
-
-func validatedSendFrom(ctx context.Context) (validatedSend, bool) {
-	v, ok := ctx.Value(validatedSendKey{}).(validatedSend)
-	return v, ok
-}
-
 func recoverPanic(r any) error {
 	log.Errorf("a2aserver: recovered panic: %v\n%s", r, debug.Stack())
 	return a2a.ErrInternalError
@@ -51,11 +39,22 @@ func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServer
 	return handler(srv, ss)
 }
 
+func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (outputMediaType, msgText string, err error) {
+	outputMediaType, err = negotiateOutputMode(supportedOutputModes, acceptedOutputModes)
+	if err != nil {
+		return "", "", err
+	}
+	msgText, err = formatMessageParts(parts)
+	if err != nil {
+		return "", "", err
+	}
+	return outputMediaType, msgText, nil
+}
+
 // sendValidationInterceptor validates SendMessage / SendStreamingMessage
 // parameters (output modes, message parts, non-empty content) before a2asrv
 // mutates any stored task (preventing bad follow-up requests from failing
-// paused input-required tasks), and stashes the negotiated output mode and
-// formatted message parts in ctx to avoid duplicate work during Execute.
+// paused input-required tasks).
 type sendValidationInterceptor struct {
 	a2asrv.PassthroughCallInterceptor
 	outputModes []string
@@ -76,11 +75,7 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	outputMediaType, err := negotiateOutputMode(v.outputModes, accepted)
-	if err != nil {
-		return ctx, nil, err
-	}
-	txt, err := formatMessageParts(sendReq.Message.Parts)
+	_, txt, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -88,10 +83,6 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if txt == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
 	}
-	ctx = context.WithValue(ctx, validatedSendKey{}, validatedSend{
-		outputMediaType: outputMediaType,
-		messageText:     txt,
-	})
 	return ctx, nil, nil
 }
 

@@ -92,7 +92,6 @@ func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 		{CallId: "3", Name: models.AgentToolName, Result: "failed to call tool agent: tool foo not found"},
 	}})
 	ep.FinishCurrentOutput()
-	p.Flush()
 
 	plain := xansi.Strip(buf.String())
 	if !strings.Contains(plain, "$ compact\n$ bash\n") {
@@ -110,7 +109,6 @@ func TestEventPrinterSanitizesTerminalEscapes(t *testing.T) {
 	ep.Print(&models.OutputText{Text: "hello \x1b]52;c;Zm9v\x07\x1b[2Jworld"})
 	ep.Print(&models.Log{Text: "warn \x1b]52;c;YmFy\x07msg", Kind: models.LogWarn})
 	ep.FinishCurrentOutput()
-	p.Flush()
 
 	out := buf.String()
 	if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x1b[2J") {
@@ -140,7 +138,6 @@ func TestEventPrinterConcurrentPrintAndFinish(t *testing.T) {
 	})
 	wg.Wait()
 	ep.FinishCurrentOutput()
-	p.Flush()
 }
 
 func TestSanitizeTerminalLeadingControlAndDecodedEscapes(t *testing.T) {

@@ -28,7 +28,7 @@ func NewJSONTool[Input, Output any](
 	}
 	return &Tool{
 		Name:        name,
-		Description: &description,
+		Description: description,
 		InputSchema: schema,
 		Call: func(ctx context.Context, args []byte) ([]byte, error) {
 			var input Input

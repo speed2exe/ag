@@ -108,14 +108,7 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
 	effectiveCard := cmp.Or(extendedCard, publicCard)
-	var hasContext func(string) bool
-	if rt.Store != nil {
-		hasContext = func(id string) bool {
-			ok, err := rt.Store.HasContext(id)
-			return err == nil && ok
-		}
-	}
-	executor := newAgentExecutor(agent, contextMap, effectiveCard.DefaultOutputModes, hasContext)
+	executor := newAgentExecutor(agent, contextMap, effectiveCard.DefaultOutputModes)
 
 	reqHandler, err := buildRequestHandler(s, executor, effectiveCard, extendedCard, authCfg, taskStore, pushStore)
 	if err != nil {

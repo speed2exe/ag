@@ -47,9 +47,9 @@ go build ./... && go vet ./... && go test -race ./...
   (`focus*.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
-- `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`
-  in `app.go`) and recursive subagent scoping (`subagent.go`) used by both
-  `cmd/cli` and `cmd/a2a`.
+- `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
+  and `AGENTS.md` discovery in `app.go`) and recursive subagent scoping
+  (`subagent.go`) used by both `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
   - `server.go`, `middleware.go` — HTTP/gRPC server setup, route constants, panic
     recovery, body limits, send validation, and capped referenced-task loading
@@ -72,7 +72,7 @@ go build ./... && go vet ./... && go test -race ./...
 - `render/` — Streaming ANSI terminal renderer (`event_printer.go`,
   `EventPrinter`), tool-call formatting (`tool_format.go`), line-wrap/cursor
   rewriting (`rewrite.go`), ANSI sanitization (`sanitize.go`), and
-  Markdown/HTML/JSON/code formatting (`markdown.go`).
+  Markdown/JSON/YAML/code formatting (`markdown.go`).
 - `models/` — Sealed `Event` (`events.go`), `Message` (`messages.go`), and
   built-in tool names & input/output structs (`tools.go`).
 - `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
@@ -99,10 +99,7 @@ go build ./... && go vet ./... && go test -race ./...
   CGo required) for conversation contexts (linked via `ContextId`) and
   interactive prompt history, with `ErrContextNotFound` /
   `ErrParentContextNotFound` sentinels.
-- `agentsmd/` — Walks from working directory up to `.git` root collecting
-  `AGENTS.md` files outermost-first.
-- `printer/` — Thread-safe buffered ANSI terminal writer with lazy indentation
-  and lifecycle cleanup (`Close()`).
+- `printer/` — Thread-safe ANSI terminal writer with indentation support.
 - `readline/` — GNU readline bindings via CGo (`readline.go`).
 - `log/` — Optional file logger enabled via `--logging-enabled` (`Close()` on shutdown).
 

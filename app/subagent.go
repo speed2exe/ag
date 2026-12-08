@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
@@ -16,28 +15,17 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-type subagentContextStore struct {
-	base       core.ContextStore
+type preloadedContextStore struct {
+	core.ContextStore
 	preloadID  string
 	preloadMsg []models.Message
-	parentCtx  context.Context
-	saved      atomic.Bool
 }
 
-func (s *subagentContextStore) LoadContext(contextId string) ([]models.Message, error) {
-	if s.preloadID != "" && contextId == s.preloadID {
+func (s *preloadedContextStore) LoadContext(contextId string) ([]models.Message, error) {
+	if contextId == s.preloadID {
 		return s.preloadMsg, nil
 	}
-	return s.base.LoadContext(contextId)
-}
-
-func (s *subagentContextStore) SaveContext(contextId string, messages []models.Message) error {
-	if err := s.base.SaveContext(contextId, messages); err != nil {
-		return err
-	}
-	s.saved.Store(true)
-	core.AllowTurnContext(s.parentCtx, contextId)
-	return nil
+	return s.ContextStore.LoadContext(contextId)
 }
 
 func (r *Runtime) newAgentTool(
@@ -77,25 +65,21 @@ func (r *Runtime) newAgentTool(
 		}
 
 		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
-		var subStore *subagentContextStore
 		if r.Store != nil {
-			subStore = &subagentContextStore{
-				base:       r.Store,
-				preloadID:  contextId,
-				preloadMsg: preloaded,
-				parentCtx:  ctx,
-			}
-			subAgent.Store = subStore
-		}
-		ctxID, stream := subAgent.Run(ctx, contextId, prompt)
-		return &builtin.SubagentTurn{
-			Events: stream,
-			ContextId: func() string {
-				if subStore != nil && subStore.saved.Load() {
-					return ctxID
+			if contextId != "" {
+				subAgent.Store = &preloadedContextStore{
+					ContextStore: r.Store,
+					preloadID:    contextId,
+					preloadMsg:   preloaded,
 				}
-				return ""
-			},
+			} else {
+				subAgent.Store = r.Store
+			}
+		}
+		stream, nextCtxID := subAgent.Run(ctx, contextId, prompt)
+		return &builtin.SubagentTurn{
+			Events:    stream,
+			ContextId: nextCtxID,
 		}, nil
 	}, observer)
 }

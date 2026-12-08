@@ -20,10 +20,8 @@ func main() {
 	defer stop()
 
 	p := printer.New(os.Stderr)
-	defer p.Close()
 	if err := mainErr(ctx, p); err != nil {
 		p.Print(printer.ColorRed, err.Error(), printer.Reset, "\n")
-		p.Flush()
 		os.Exit(1)
 	}
 }
@@ -69,7 +67,6 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		authStatus = "enabled"
 	}
 	logf("  Auth:       %s\n", authStatus)
-	p.Flush()
 
 	if err := srv.Serve(ctx); err != nil {
 		return fmt.Errorf("A2A server exited with error: %w", err)

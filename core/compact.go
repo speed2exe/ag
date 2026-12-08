@@ -19,15 +19,6 @@ type compactRequest struct {
 	instructions string
 }
 
-type compactOutcome int
-
-const (
-	compactNotNeeded compactOutcome = iota
-	compactSucceeded
-	compactAutoFailed
-	compactCancelled
-)
-
 // RequestCompact schedules conversation compaction for the active Agent.Run
 // loop bound to ctx. It returns false if ctx is not associated with an active loop.
 func RequestCompact(ctx context.Context, instructions string) bool {
@@ -110,8 +101,9 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 }
 
 // maybeCompactMessages compacts or checkpoints r.messages when requested by the
-// compact tool or when completed loop steps reach autoCompactStep.
-func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, autoCompactStep int) compactOutcome {
+// compact tool or when completed loop steps reach nextAutoCompactStep.
+// Returns false only if ctx was cancelled.
+func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	var (
 		next   []models.Message
 		err    error
@@ -120,29 +112,31 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, a
 	if requested, compactInstructions := r.compactReq.take(); requested {
 		action = "compact"
 		next, err = r.compactMessages(ctx, compactInstructions)
-	} else if autoCompactStep > 0 && completedSteps >= autoCompactStep {
+	} else if r.nextAutoCompactStep > 0 && r.step >= r.nextAutoCompactStep {
 		action = "summarize"
 		next, err = r.summarizeMessagesAfterUserPrompt(ctx)
 	} else {
-		return compactNotNeeded
+		return true
 	}
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return compactCancelled
+			return false
 		}
 		r.warnf(ctx, "failed to %s messages: %v", action, err)
-		if autoCompactStep > 0 && completedSteps >= autoCompactStep-1 {
-			return compactAutoFailed
+		if r.nextAutoCompactStep > 0 && r.step >= r.nextAutoCompactStep-1 {
+			// Back off auto-compaction by another full step window rather than
+			// retrying a failing summarization call on every subsequent step.
+			r.nextAutoCompactStep = r.step + r.agent.MaxStepsAfterUserPrompt
 		}
-		return compactNotNeeded
+		return true
 	}
 
 	r.messages = next
-	if !r.emit(ctx, &models.Spin{}) {
-		return compactCancelled
-	}
-	return compactSucceeded
+	r.recorded = slices.Clone(r.messages)
+	r.step = 0
+	r.nextAutoCompactStep = r.agent.MaxStepsAfterUserPrompt
+	return r.emit(ctx, &models.Spin{})
 }
 
 func (r *turnRunner) summarizeMessagesAfterUserPrompt(ctx context.Context) ([]models.Message, error) {

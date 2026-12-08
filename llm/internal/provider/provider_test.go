@@ -16,9 +16,7 @@ func TestEmitSkipsWhenContextCanceled(t *testing.T) {
 
 	ch := make(chan models.Event, 4)
 	for range 20 {
-		if emit(ctx, ch, &models.OutputText{Text: "x"}) {
-			t.Fatal("emit returned true on already-canceled context")
-		}
+		emit(ctx, ch, &models.OutputText{Text: "x"})
 	}
 	if len(ch) != 0 {
 		t.Fatalf("expected 0 events emitted, got %d", len(ch))
@@ -28,14 +26,14 @@ func TestEmitSkipsWhenContextCanceled(t *testing.T) {
 func TestStreamEmitsErrorOnlyWhenActive(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	ch := Stream(ctx, func(_ func(models.Event) bool) error {
+	ch := Stream(ctx, func(_ func(models.Event)) error {
 		return errors.New("boom")
 	})
 	for ev := range ch {
 		t.Fatalf("unexpected event on canceled stream: %T", ev)
 	}
 
-	ch2 := Stream(t.Context(), func(_ func(models.Event) bool) error {
+	ch2 := Stream(t.Context(), func(_ func(models.Event)) error {
 		return errors.New("boom")
 	})
 	var gotErr *models.OutputErr
@@ -231,12 +229,12 @@ func TestThoughtCacheRingBufferEviction(t *testing.T) {
 	c.Put(fmt.Sprintf("call-%d", maxCachedThoughts+4), items)
 
 	for i := range 5 {
-		if _, ok := c.Get(fmt.Sprintf("call-%d", i)); ok {
+		if len(c.Get(fmt.Sprintf("call-%d", i))) > 0 {
 			t.Fatalf("expected call-%d to be evicted", i)
 		}
 	}
 	for i := 5; i < maxCachedThoughts+5; i++ {
-		if _, ok := c.Get(fmt.Sprintf("call-%d", i)); !ok {
+		if len(c.Get(fmt.Sprintf("call-%d", i))) == 0 {
 			t.Fatalf("expected call-%d to remain cached", i)
 		}
 	}
