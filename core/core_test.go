@@ -423,10 +423,8 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 			messages:   history,
 			compactReq: compactRequest{requested: true},
 		}
-		outcome, ok := runner.maybeCompactMessages(t.Context(), 1, runner.agent.MaxStepsAfterUserPrompt)
-		compacted := outcome == compactSucceeded
-		if !ok || !compacted {
-			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
+		if outcome := runner.maybeCompactMessages(t.Context(), 1, runner.agent.MaxStepsAfterUserPrompt); outcome != compactSucceeded {
+			t.Fatalf("got outcome=%v, want %v", outcome, compactSucceeded)
 		}
 		if len(runner.messages) != 2 {
 			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
@@ -452,10 +450,8 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 			events:   events,
 			messages: history,
 		}
-		outcome, ok := runner.maybeCompactMessages(t.Context(), 5, runner.agent.MaxStepsAfterUserPrompt)
-		compacted := outcome == compactSucceeded
-		if !ok || !compacted {
-			t.Fatalf("got compacted=%v ok=%v, want true, true", compacted, ok)
+		if outcome := runner.maybeCompactMessages(t.Context(), 5, runner.agent.MaxStepsAfterUserPrompt); outcome != compactSucceeded {
+			t.Fatalf("got outcome=%v, want %v", outcome, compactSucceeded)
 		}
 		if len(runner.messages) != 2 {
 			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
@@ -792,11 +788,11 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 			}
 		}
 
-		if outcome, ok := makeRunner().maybeCompactMessages(t.Context(), 4, 5); !ok || outcome != compactAutoFailed {
-			t.Fatalf("at threshold: got (%v, %v), want (%v, true)", outcome, ok, compactAutoFailed)
+		if outcome := makeRunner().maybeCompactMessages(t.Context(), 4, 5); outcome != compactAutoFailed {
+			t.Fatalf("at threshold: got %v, want %v", outcome, compactAutoFailed)
 		}
-		if outcome, ok := makeRunner().maybeCompactMessages(t.Context(), 2, 5); !ok || outcome != compactNotNeeded {
-			t.Fatalf("before threshold: got (%v, %v), want (%v, true)", outcome, ok, compactNotNeeded)
+		if outcome := makeRunner().maybeCompactMessages(t.Context(), 2, 5); outcome != compactNotNeeded {
+			t.Fatalf("before threshold: got %v, want %v", outcome, compactNotNeeded)
 		}
 	})
 

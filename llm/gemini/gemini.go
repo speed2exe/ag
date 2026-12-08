@@ -52,6 +52,7 @@ type pendingFnCall struct {
 }
 
 type streamState struct {
+	thoughts          *provider.ThoughtCache[interactions.Step]
 	pendingThoughts   []interactions.Step
 	committedUsage    models.TokenUsage
 	hopUsage          models.TokenUsage
@@ -201,14 +202,14 @@ func (c *Client) GenerateStream(
 		}
 		defer stream.Close()
 
-		var state streamState
+		state := streamState{thoughts: &c.thoughts}
 		defer func() {
 			if u := state.totalUsage(); u != nil {
 				_ = emit(u)
 			}
 		}()
 		for stream.Next() {
-			if ok, err := c.handleSSEEvent(stream.Value(), emit, &state); !ok || err != nil {
+			if ok, err := state.handleSSEEvent(stream.Value(), emit); !ok || err != nil {
 				return err
 			}
 		}
@@ -223,40 +224,39 @@ func (c *Client) GenerateStream(
 	})
 }
 
-func (c *Client) handleSSEEvent(
+func (s *streamState) handleSSEEvent(
 	ev *interactions.InteractionSSEStreamEvent,
 	emit func(models.Event) bool,
-	state *streamState,
 ) (bool, error) {
 	if ev == nil {
 		return true, nil
 	}
 	switch ev.Data.Type {
 	case interactions.InteractionSSEEventTypeInteractionCreated:
-		state.beginHopIfEnded()
+		s.beginHopIfEnded()
 	case interactions.InteractionSSEEventTypeStepStart:
-		state.beginHopIfEnded()
-		return c.handleStepStart(ev.GetDataStepStart(), emit, state)
+		s.beginHopIfEnded()
+		return s.handleStepStart(ev.GetDataStepStart(), emit)
 	case interactions.InteractionSSEEventTypeStepDelta:
-		state.beginHopIfEnded()
-		if out := translateStepDelta(ev.GetDataStepDelta(), state); out != nil && !emit(out) {
+		s.beginHopIfEnded()
+		if out := s.translateStepDelta(ev.GetDataStepDelta()); out != nil && !emit(out) {
 			return false, nil
 		}
 	case interactions.InteractionSSEEventTypeStepStop:
-		state.beginHopIfEnded()
+		s.beginHopIfEnded()
 		if stop := ev.GetDataStepStop(); stop != nil {
-			if !state.flushFnCall(stop.Index, emit) {
+			if !s.flushFnCall(stop.Index, emit) {
 				return false, nil
 			}
 		}
 	case interactions.InteractionSSEEventTypeInteractionCompleted:
 		if completed := ev.GetDataInteractionCompleted(); completed != nil {
 			interaction := completed.GetInteraction()
-			return state.handleInteractionStatus(interaction.Status, interaction.Usage, true, emit)
+			return s.handleInteractionStatus(interaction.Status, interaction.Usage, true, emit)
 		}
 	case interactions.InteractionSSEEventTypeInteractionStatusUpdate:
 		if upd := ev.GetDataInteractionStatusUpdate(); upd != nil {
-			return state.handleInteractionStatus(interactions.InteractionSseEventInteractionStatus(upd.Status), upd.Usage, false, emit)
+			return s.handleInteractionStatus(interactions.InteractionSseEventInteractionStatus(upd.Status), upd.Usage, false, emit)
 		}
 	case interactions.InteractionSSEEventTypeError:
 		errObj := ev.GetDataError().GetError()
@@ -266,19 +266,18 @@ func (c *Client) handleSSEEvent(
 	return true, nil
 }
 
-func (c *Client) handleStepStart(
+func (s *streamState) handleStepStart(
 	start *interactions.StepStart,
 	emit func(models.Event) bool,
-	state *streamState,
 ) (bool, error) {
 	if start == nil {
 		return true, nil
 	}
 	if thought := start.GetStepThought(); thought != nil {
-		if !state.flushAllFnCalls(emit) {
+		if !s.flushAllFnCalls(emit) {
 			return false, nil
 		}
-		state.addThoughtSignature(thought.GetSignature())
+		s.addThoughtSignature(thought.GetSignature())
 		for _, item := range thought.GetSummary() {
 			if item.TextContent != nil && item.TextContent.Text != "" {
 				if !emit(&models.OutputReasoning{Reasoning: item.TextContent.Text}) {
@@ -289,7 +288,7 @@ func (c *Client) handleStepStart(
 		return true, nil
 	}
 	if mo := start.GetStepModelOutput(); mo != nil {
-		if !state.flushAllFnCalls(emit) {
+		if !s.flushAllFnCalls(emit) {
 			return false, nil
 		}
 		for _, item := range mo.GetContent() {
@@ -301,8 +300,8 @@ func (c *Client) handleStepStart(
 		}
 		return true, nil
 	}
-	if state.fnCallIndex(start.Index) >= 0 {
-		if !state.flushAllFnCalls(emit) {
+	if s.fnCallIndex(start.Index) >= 0 {
+		if !s.flushAllFnCalls(emit) {
 			return false, nil
 		}
 	}
@@ -310,8 +309,8 @@ func (c *Client) handleStepStart(
 	if fc == nil || fc.ID == "" || fc.Name == "" {
 		return true, nil
 	}
-	c.thoughts.Put(fc.ID, state.pendingThoughts)
-	state.pendingThoughts = nil
+	s.thoughts.Put(fc.ID, s.pendingThoughts)
+	s.pendingThoughts = nil
 	var startArgs string
 	if len(fc.Arguments) > 0 {
 		bs, err := json.Marshal(fc.Arguments, json.Deterministic(true))
@@ -320,7 +319,7 @@ func (c *Client) handleStepStart(
 		}
 		startArgs = string(bs)
 	}
-	state.fnCalls = append(state.fnCalls, &pendingFnCall{
+	s.fnCalls = append(s.fnCalls, &pendingFnCall{
 		index:     start.Index,
 		callID:    fc.ID,
 		name:      fc.Name,
@@ -329,7 +328,7 @@ func (c *Client) handleStepStart(
 	return true, nil
 }
 
-func translateStepDelta(delta *interactions.StepDelta, state *streamState) models.Event {
+func (s *streamState) translateStepDelta(delta *interactions.StepDelta) models.Event {
 	if delta == nil {
 		return nil
 	}
@@ -343,11 +342,11 @@ func translateStepDelta(delta *interactions.StepDelta, state *streamState) model
 			return &models.OutputReasoning{Reasoning: thought.Text}
 		}
 	case interactions.StepDeltaDataTypeThoughtSignature:
-		state.addThoughtSignature(delta.GetDeltaThoughtSignature().GetSignature())
+		s.addThoughtSignature(delta.GetDeltaThoughtSignature().GetSignature())
 	case interactions.StepDeltaDataTypeArgumentsDelta:
 		if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
-			if i := state.fnCallIndex(delta.Index); i >= 0 {
-				state.fnCalls[i].deltaArgs.WriteString(args)
+			if i := s.fnCallIndex(delta.Index); i >= 0 {
+				s.fnCalls[i].deltaArgs.WriteString(args)
 			}
 		}
 	}

@@ -22,11 +22,9 @@ func sanitizeRenderedANSI(s string) string {
 
 func sanitizeANSI(s string, keepSGR bool) string {
 	var b strings.Builder
-	modified := false
 	last := 0
 	drop := func(start, end int) {
-		if !modified {
-			modified = true
+		if last == 0 {
 			b.Grow(len(s))
 		}
 		b.WriteString(s[last:start])
@@ -36,13 +34,12 @@ func sanitizeANSI(s string, keepSGR bool) string {
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c == '\x1b' {
-			if i+1 >= len(s) {
-				drop(i, i+1)
-				i++
-				continue
+			var next byte
+			if i+1 < len(s) {
+				next = s[i+1]
 			}
 			var end int
-			switch s[i+1] {
+			switch next {
 			case '[':
 				// CSI: preserve only valid SGR (\x1b[[0-9;:]*m) when keepSGR is true.
 				var isSGR bool
@@ -100,7 +97,7 @@ func sanitizeANSI(s string, keepSGR bool) string {
 		}
 		i += size
 	}
-	if !modified {
+	if last == 0 {
 		return s
 	}
 	b.WriteString(s[last:])
@@ -109,22 +106,19 @@ func sanitizeANSI(s string, keepSGR bool) string {
 
 func scanCSI(s string, start int) (end int, isSGR bool) {
 	j := start
-	sgrParams := true
+	validSGR := true
 	for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
 		if !((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
-			sgrParams = false
+			validSGR = false
 		}
 		j++
 	}
-	hasIntermediates := false
 	for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
-		hasIntermediates = true
+		validSGR = false
 		j++
 	}
 	if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-		finalByte := s[j]
-		j++
-		return j, sgrParams && !hasIntermediates && finalByte == 'm'
+		return j + 1, validSGR && s[j] == 'm'
 	}
 	return j, false
 }

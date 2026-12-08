@@ -285,11 +285,6 @@ func TestSanitizeTerminalC1Sequences(t *testing.T) {
 		{"raw 8-bit C1 OSC", "a" + string([]byte{0x9d}) + "0;title" + string([]byte{0x9c}) + "b", "ab"},
 		{"raw 8-bit C1 control", "a" + string([]byte{0x85}) + "b", "ab"},
 		{"strips SGR too", "\x1b[31mred\x1b[0m", "red"},
-		{
-			name: "raw 8-bit C1 OSC terminated by raw C1 ST",
-			in:   "a" + string([]byte{0x9d}) + "0;title" + string([]byte{0x9c}) + "b",
-			want: "ab",
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

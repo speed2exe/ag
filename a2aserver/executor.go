@@ -1,6 +1,7 @@
 package a2aserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -76,25 +77,24 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
 			return
 		}
-		var (
-			outputMediaType string
-			prompt          string
-			err             error
-		)
-		if validated, ok := validatedSendFrom(ctx); ok {
-			outputMediaType = validated.outputMediaType
-			prompt, err = assemblePrompt(execCtx, validated.messageText)
-		} else {
-			outputMediaType, err = negotiateOutputMode(e.outputModes, execCtx.AcceptedOutputModes)
-			if err == nil {
-				prompt, err = formatPrompt(execCtx)
+		validated, ok := validatedSendFrom(ctx)
+		if !ok {
+			var err error
+			if validated.outputMediaType, err = negotiateOutputMode(e.outputModes, execCtx.AcceptedOutputModes); err != nil {
+				yield(nil, err)
+				return
+			}
+			if validated.messageText, err = formatMessageParts(execCtx.Message.Parts); err != nil {
+				yield(nil, err)
+				return
 			}
 		}
+		prompt, err := assemblePrompt(execCtx, validated.messageText)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		e.executeTurn(ctx, execCtx, outputMediaType, prompt, yield)
+		e.executeTurn(ctx, execCtx, validated.outputMediaType, prompt, yield)
 	}
 }
 
@@ -209,7 +209,7 @@ func (e *agentExecutor) executeTurn(
 		yield:           tr.emit,
 	}
 
-	lastErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
+	lastErr, clientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, inputReq)
 	if tr.aborted() || stopped {
 		return
 	}
@@ -219,11 +219,7 @@ func (e *agentExecutor) executeTurn(
 		if !sink.finish(true) {
 			return
 		}
-		clientMsg := genericFailureMessage
-		if sink.err != nil {
-			clientMsg = lastErr
-		}
-		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
+		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(cmp.Or(clientErr, genericFailureMessage)))
 		tr.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg), nil)
 		return
 	}
@@ -260,7 +256,7 @@ func consumeEventStream(
 	eventStream <-chan models.Event,
 	sink *artifactSink,
 	inputReq *inputRequest,
-) (lastErr string, stopped bool) {
+) (lastErr, clientErr string, stopped bool) {
 	defer func() {
 		cancelStream()
 		// Drain synchronously so core.Agent.Run finishes persisting and
@@ -274,20 +270,20 @@ func consumeEventStream(
 	for {
 		select {
 		case <-runCtx.Done():
-			return "", true
+			return "", "", true
 		case rawEv, ok := <-eventStream:
 			if !ok {
-				return lastErr, false
+				return lastErr, "", false
 			}
 			if runCtx.Err() != nil {
-				return "", true
+				return "", "", true
 			}
 			switch ev := rawEv.(type) {
 			case *models.Log:
 				if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
 					inSummary = ev.Kind == models.LogSummaryStart
 					if !sink.heartbeat() {
-						return "", true
+						return "", "", true
 					}
 				}
 			case *models.OutputText:
@@ -297,11 +293,10 @@ func consumeEventStream(
 				if sink.artifactID == "" && inputReq.isRequested() {
 					continue
 				}
-				if !sink.writeText(ev.Text) {
-					if sink.err != nil {
-						return sink.err.Error(), false
-					}
-					return "", true
+				if ok, err := sink.writeText(ev.Text); err != nil {
+					return err.Error(), err.Error(), false
+				} else if !ok {
+					return "", "", true
 				}
 			case *models.ToolCalls:
 				inSummary = false
@@ -309,7 +304,7 @@ func consumeEventStream(
 				// Emit a lightweight working heartbeat (nil message avoids polluting
 				// task.History) to keep long tool loops alive under inactivity timeouts.
 				if !sink.heartbeat() {
-					return "", true
+					return "", "", true
 				}
 			case *models.OutputErr:
 				lastErr = ev.Err

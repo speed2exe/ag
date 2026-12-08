@@ -298,11 +298,11 @@ func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
 	// Simulate long TTFT exceeding artifactFlushInterval before first token arrives.
 	time.Sleep(artifactFlushInterval + 25*time.Millisecond)
 
-	if !sink.writeText("hello ") {
-		t.Fatal("writeText 1 returned false")
+	if ok, err := sink.writeText("hello "); !ok || err != nil {
+		t.Fatalf("writeText 1 = (%v, %v), want (true, nil)", ok, err)
 	}
-	if !sink.writeText("world") {
-		t.Fatal("writeText 2 returned false")
+	if ok, err := sink.writeText("world"); !ok || err != nil {
+		t.Fatalf("writeText 2 = (%v, %v), want (true, nil)", ok, err)
 	}
 	if len(*emittedPtr) != 0 {
 		t.Fatalf("emitted %d chunks before flush window elapsed, want 0 (coalesced)", len(*emittedPtr))
@@ -323,9 +323,9 @@ func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
 func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
 
-	sink.writeText(`{"answer":42}`)
+	_, _ = sink.writeText(`{"answer":42}`)
 	sink.onToolCalls()
-	sink.writeText("  \n\t ")
+	_, _ = sink.writeText("  \n\t ")
 	sink.onToolCalls()
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
@@ -485,7 +485,7 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 
 			sink, artifacts := newRecordingArtifactSink(mediaType)
 
-			lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
+			lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, inputReq)
 			if lastErr != "" || stopped {
 				t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
 			}

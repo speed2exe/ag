@@ -205,18 +205,17 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 		}
 	case outputText:
 		text, overflow := ep.rewriteBuf.take()
-		if !ep.printer.IsTTY() || overflow {
-			ep.printer.Print("\n")
-			return
+		if ep.printer.IsTTY() && !overflow {
+			termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
+			if rendered, err := renderText(termWidth-leftOffset, text); err == nil {
+				ep.replaceOutput(text, termWidth, leftOffset, badgeWidth+leftOffset,
+					rendered, printer.BgWhite, " ", printer.Reset, " ")
+				return
+			} else {
+				log.Errorf("failed to render markdown: %v", err)
+			}
 		}
-		termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
-		if rendered, err := renderText(termWidth-leftOffset, text); err != nil {
-			log.Errorf("failed to render markdown: %v", err)
-			ep.printer.Print("\n")
-		} else {
-			ep.replaceOutput(text, termWidth, leftOffset, badgeWidth+leftOffset,
-				rendered, printer.BgWhite, " ", printer.Reset, " ")
-		}
+		ep.printer.Print("\n")
 	case outputFnArgs:
 		ep.finishFnArgs()
 	case outputReasoning, outputErr:

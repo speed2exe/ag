@@ -36,14 +36,21 @@ func TestFormatPromptDeterministic(t *testing.T) {
 		},
 	}
 
-	first, err := formatPrompt(execCtx)
+	buildPrompt := func() (string, error) {
+		msgText, err := formatMessageParts(execCtx.Message.Parts)
+		if err != nil {
+			return "", err
+		}
+		return assemblePrompt(execCtx, msgText)
+	}
+	first, err := buildPrompt()
 	if err != nil {
-		t.Fatalf("formatPrompt failed: %v", err)
+		t.Fatalf("buildPrompt failed: %v", err)
 	}
 	for i := range 50 {
-		got, err := formatPrompt(execCtx)
+		got, err := buildPrompt()
 		if err != nil {
-			t.Fatalf("iteration %d: formatPrompt failed: %v", i, err)
+			t.Fatalf("iteration %d: buildPrompt failed: %v", i, err)
 		}
 		if got != first {
 			t.Fatalf("iteration %d: non-deterministic prompt:\ngot:\n%s\nwant:\n%s", i, got, first)

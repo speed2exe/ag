@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -149,12 +148,11 @@ func (s *filePushConfigStore) Delete(_ context.Context, taskID a2a.TaskID, confi
 	if _, ok := configs[configID]; !ok {
 		return nil
 	}
-	next := maps.Clone(configs)
-	delete(next, configID)
-
-	if len(next) == 0 {
+	if len(configs) == 1 {
 		return s.removeAllForTask(taskID)
 	}
+	next := maps.Clone(configs)
+	delete(next, configID)
 	return s.commitTaskConfigs(taskID, next)
 }
 
@@ -190,7 +188,7 @@ func validatePushConfig(cfg *a2a.PushConfig) error {
 		return errors.New("push config cannot be nil")
 	}
 	u, err := url.Parse(cfg.URL)
-	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return fmt.Errorf("invalid push config endpoint URL %q: must be an http or https URL with a host", cfg.URL)
 	}
 	return nil

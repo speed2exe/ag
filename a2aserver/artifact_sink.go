@@ -23,7 +23,6 @@ type artifactSink struct {
 	pendingBuf   strings.Builder
 	lastFlush    time.Time
 	artifactID   a2a.ArtifactID
-	err          error
 }
 
 func (a *artifactSink) isJSON() bool {
@@ -45,17 +44,16 @@ func (a *artifactSink) onToolCalls() {
 	}
 }
 
-func (a *artifactSink) writeText(chunk string) bool {
+func (a *artifactSink) writeText(chunk string) (bool, error) {
 	if chunk == "" {
-		return true
+		return true, nil
 	}
 	if a.isJSON() {
 		if a.fullText.Len()+len(chunk) > maxJSONBufferBytes {
-			a.err = fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
-			return false
+			return false, fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
 		}
 		a.fullText.WriteString(chunk)
-		return true
+		return true, nil
 	}
 	if a.pendingBuf.Len() == 0 {
 		a.lastFlush = time.Now()
@@ -64,11 +62,11 @@ func (a *artifactSink) writeText(chunk string) bool {
 		a.pendingBuf.Reset()
 		a.lastFlush = time.Now()
 		if !a.emitTextChunk(flushed, false) {
-			return false
+			return false, nil
 		}
 	}
 	a.pendingBuf.WriteString(chunk)
-	return true
+	return true, nil
 }
 
 func (a *artifactSink) finish(failed bool) bool {

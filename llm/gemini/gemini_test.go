@@ -18,14 +18,14 @@ func sseEvent[T interactions.InteractionSSEEventMember](ev T) *interactions.Inte
 
 func runSSE(t *testing.T, c *Client, stream []*interactions.InteractionSSEStreamEvent) ([]models.Event, *streamState) {
 	t.Helper()
-	var state streamState
+	state := streamState{thoughts: &c.thoughts}
 	var events []models.Event
 	emit := func(ev models.Event) bool {
 		events = append(events, ev)
 		return true
 	}
 	for i, ev := range stream {
-		if ok, err := c.handleSSEEvent(ev, emit, &state); !ok || err != nil {
+		if ok, err := state.handleSSEEvent(ev, emit); !ok || err != nil {
 			t.Fatalf("event %d: ok=%v err=%v", i, ok, err)
 		}
 	}

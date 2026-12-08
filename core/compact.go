@@ -25,6 +25,7 @@ const (
 	compactNotNeeded compactOutcome = iota
 	compactSucceeded
 	compactAutoFailed
+	compactCancelled
 )
 
 // RequestCompact schedules conversation compaction for the active Agent.Run
@@ -110,8 +111,7 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 
 // maybeCompactMessages compacts or checkpoints r.messages when requested by the
 // compact tool or when completed loop steps reach autoCompactStep.
-// It returns ok=false only if ctx was cancelled.
-func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, autoCompactStep int) (compactOutcome, bool) {
+func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, autoCompactStep int) compactOutcome {
 	var (
 		next   []models.Message
 		err    error
@@ -124,25 +124,25 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context, completedSteps, a
 		action = "summarize"
 		next, err = r.summarizeMessagesAfterUserPrompt(ctx)
 	} else {
-		return compactNotNeeded, true
+		return compactNotNeeded
 	}
 
 	if err != nil {
 		if ctx.Err() != nil {
-			return compactNotNeeded, false
+			return compactCancelled
 		}
 		r.warnf(ctx, "failed to %s messages: %v", action, err)
 		if autoCompactStep > 0 && completedSteps >= autoCompactStep-1 {
-			return compactAutoFailed, true
+			return compactAutoFailed
 		}
-		return compactNotNeeded, true
+		return compactNotNeeded
 	}
 
 	r.messages = next
 	if !r.emit(ctx, &models.Spin{}) {
-		return compactNotNeeded, false
+		return compactCancelled
 	}
-	return compactSucceeded, true
+	return compactSucceeded
 }
 
 func (r *turnRunner) summarizeMessagesAfterUserPrompt(ctx context.Context) ([]models.Message, error) {
@@ -253,7 +253,6 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		case *models.OutputText, *models.TokenUsage, *models.OutputReasoning:
 			if !r.emit(ctx, ev) {
 				sumErr = ctx.Err()
-				cancel()
 				continue
 			}
 			if ot, ok := ev.(*models.OutputText); ok {

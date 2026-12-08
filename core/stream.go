@@ -31,8 +31,9 @@ func (c *stepCollector) collect(event models.Event) {
 		c.currentCallId = e.CallId
 		c.currentToolName = e.Name
 	case *models.OutputFnArgs:
-		c.flushOutput()
-		c.currentArgs.WriteString(e.Args)
+		if c.currentCallId != "" {
+			c.currentArgs.WriteString(e.Args)
+		}
 	case *models.OutputReasoning:
 		c.flushToolCall()
 		c.flushText()

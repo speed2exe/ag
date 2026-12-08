@@ -24,10 +24,6 @@ type validatedSend struct {
 	messageText     string
 }
 
-func withValidatedSend(ctx context.Context, v validatedSend) context.Context {
-	return context.WithValue(ctx, validatedSendKey{}, v)
-}
-
 func validatedSendFrom(ctx context.Context) (validatedSend, bool) {
 	v, ok := ctx.Value(validatedSendKey{}).(validatedSend)
 	return v, ok
@@ -38,23 +34,20 @@ func recoverPanic(r any) error {
 	return a2a.ErrInternalError
 }
 
+func recoverGRPCPanic(errp *error) {
+	if r := recover(); r != nil {
+		_ = recoverPanic(r)
+		*errp = status.Error(codes.Internal, "internal server error")
+	}
+}
+
 func grpcUnaryPanicRecovery(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			_ = recoverPanic(r)
-			err = status.Error(codes.Internal, "internal server error")
-		}
-	}()
+	defer recoverGRPCPanic(&err)
 	return handler(ctx, req)
 }
 
 func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			_ = recoverPanic(r)
-			err = status.Error(codes.Internal, "internal server error")
-		}
-	}()
+	defer recoverGRPCPanic(&err)
 	return handler(srv, ss)
 }
 
@@ -95,7 +88,7 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if txt == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
 	}
-	ctx = withValidatedSend(ctx, validatedSend{
+	ctx = context.WithValue(ctx, validatedSendKey{}, validatedSend{
 		outputMediaType: outputMediaType,
 		messageText:     txt,
 	})

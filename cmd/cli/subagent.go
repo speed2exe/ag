@@ -99,8 +99,11 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
+		if o.activeTurn != turnID {
+			return
+		}
 		idx := slices.Index(o.subagents, ep)
-		if o.activeTurn != turnID || idx < 0 {
+		if idx < 0 {
 			return
 		}
 		o.subagents = slices.Delete(o.subagents, idx, idx+1)

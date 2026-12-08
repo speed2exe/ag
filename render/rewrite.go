@@ -29,28 +29,25 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 	normalize()
 	for _, r := range xansi.Strip(text) {
 		switch r {
-		case '\n':
-			lines++
+		case '\n', '\r':
+			if r == '\n' {
+				lines++
+			}
 			col = leftOffset
 			normalize()
-			continue
-		case '\r':
-			col = leftOffset
-			normalize()
-			continue
 		case '\t':
 			col = ((col / 8) + 1) * 8
 			if termWidth > 0 {
 				col = min(col, termWidth)
 			}
-			continue
-		}
-		w := runewidth.RuneWidth(r)
-		if termWidth > 0 && col+w > termWidth {
-			lines++
-			col = w
-		} else {
-			col += w
+		default:
+			w := runewidth.RuneWidth(r)
+			if termWidth > 0 && col+w > termWidth {
+				lines++
+				col = w
+			} else {
+				col += w
+			}
 		}
 	}
 	return lines

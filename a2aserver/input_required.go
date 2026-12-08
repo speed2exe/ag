@@ -1,7 +1,6 @@
 package a2aserver
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -36,11 +35,6 @@ type inputRequest struct {
 
 func withInputRequest(ctx context.Context, req *inputRequest) context.Context {
 	return context.WithValue(ctx, inputRequestKey{}, req)
-}
-
-func inputRequestFrom(ctx context.Context) (*inputRequest, bool) {
-	req, ok := ctx.Value(inputRequestKey{}).(*inputRequest)
-	return req, ok && req != nil
 }
 
 func (r *inputRequest) set(prompt string, metadata map[string]any) {
@@ -84,8 +78,8 @@ func requestInputTool() *tool.Tool {
 			if prompt == "" {
 				return nil, errors.New("prompt is required")
 			}
-			req, ok := inputRequestFrom(ctx)
-			if !ok {
+			req, ok := ctx.Value(inputRequestKey{}).(*inputRequest)
+			if !ok || req == nil {
 				return &requestInputOutput{
 					Requested: false,
 					Message:   "not running inside an A2A task execution",
@@ -119,7 +113,7 @@ func buildInputRequiredEvent(
 	} else {
 		statusPart = &a2a.Part{
 			Content:   a2a.Text(inputPrompt),
-			MediaType: cmp.Or(outputMediaType, defaultOutputMimeType),
+			MediaType: outputMediaType,
 		}
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)

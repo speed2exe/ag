@@ -36,24 +36,26 @@ func negotiateOutputMode(supported, accepted []string) (string, error) {
 		return supported[0], nil
 	}
 
-	parsedAccepted := make([]string, 0, len(accepted))
+	// Validate every accepted mode and prefer the client's order when matching.
+	var matched string
 	for _, raw := range accepted {
-		mt, _, err := mime.ParseMediaType(raw)
+		want, _, err := mime.ParseMediaType(raw)
 		if err != nil {
 			return "", fmt.Errorf("invalid accepted output mode %q: %w", raw, a2a.ErrInvalidParams)
 		}
-		parsedAccepted = append(parsedAccepted, mt)
-	}
-
-	// Prefer the client's order when matching against our supported modes.
-	for _, want := range parsedAccepted {
-		for _, sup := range supported {
-			if mediaTypeMatches(want, sup) {
-				return sup, nil
+		if matched == "" {
+			for _, sup := range supported {
+				if mediaTypeMatches(want, sup) {
+					matched = sup
+					break
+				}
 			}
 		}
 	}
-	return "", fmt.Errorf("none of the accepted output modes %v are supported (supported: %v): %w", accepted, supported, a2a.ErrUnsupportedContentType)
+	if matched == "" {
+		return "", fmt.Errorf("none of the accepted output modes %v are supported (supported: %v): %w", accepted, supported, a2a.ErrUnsupportedContentType)
+	}
+	return matched, nil
 }
 
 func mediaTypeMatches(pattern, candidate string) bool {
@@ -64,14 +66,6 @@ func mediaTypeMatches(pattern, candidate string) bool {
 		return strings.HasPrefix(candidate, prefix+"/")
 	}
 	return false
-}
-
-func formatPrompt(execCtx *a2asrv.ExecutorContext) (string, error) {
-	msgText, err := formatMessageParts(execCtx.Message.Parts)
-	if err != nil {
-		return "", err
-	}
-	return assemblePrompt(execCtx, msgText)
 }
 
 func assemblePrompt(execCtx *a2asrv.ExecutorContext, msgText string) (string, error) {

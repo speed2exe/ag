@@ -241,11 +241,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			return
 		}
 
-		outcome, ok := r.maybeCompactMessages(ctx, step, nextAutoCompactStep)
-		if !ok {
+		switch r.maybeCompactMessages(ctx, step, nextAutoCompactStep) {
+		case compactCancelled:
 			return
-		}
-		switch outcome {
 		case compactSucceeded:
 			r.recorded = slices.Clone(r.messages)
 			step = 0
@@ -254,9 +252,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		case compactAutoFailed:
 			// Back off auto-compaction by another full step window rather than
 			// retrying a failing summarization call on every subsequent step.
-			if maxSteps > 0 {
-				nextAutoCompactStep = step + maxSteps
-			}
+			nextAutoCompactStep = step + maxSteps
 		}
 
 		step++

@@ -102,9 +102,6 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		var size C.size_t
 		data := C.ag_lua_read_file(file, &size)
 		if data == nil {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
 			return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
 		}
 		defer C.free(unsafe.Pointer(data))

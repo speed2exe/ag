@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -234,7 +233,6 @@ func buildRequestHandler(
 	})
 
 	handlerOpts := []a2asrv.RequestHandlerOption{
-		a2asrv.WithLogger(slog.Default()),
 		a2asrv.WithTaskStore(taskStore),
 		a2asrv.WithPushNotifications(pushStore, pushSender),
 		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{

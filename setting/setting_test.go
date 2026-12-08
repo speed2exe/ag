@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func emptyEnv(string) (string, bool) { return "", false }
@@ -218,19 +219,12 @@ func TestParseConfigHelpFalseAndValidationBeforeStdin(t *testing.T) {
 		t.Fatalf("expected parse error for --help notabool, got %v", err)
 	}
 
-	errReader := errTestReader{}
 	_, err := parseConfig(modeCLI, []string{
 		"--llm-provider=anthropic",
 		"--session-key=s1",
 		"--context-id=c1",
-	}, emptyEnv, false, errReader)
+	}, emptyEnv, false, iotest.ErrReader(errors.New("stdin should not have been read")))
 	if err == nil || !strings.Contains(err.Error(), "cannot specify both") {
 		t.Fatalf("expected mutual exclusion error before reading stdin, got: %v", err)
 	}
-}
-
-type errTestReader struct{}
-
-func (errTestReader) Read([]byte) (int, error) {
-	return 0, errors.New("stdin should not have been read")
 }

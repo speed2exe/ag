@@ -98,15 +98,11 @@ func (p *Printer) writeStringLocked(s string) error {
 		if idx == -1 {
 			return nil
 		}
-		end := idx + 1
-		if s[idx] == '\r' && end < len(s) && s[end] == '\n' {
-			end++
-		}
-		if _, err := p.output.WriteString(s[idx:end]); err != nil {
+		if err := p.output.WriteByte(s[idx]); err != nil {
 			return err
 		}
 		p.atLineStart = true
-		s = s[end:]
+		s = s[idx+1:]
 	}
 	return nil
 }
@@ -162,9 +158,6 @@ func (p *Printer) flushLocked() {
 	if p.flushTimer != nil {
 		p.flushTimer.Stop()
 		p.flushTimer = nil
-	}
-	if p.output.Buffered() == 0 {
-		return
 	}
 	if err := p.output.Flush(); err != nil {
 		log.Errorf("failed to flush output stream: %v", err)

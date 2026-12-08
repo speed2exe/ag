@@ -92,14 +92,6 @@ type streamState struct {
 	pendingThoughts []anthropic.ContentBlockParamUnion
 }
 
-func newStreamState(thoughts *thoughtCache) *streamState {
-	return &streamState{
-		thoughts:       thoughts,
-		thinkingBlocks: make(map[int64]*thinkingBlockBuf),
-		toolBlocks:     make(map[int64]bool),
-	}
-}
-
 func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) models.Event {
 	switch anEvent.Type {
 	case "message_start":
@@ -130,6 +122,9 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion) models.Event {
 	switch anEvent.ContentBlock.Type {
 	case "thinking":
+		if s.thinkingBlocks == nil {
+			s.thinkingBlocks = make(map[int64]*thinkingBlockBuf)
+		}
 		blk := &thinkingBlockBuf{}
 		blk.thinking.WriteString(anEvent.ContentBlock.Thinking)
 		blk.signature.WriteString(anEvent.ContentBlock.Signature)
@@ -148,6 +143,9 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 	case "tool_use":
 		if anEvent.ContentBlock.ID == "" || anEvent.ContentBlock.Name == "" {
 			return nil
+		}
+		if s.toolBlocks == nil {
+			s.toolBlocks = make(map[int64]bool)
 		}
 		s.toolBlocks[anEvent.Index] = true
 		s.thoughts.Put(anEvent.ContentBlock.ID, s.pendingThoughts)
@@ -217,7 +215,7 @@ func (c *Client) GenerateStream(
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		state := newStreamState(&c.thoughts)
+		state := streamState{thoughts: &c.thoughts}
 		for stream.Next() {
 			if out := state.handleEvent(stream.Current()); out != nil && !emit(out) {
 				return nil

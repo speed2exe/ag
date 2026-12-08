@@ -34,7 +34,6 @@ type agent struct {
 type Clients struct {
 	agents        []*agent
 	httpTransport *http.Transport
-	toolsOnce     sync.Once
 	tools         []*tool.Tool
 	closeOnce     sync.Once
 }
@@ -99,6 +98,9 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 		if a != nil {
 			c.agents = append(c.agents, a)
 		}
+	}
+	if len(c.agents) > 0 {
+		c.tools = c.buildTools()
 	}
 	return c
 }

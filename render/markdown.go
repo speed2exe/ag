@@ -26,13 +26,6 @@ var (
 	glamourCache = make(map[int]*glamour.TermRenderer)
 )
 
-// renderCodeBlock syntax-highlights code as a fenced Markdown block in lang
-// wrapped to termWidth columns, with surrounding whitespace trimmed while
-// keeping ANSI escape codes intact.
-func renderCodeBlock(lang string, termWidth int, code string) (string, error) {
-	return renderMarkdown(termWidth, fencedCodeBlock(lang, code), true)
-}
-
 // renderText renders Markdown, JSON, YAML, or HTML text for an ANSI terminal
 // wrapped to termWidth columns.
 func renderText(termWidth int, s string) (string, error) {
@@ -112,21 +105,23 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 
 	// Trim trailing spaces from each line and drop empty boundary lines in one pass.
 	lines := strings.Split(rendered, "\n")
+	start, end := -1, 0
 	for i, line := range lines {
-		lines[i] = trimANSISpace(line, false, true)
-	}
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if trimLeft {
-		for len(lines) > 0 && lines[0] == "" {
-			lines = lines[1:]
-		}
-		if len(lines) > 0 {
-			lines[0] = trimANSISpace(lines[0], true, false)
+		lines[i] = trimANSISpace(line, trimLeft && start == -1, true)
+		if lines[i] != "" {
+			if start == -1 {
+				start = i
+			}
+			end = i + 1
 		}
 	}
-	return strings.Join(lines, "\n"), nil
+	if end == 0 {
+		return "", nil
+	}
+	if !trimLeft {
+		start = 0
+	}
+	return strings.Join(lines[start:end], "\n"), nil
 }
 
 // trimANSISpace trims whitespace from the requested sides of s while keeping

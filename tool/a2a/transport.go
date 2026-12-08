@@ -74,7 +74,7 @@ func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
 	if len(via) > 0 && via[0].URL != nil {
 		orig := via[0].URL
 		prev := via[len(via)-1].URL
-		if (strings.EqualFold(orig.Scheme, "https") || (prev != nil && strings.EqualFold(prev.Scheme, "https"))) && scheme != "https" {
+		if prev != nil && strings.EqualFold(prev.Scheme, "https") && scheme != "https" {
 			return fmt.Errorf("disallowed redirect scheme downgrade to %q", req.URL.Scheme)
 		}
 		if !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {
@@ -110,7 +110,7 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	if !isFileCard && baseHost == "" {
 		return fmt.Errorf("invalid configured agent URL %q", rawURL)
 	}
-	requireTLS := baseScheme == "https" || baseScheme == "grpcs"
+	requireTLS := baseScheme == "https"
 	valid := make([]*a2acore.AgentInterface, 0, len(card.SupportedInterfaces))
 	for _, iface := range card.SupportedInterfaces {
 		if iface == nil || iface.URL == "" {
@@ -176,11 +176,7 @@ func parseGRPCTarget(rawURL string) (string, credentials.TransportCredentials) {
 			return net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")), credentials.NewTLS(&tls.Config{})
 		}
 	}
-	host, _, err := net.SplitHostPort(rawURL)
-	if err != nil {
-		host = rawURL
-	}
-	if isLoopbackHost(host) {
+	if host, _, err := net.SplitHostPort(rawURL); err == nil && isLoopbackHost(host) {
 		return rawURL, insecure.NewCredentials()
 	}
 	return rawURL, credentials.NewTLS(&tls.Config{})

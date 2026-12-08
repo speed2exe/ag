@@ -102,23 +102,20 @@ func (ep *EventPrinter) finishFnArgs() {
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
 
-	if !ep.printer.IsTTY() || overflow {
-		ep.printer.Print(printer.Reset, "\n")
-		return
-	}
-
-	switch toolName {
-	case models.BashToolName:
-		if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok &&
-			ep.renderCodeArgs(models.BashToolName, rawArgs, input.Command,
-				printer.ColorBlue, "$ ", printer.Reset) {
-			return
-		}
-	case models.LuaToolName:
-		if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok &&
-			ep.renderCodeArgs(models.LuaToolName, rawArgs, input.Script,
-				printer.ColorPurple, "$ ", sanitizeTerminal(input.Name), printer.Reset, "\n") {
-			return
+	if ep.printer.IsTTY() && !overflow {
+		switch toolName {
+		case models.BashToolName:
+			if input, ok := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); ok &&
+				ep.renderCodeArgs(models.BashToolName, rawArgs, input.Command,
+					printer.ColorBlue, "$ ", printer.Reset) {
+				return
+			}
+		case models.LuaToolName:
+			if input, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); ok &&
+				ep.renderCodeArgs(models.LuaToolName, rawArgs, input.Script,
+					printer.ColorPurple, "$ ", sanitizeTerminal(input.Name), printer.Reset, "\n") {
+				return
+			}
 		}
 	}
 	ep.printer.Print(printer.Reset, "\n")
@@ -126,7 +123,7 @@ func (ep *EventPrinter) finishFnArgs() {
 
 func (ep *EventPrinter) renderCodeArgs(toolName, rawArgs, code string, header ...string) bool {
 	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
-	rendered, err := renderCodeBlock(toolName, termWidth-leftOffset, sanitizeTerminal(code))
+	rendered, err := renderMarkdown(termWidth-leftOffset, fencedCodeBlock(toolName, sanitizeTerminal(code)), true)
 	if err != nil {
 		log.Errorf("failed to render %s code block: %v", toolName, err)
 		return false

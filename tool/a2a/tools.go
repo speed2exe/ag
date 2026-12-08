@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"slices"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -71,15 +70,11 @@ type deleteOutput struct {
 }
 
 // Tools returns all A2A client protocol methods as tools when at least one agent is configured.
-// The tool definitions (and their JSON schemas) are constructed once and cached.
 func (c *Clients) Tools() []*tool.Tool {
-	if c == nil || len(c.agents) == 0 {
+	if c == nil {
 		return nil
 	}
-	c.toolsOnce.Do(func() {
-		c.tools = c.buildTools()
-	})
-	return slices.Clone(c.tools)
+	return c.tools
 }
 
 func (c *Clients) buildTools() []*tool.Tool {
