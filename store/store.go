@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ const (
 
 // Open opens (or creates) the SQLite database at dbPath, initializes the
 // schema, and returns a ready Store.
-func Open(dbPath string) (*Store, error) {
+func Open(dbPath string) (_ *Store, retErr error) {
 	dsn, absPath, err := buildDSN(dbPath)
 	if err != nil {
 		return nil, err
@@ -81,11 +82,8 @@ func Open(dbPath string) (*Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create sqlite database %q: %w", absPath, err)
 		}
-		if err := f.Close(); err != nil {
-			return nil, fmt.Errorf("failed to close sqlite database %q: %w", absPath, err)
-		}
-		if err := os.Chmod(absPath, 0o600); err != nil {
-			return nil, fmt.Errorf("failed to set permissions on %q: %w", absPath, err)
+		if err := errors.Join(f.Chmod(0o600), f.Close()); err != nil {
+			return nil, fmt.Errorf("failed to initialize sqlite database %q: %w", absPath, err)
 		}
 	}
 
@@ -93,19 +91,22 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database %q: %w", dbPath, err)
 	}
+	defer func() {
+		if retErr != nil {
+			_ = db.Close()
+		}
+	}()
 	// SQLite allows one writer at a time; keeping a single pooled connection
 	// prevents intra-process SQLITE_BUSY contention and keeps :memory: DBs alive.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
 	if _, err := db.Exec(schemaSQL); err != nil {
-		_ = db.Close()
 		return nil, fmt.Errorf("failed to initialize sqlite schema: %w", err)
 	}
 	if absPath != "" {
 		for _, path := range []string{absPath + "-wal", absPath + "-shm"} {
 			if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-				_ = db.Close()
 				return nil, fmt.Errorf("failed to set permissions on %q: %w", path, err)
 			}
 		}
@@ -190,22 +191,6 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 		return errEmptyContextID
 	}
 
-	encoded := make([]encodedMessage, len(messages))
-	for i, msg := range messages {
-		kind, err := messageKind(msg)
-		if err != nil {
-			return err
-		}
-		data, err := json.Marshal(msg, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
-		if err != nil {
-			return fmt.Errorf("failed to encode json: %w", err)
-		}
-		encoded[i] = encodedMessage{
-			kind:    kind,
-			payload: string(data),
-		}
-	}
-
 	return s.withTx(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(
 			`INSERT INTO contexts (id, created_at) VALUES (?, ?)`,
@@ -214,19 +199,19 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 			return fmt.Errorf("failed to insert context %q: %w", contextId, err)
 		}
 
-		if len(encoded) == 0 {
-			return nil
-		}
-		stmt, err := tx.Prepare(
-			`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES (?, ?, ?, ?)`,
-		)
-		if err != nil {
-			return fmt.Errorf("failed to prepare message insert: %w", err)
-		}
-		defer func() { _ = stmt.Close() }()
-
-		for i, m := range encoded {
-			if _, err := stmt.Exec(contextId, i, m.kind, m.payload); err != nil {
+		for i, msg := range messages {
+			kind, err := messageKind(msg)
+			if err != nil {
+				return err
+			}
+			data, err := json.Marshal(msg, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+			if err != nil {
+				return fmt.Errorf("failed to encode json: %w", err)
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES (?, ?, ?, ?)`,
+				contextId, i, kind, string(data),
+			); err != nil {
 				return fmt.Errorf("failed to insert message %d for context %q: %w", i, contextId, err)
 			}
 		}
@@ -358,11 +343,11 @@ func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 			SELECT json_extract(cm.payload, '$.Id')
 			FROM context_messages cm
 			JOIN reachable r ON cm.context_id = r.id
-			WHERE cm.kind = 'context' AND json_extract(cm.payload, '$.Id') IS NOT NULL
+			WHERE cm.kind = ? AND json_extract(cm.payload, '$.Id') IS NOT NULL
 		)
 		DELETE FROM contexts
 		WHERE created_at < ? AND id NOT IN (SELECT id FROM reachable)
-	`, cutoff, cutoff)
+	`, cutoff, kindContext, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("failed to remove old contexts: %w", err)
 	}
@@ -435,44 +420,36 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 	})
 }
 
+const kindContext = "context"
+
+var messageTypes = []struct {
+	kind string
+	typ  reflect.Type
+}{
+	{"summary", reflect.TypeFor[*models.Summary]()},
+	{kindContext, reflect.TypeFor[*models.ContextId]()},
+	{"user", reflect.TypeFor[*models.UserPrompt]()},
+	{"agent_reasoning", reflect.TypeFor[*models.AgentReasoning]()},
+	{"agent_response", reflect.TypeFor[*models.AgentResponse]()},
+	{"tools", reflect.TypeFor[*models.ToolCalls]()},
+	{"error", reflect.TypeFor[*models.OutputErr]()},
+}
+
 func messageKind(msg models.Message) (string, error) {
-	switch msg.(type) {
-	case *models.Summary:
-		return "summary", nil
-	case *models.ContextId:
-		return "context", nil
-	case *models.UserPrompt:
-		return "user", nil
-	case *models.AgentReasoning:
-		return "agent_reasoning", nil
-	case *models.AgentResponse:
-		return "agent_response", nil
-	case *models.ToolCalls:
-		return "tools", nil
-	case *models.OutputErr:
-		return "error", nil
-	default:
-		return "", fmt.Errorf("unsupported message type: %T", msg)
+	typ := reflect.TypeOf(msg)
+	for _, mt := range messageTypes {
+		if mt.typ == typ {
+			return mt.kind, nil
+		}
 	}
+	return "", fmt.Errorf("unsupported message type: %T", msg)
 }
 
 func newMessageForKind(kind string) (models.Message, error) {
-	switch kind {
-	case "summary":
-		return &models.Summary{}, nil
-	case "context":
-		return &models.ContextId{}, nil
-	case "user":
-		return &models.UserPrompt{}, nil
-	case "agent_reasoning":
-		return &models.AgentReasoning{}, nil
-	case "agent_response":
-		return &models.AgentResponse{}, nil
-	case "tools":
-		return &models.ToolCalls{}, nil
-	case "error":
-		return &models.OutputErr{}, nil
-	default:
-		return nil, fmt.Errorf("unsupported message kind: %q", kind)
+	for _, mt := range messageTypes {
+		if mt.kind == kind {
+			return reflect.New(mt.typ.Elem()).Interface().(models.Message), nil
+		}
 	}
+	return nil, fmt.Errorf("unsupported message kind: %q", kind)
 }

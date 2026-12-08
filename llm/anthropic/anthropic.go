@@ -78,11 +78,16 @@ type streamState struct {
 	stopReason      anthropic.StopReason
 	sawMessageStop  bool
 	activeBlock     int64
-	inThinking      bool
+	blockType       string
 	thinking        strings.Builder
 	signature       strings.Builder
-	inTool          bool
 	pendingThoughts []anthropic.ContentBlockParamUnion
+}
+
+func (s *streamState) resetBlock() {
+	s.blockType = ""
+	s.thinking.Reset()
+	s.signature.Reset()
 }
 
 func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) models.Event {
@@ -96,13 +101,10 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 		return s.handleBlockDelta(anEvent)
 	case "content_block_stop":
 		if anEvent.Index == s.activeBlock {
-			if s.inThinking && s.signature.Len() > 0 {
+			if s.blockType == "thinking" && s.signature.Len() > 0 {
 				s.pendingThoughts = append(s.pendingThoughts, anthropic.NewThinkingBlock(s.signature.String(), s.thinking.String()))
 			}
-			s.inThinking = false
-			s.thinking.Reset()
-			s.signature.Reset()
-			s.inTool = false
+			s.resetBlock()
 		}
 	case "message_delta":
 		u := anEvent.Usage
@@ -117,13 +119,10 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion) models.Event {
 	cb := anEvent.ContentBlock
 	s.activeBlock = anEvent.Index
-	s.inThinking = false
-	s.thinking.Reset()
-	s.signature.Reset()
-	s.inTool = false
+	s.resetBlock()
 	switch cb.Type {
 	case "thinking":
-		s.inThinking = true
+		s.blockType = "thinking"
 		s.thinking.WriteString(cb.Thinking)
 		s.signature.WriteString(cb.Signature)
 		if cb.Thinking != "" {
@@ -141,7 +140,7 @@ func (s *streamState) handleBlockStart(anEvent anthropic.MessageStreamEventUnion
 		if cb.ID == "" || cb.Name == "" {
 			return nil
 		}
-		s.inTool = true
+		s.blockType = "tool_use"
 		s.thoughts.Put(cb.ID, s.pendingThoughts)
 		s.pendingThoughts = nil
 		return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
@@ -154,14 +153,14 @@ func (s *streamState) handleBlockDelta(anEvent anthropic.MessageStreamEventUnion
 	sameBlock := anEvent.Index == s.activeBlock
 	switch delta.Type {
 	case "thinking_delta":
-		if sameBlock && s.inThinking {
+		if sameBlock && s.blockType == "thinking" {
 			s.thinking.WriteString(delta.Thinking)
 		}
 		if delta.Thinking != "" {
 			return &models.OutputReasoning{Reasoning: delta.Thinking}
 		}
 	case "signature_delta":
-		if sameBlock && s.inThinking {
+		if sameBlock && s.blockType == "thinking" {
 			s.signature.WriteString(delta.Signature)
 		}
 	case "text_delta":
@@ -169,7 +168,7 @@ func (s *streamState) handleBlockDelta(anEvent anthropic.MessageStreamEventUnion
 			return &models.OutputText{Text: delta.Text}
 		}
 	case "input_json_delta":
-		if sameBlock && s.inTool && delta.PartialJSON != "" {
+		if sameBlock && s.blockType == "tool_use" && delta.PartialJSON != "" {
 			return &models.OutputFnArgs{Args: delta.PartialJSON}
 		}
 	}

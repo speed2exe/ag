@@ -142,28 +142,23 @@ func synchronizedLogger(fn func(string)) func(string) {
 // NewAgent builds a core.Agent wired with built-in, MCP, A2A, and any extra
 // tools and instructions, with isolated recursive subagent delegation.
 func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
-	toolsByName := make(map[string]*tool.Tool)
-	addTools := func(tools []*tool.Tool) {
-		for _, t := range tools {
-			if t == nil {
-				continue
-			}
-			if _, exists := toolsByName[t.Name]; exists {
-				r.logf("warning: tool %s already exists, skipping\n", t.Name)
-				continue
-			}
-			toolsByName[t.Name] = t
+	allTools := slices.Concat(
+		[]*tool.Tool{builtin.Bash(), builtin.Lua(), builtin.Compact(core.RequestCompact)},
+		r.McpClients.Tools(),
+		r.A2aClients.Tools(),
+		opts.ExtraTools,
+	)
+	toolsByName := make(map[string]*tool.Tool, len(allTools))
+	for _, t := range allTools {
+		if t == nil {
+			continue
 		}
+		if _, exists := toolsByName[t.Name]; exists {
+			r.logf("warning: tool %s already exists, skipping\n", t.Name)
+			continue
+		}
+		toolsByName[t.Name] = t
 	}
-
-	addTools([]*tool.Tool{
-		builtin.Bash(),
-		builtin.Lua(),
-		builtin.Compact(core.RequestCompact),
-	})
-	addTools(r.McpClients.Tools())
-	addTools(r.A2aClients.Tools())
-	addTools(opts.ExtraTools)
 	if _, exists := toolsByName[models.AgentToolName]; exists {
 		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
 	}

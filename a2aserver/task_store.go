@@ -164,9 +164,8 @@ func (s *fileTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.
 	}, nil
 }
 
-type pageCursor struct {
-	updated time.Time
-	id      a2a.TaskID
+func compareTaskDesc(a, b *persistedTask) int {
+	return cmp.Or(b.LastUpdated.Compare(a.LastUpdated), cmp.Compare(b.Task.ID, a.Task.ID))
 }
 
 // List implements taskstore.Store.
@@ -183,7 +182,7 @@ func (s *fileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 	if pageSize < 1 || pageSize > maxListPageSize {
 		return nil, fmt.Errorf("page size must be between 1 and %d inclusive, got %d: %w", maxListPageSize, pageSize, a2a.ErrInvalidRequest)
 	}
-	var cursor *pageCursor
+	var cursor *persistedTask
 	if req.PageToken != "" {
 		cursor, err = decodePageToken(req.PageToken)
 		if err != nil {
@@ -193,15 +192,11 @@ func (s *fileTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a
 
 	filtered := s.filterTasks(userName, req)
 	totalSize := len(filtered)
-	slices.SortFunc(filtered, func(a, b *persistedTask) int {
-		return cmp.Or(b.LastUpdated.Compare(a.LastUpdated), cmp.Compare(b.Task.ID, a.Task.ID))
-	})
+	slices.SortFunc(filtered, compareTaskDesc)
 
 	page := filtered
 	if cursor != nil {
-		idx, found := slices.BinarySearchFunc(filtered, *cursor, func(rec *persistedTask, c pageCursor) int {
-			return cmp.Or(c.updated.Compare(rec.LastUpdated), cmp.Compare(c.id, rec.Task.ID))
-		})
+		idx, found := slices.BinarySearchFunc(filtered, cursor, compareTaskDesc)
 		if found {
 			idx++
 		}
@@ -282,7 +277,7 @@ func projectTaskPage(page []*persistedTask, req *a2a.ListTasksRequest) ([]*a2a.T
 	return result, nil
 }
 
-func decodePageToken(token string) (*pageCursor, error) {
+func decodePageToken(token string) (*persistedTask, error) {
 	decoded, err := base64.URLEncoding.DecodeString(token)
 	if err != nil {
 		return nil, a2a.ErrParseError
@@ -295,5 +290,5 @@ func decodePageToken(token string) (*pageCursor, error) {
 	if err != nil {
 		return nil, a2a.ErrParseError
 	}
-	return &pageCursor{updated: ts, id: a2a.TaskID(idPart)}, nil
+	return &persistedTask{Task: &a2a.Task{ID: a2a.TaskID(idPart)}, LastUpdated: ts}, nil
 }

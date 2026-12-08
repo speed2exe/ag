@@ -166,12 +166,12 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 		outputMediaType: jsonOutputMimeType,
 		yield:           func(a2a.Event, error) bool { return true },
 	}
-	lastErr, clientErr, stopped := consumeEventStream(t.Context(), cancelStream, events, sink, nil)
+	lastErr, stopped := consumeEventStream(t.Context(), cancelStream, events, sink, nil)
 	if stopped {
 		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
 	}
-	if !strings.Contains(lastErr, "exceeded maximum size") || clientErr != lastErr {
-		t.Fatalf("lastErr=%q clientErr=%q, want matching size-limit error", lastErr, clientErr)
+	if _, ok := errors.AsType[clientVisibleError](lastErr); !ok || !strings.Contains(lastErr.Error(), "exceeded maximum size") {
+		t.Fatalf("lastErr=%v, want clientVisibleError with size-limit message", lastErr)
 	}
 	if streamCtx.Err() == nil {
 		t.Fatalf("expected streamCtx to be cancelled on overflow")
@@ -186,9 +186,9 @@ func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
 	close(ch)
 
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
-	lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, nil)
-	if lastErr != "" || stopped {
-		t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
+	lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, nil)
+	if lastErr != nil || stopped {
+		t.Fatalf("lastErr=%v stopped=%v", lastErr, stopped)
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")

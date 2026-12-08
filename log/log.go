@@ -25,7 +25,13 @@ func Init(path string) error {
 	defer mu.Unlock()
 
 	if path == "" {
-		return closeLocked()
+		logger = nil
+		if logFile == nil {
+			return nil
+		}
+		err := logFile.Close()
+		logFile = nil
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("failed to create log directory: %w", err)
@@ -44,21 +50,7 @@ func Init(path string) error {
 }
 
 // Close disables logging and closes the underlying log file, if open.
-func Close() error {
-	mu.Lock()
-	defer mu.Unlock()
-	return closeLocked()
-}
-
-func closeLocked() error {
-	logger = nil
-	if logFile == nil {
-		return nil
-	}
-	err := logFile.Close()
-	logFile = nil
-	return err
-}
+func Close() error { return Init("") }
 
 func logf(prefix, format string, v ...any) {
 	mu.RLock()

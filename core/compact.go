@@ -20,20 +20,24 @@ type compactRequest struct {
 // RequestCompact schedules conversation compaction for the active Agent.Run
 // loop bound to ctx. It returns false if ctx is not associated with an active loop.
 func RequestCompact(ctx context.Context, instructions string) bool {
-	r, _ := ctx.Value(turnKey{}).(*turnRunner)
+	r := turnFromContext(ctx)
 	if r == nil {
 		return false
 	}
-	r.compactReq.mu.Lock()
-	defer r.compactReq.mu.Unlock()
-	r.compactReq.requested = true
-	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
-		if r.compactReq.instructions != "" {
-			r.compactReq.instructions += "\n"
-		}
-		r.compactReq.instructions += trimmed
-	}
+	r.compactReq.add(instructions)
 	return true
+}
+
+func (r *compactRequest) add(instructions string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requested = true
+	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
+		if r.instructions != "" {
+			r.instructions += "\n"
+		}
+		r.instructions += trimmed
+	}
 }
 
 func (r *compactRequest) take() (bool, string) {
@@ -102,19 +106,38 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 // compact tool or when completed loop steps reach nextAutoCompactStep.
 // Returns false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
-	var (
-		next   []models.Message
-		err    error
-		action string
-	)
-	if requested, compactInstructions := r.compactReq.take(); requested {
-		action = "compact"
-		next, err = r.compactMessages(ctx, compactInstructions)
-	} else if r.nextAutoCompactStep > 0 && r.step >= r.nextAutoCompactStep {
-		action = "summarize"
-		next, err = r.summarizeMessagesAfterUserPrompt(ctx)
-	} else {
+	requested, compactInstructions := r.compactReq.take()
+	if !requested && (r.nextAutoCompactStep <= 0 || r.step < r.nextAutoCompactStep) {
 		return true
+	}
+
+	lastUserIdx := lastMessageIndex(r.messages, func(msg models.Message) bool {
+		_, ok := msg.(*models.UserPrompt)
+		return ok
+	})
+
+	var (
+		action  string
+		summary *models.Summary
+		err     error
+	)
+	if requested {
+		action = "compact"
+		prompt := promptCompact
+		if compactInstructions != "" {
+			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
+		}
+		summary, err = r.summarizeMessagesWithPrompt(ctx, prompt, "compacting", "Compacting conversation messages...")
+	} else {
+		action = "summarize"
+		if lastUserIdx == -1 {
+			err = errors.New("no user prompt found in messages")
+		} else {
+			summary, err = r.summarizeMessagesWithPrompt(ctx,
+				promptAfterLastUserPrompt,
+				"summarizing",
+				"Summarizing messages after last user prompt to reduce context length...")
+		}
 	}
 
 	if err != nil {
@@ -130,45 +153,17 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 		return true
 	}
 
-	r.messages = next
+	if !requested {
+		r.messages = append(slices.Clip(r.messages[:lastUserIdx+1]), summary)
+	} else if lastUserIdx != -1 {
+		r.messages = []models.Message{r.messages[lastUserIdx], summary}
+	} else {
+		r.messages = []models.Message{summary}
+	}
 	r.recorded = slices.Clone(r.messages)
 	r.step = 0
 	r.nextAutoCompactStep = r.agent.MaxStepsAfterUserPrompt
 	return r.emit(ctx, &models.Spin{})
-}
-
-func (r *turnRunner) summarizeMessagesAfterUserPrompt(ctx context.Context) ([]models.Message, error) {
-	idx := lastMessageIndex(r.messages, func(msg models.Message) bool { _, ok := msg.(*models.UserPrompt); return ok })
-	if idx == -1 {
-		return nil, errors.New("no user prompt found in messages")
-	}
-	summary, err := r.summarizeMessagesWithPrompt(ctx,
-		promptAfterLastUserPrompt,
-		"summarizing",
-		"Summarizing messages after last user prompt to reduce context length...")
-	if err != nil {
-		return nil, err
-	}
-	return append(slices.Clip(r.messages[:idx+1]), summary), nil
-}
-
-func (r *turnRunner) compactMessages(ctx context.Context, compactInstructions string) ([]models.Message, error) {
-	prompt := promptCompact
-	if compactInstructions != "" {
-		prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
-	}
-	summary, err := r.summarizeMessagesWithPrompt(ctx,
-		prompt,
-		"compacting",
-		"Compacting conversation messages...")
-	if err != nil {
-		return nil, err
-	}
-	// Preserve the latest user prompt (if present) followed by the compacted summary.
-	if idx := lastMessageIndex(r.messages, func(msg models.Message) bool { _, ok := msg.(*models.UserPrompt); return ok }); idx != -1 {
-		return []models.Message{r.messages[idx], summary}, nil
-	}
-	return []models.Message{summary}, nil
 }
 
 func isUserTurn(msg models.Message) bool {

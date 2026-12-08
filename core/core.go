@@ -48,21 +48,23 @@ func newContextID() string {
 
 type turnKey struct{}
 
-// AllowTurnContext authorizes contextId for continuation within the active
-// Agent.Run turn bound to ctx (for example, after a subagent persists a new
-// context). It is a no-op if ctx is not associated with an active turn.
-func AllowTurnContext(ctx context.Context, contextId string) {
-	if r, _ := ctx.Value(turnKey{}).(*turnRunner); r != nil && contextId != "" {
+func turnFromContext(ctx context.Context) *turnRunner {
+	r, _ := ctx.Value(turnKey{}).(*turnRunner)
+	return r
+}
+
+func allowTurnContext(ctx context.Context, contextId string) {
+	if r := turnFromContext(ctx); r != nil && contextId != "" {
 		r.ctxScope.Store(contextId, struct{}{})
 	}
 }
 
 // IsTurnContextAllowed reports whether contextId is authorized within the
 // active Agent.Run turn bound to ctx (its loaded prior context, subagent
-// contexts referenced in its loaded history, or contexts added via
-// AllowTurnContext).
+// contexts referenced in its loaded history, or subagent contexts persisted
+// during the turn).
 func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
-	r, _ := ctx.Value(turnKey{}).(*turnRunner)
+	r := turnFromContext(ctx)
 	if r == nil || contextId == "" {
 		return false
 	}
@@ -192,7 +194,7 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan mo
 			defer func() {
 				if runner.saveHistory(ctx, newCtxId) {
 					saved.Store(true)
-					AllowTurnContext(ctx, newCtxId)
+					allowTurnContext(ctx, newCtxId)
 				}
 			}()
 		}

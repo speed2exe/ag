@@ -9,7 +9,9 @@ package setting
 
 import (
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +36,18 @@ const (
 	LlmProviderOpenAI    LlmProvider = "openai"
 	LlmProviderGemini    LlmProvider = "gemini"
 )
+
+func (p *LlmProvider) String() string { return string(*p) }
+
+func (p *LlmProvider) Set(v string) error {
+	switch lp := LlmProvider(v); lp {
+	case LlmProviderAnthropic, LlmProviderOpenAI, LlmProviderGemini:
+		*p = lp
+		return nil
+	default:
+		return fmt.Errorf("unsupported llm provider: %s", v)
+	}
+}
 
 // Settings holds the resolved runtime configuration for ag.
 type Settings struct {
@@ -144,9 +158,11 @@ func InitA2AServer() (*Settings, error) {
 
 func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
-	if err := p.parse(m, os.Args[1:], os.LookupEnv); err != nil {
-		if errors.Is(err, errHelp) {
-			printHelp(os.Stdout, os.Args[0], p.flagDefsForMode(m), m)
+	if err := p.parse(m, os.Args[0], os.Args[1:], os.LookupEnv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs := p.flagSet(os.Args[0], m)
+			fs.SetOutput(os.Stdout)
+			fs.Usage()
 			os.Exit(0)
 		}
 		return nil, err
@@ -154,47 +170,59 @@ func initWithMode(m mode) (*Settings, error) {
 	return &p, nil
 }
 
-func (p *Settings) parse(m mode, argv []string, lookupEnv func(string) (string, bool)) error {
-	defs := p.flagDefsForMode(m)
-	cliArgs, err := parseCliArgs(argv, defs)
-	if err != nil {
+func (p *Settings) parse(m mode, progName string, argv []string, lookupEnv func(string) (string, bool)) error {
+	fs := p.flagSet(progName, m)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(argv); err != nil {
 		return fmt.Errorf("error parsing command-line arguments: %w", err)
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument: %s", fs.Arg(0))
+	}
 
-	for _, f := range defs {
-		applied := false
-		envName := f.envName()
-		cliValues, hasCLI := cliArgs[f.name]
-		if !hasCLI || f.additive {
+	cliSet := map[flag.Value]bool{}
+	fs.Visit(func(f *flag.Flag) { cliSet[f.Value] = true })
+
+	var envErr error
+	fs.VisitAll(func(f *flag.Flag) {
+		if envErr != nil || len(f.Name) == 1 {
+			return
+		}
+		envName := "AG_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
+		if cv, ok := f.Value.(*csvValue); ok && !cv.replace {
 			if value, ok := lookupEnv(envName); ok {
-				if err := f.apply(value); err != nil {
-					return fmt.Errorf("error parsing environment variable %s: %w", envName, err)
-				}
-				applied = true
+				*cv.dst = append(parseCSV(value), *cv.dst...)
+			}
+			return
+		}
+		if cliSet[f.Value] {
+			return
+		}
+		if value, ok := lookupEnv(envName); ok {
+			if err := f.Value.Set(value); err != nil {
+				envErr = fmt.Errorf("error parsing environment variable %s: %w", envName, err)
 			}
 		}
-		if hasCLI {
-			if err := f.apply(cliValues...); err != nil {
-				return fmt.Errorf("error parsing command-line argument --%s: %w", f.name, err)
-			}
-			applied = true
-		}
-		if f.required && !applied {
-			return fmt.Errorf("missing required setting: --%s or environment variable %s", f.name, envName)
-		}
+	})
+	if envErr != nil {
+		return envErr
+	}
+
+	if p.LlmProvider == "" {
+		return errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
 	switch m {
 	case modeCLI:
 		if p.SessionKey != "" && p.ContextId != "" {
-			return fmt.Errorf("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+			return errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 		}
 		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
-			return fmt.Errorf("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
+			return errors.New("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
 		}
 	case modeA2AServer:
 		if strings.TrimSpace(p.A2aServerDataDir) == "" {
-			return fmt.Errorf("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
+			return errors.New("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
 		}
 	}
 

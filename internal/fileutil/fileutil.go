@@ -53,14 +53,11 @@ func WriteAtomic(path string, data []byte) (retErr error) {
 // path. Missing or empty files return an empty non-nil map with no error.
 func LoadStringMap(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string]string{}, nil
-		}
-		return nil, err
-	}
-	if len(data) == 0 {
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(data) == 0) {
 		return map[string]string{}, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	var m map[string]string
 	if err := json.Unmarshal(data, &m); err != nil {

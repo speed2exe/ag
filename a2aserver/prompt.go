@@ -102,11 +102,8 @@ func negotiateOutputMode(supported, accepted []string) (string, error) {
 			return "", fmt.Errorf("invalid accepted output mode %q: %w", raw, a2a.ErrInvalidParams)
 		}
 		if matched == "" {
-			for _, sup := range supported {
-				if mediaTypeMatches(want, sup) {
-					matched = sup
-					break
-				}
+			if idx := slices.IndexFunc(supported, func(sup string) bool { return mediaTypeMatches(want, sup) }); idx >= 0 {
+				matched = supported[idx]
 			}
 		}
 	}
@@ -215,29 +212,27 @@ func isTextualMediaType(mediaType string) bool {
 	if err != nil {
 		return false
 	}
-	if strings.HasPrefix(mt, "text/") {
-		return true
-	}
 	switch mt {
 	case "application/json", "application/xml", "application/yaml", "application/x-yaml", "application/javascript":
 		return true
+	default:
+		return strings.HasPrefix(mt, "text/")
 	}
-	return false
 }
 
 func formatRelatedTasks(tasks []*a2a.Task) string {
 	var sb strings.Builder
-	sb.WriteString("[Referenced Tasks]")
-	wrote := false
 	for _, t := range tasks {
 		if t == nil {
 			continue
+		}
+		if sb.Len() == 0 {
+			sb.WriteString("[Referenced Tasks]")
 		}
 		if sb.Len() >= maxRelatedTasksBytes {
 			sb.WriteString("\n... (referenced tasks truncated)")
 			break
 		}
-		wrote = true
 		fmt.Fprintf(&sb, "\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State)
 		if t.Status.Message != nil {
 			if txt, err := formatMessageParts(t.Status.Message.Parts); err == nil && txt != "" {
@@ -256,9 +251,6 @@ func formatRelatedTasks(tasks []*a2a.Task) string {
 				writeCapped(&sb, fmt.Sprintf("\n  Artifact %s (%s): %s", art.ID, art.Name, txt), maxRelatedTasksBytes)
 			}
 		}
-	}
-	if !wrote {
-		return ""
 	}
 	return sb.String()
 }

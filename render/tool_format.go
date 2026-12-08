@@ -122,12 +122,13 @@ func (ep *EventPrinter) finishFnArgs() {
 }
 
 func (ep *EventPrinter) renderCodeArgs(toolName, rawArgs, code string, header ...string) bool {
-	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
-	rendered, err := renderMarkdown(termWidth-leftOffset, fencedCodeBlock(toolName, sanitizeTerminal(code)), true)
-	if err != nil {
-		log.Errorf("failed to render %s code block: %v", toolName, err)
-		return false
-	}
-	ep.replaceOutput(sanitizeTerminal(rawArgs), termWidth, leftOffset, badgeWidth+leftOffset+len(toolName), rendered, header...)
-	return true
+	return ep.rewriteTTY(
+		sanitizeTerminal(rawArgs),
+		badgeWidth+ep.printer.IndentWidth()+len(toolName),
+		func(w int) (string, error) {
+			return renderMarkdown(w, fencedCodeBlock(toolName, sanitizeTerminal(code)), true)
+		},
+		toolName+" code block",
+		header...,
+	)
 }

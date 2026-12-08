@@ -42,10 +42,10 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		SubagentObserver: subObs.Observe,
 	})
 	runner := &cliRunner{
-		printer: p,
 		subObs:  subObs,
 		runtime: rt,
 		agent:   agent,
+		ctxId:   resolveInitialContextId(settings),
 	}
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		runner.runInteractive(ctx)
@@ -54,8 +54,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		if err != nil {
 			return fmt.Errorf("error reading user input from stdin: %w", err)
 		}
-		ctxId := resolveInitialContextId(settings)
-		persistSessionIfEnabled(settings, runner.processPrompt(ctx, ctxId, string(input), false))
+		runner.processPrompt(ctx, string(input), false)
 	}
 	return nil
 }

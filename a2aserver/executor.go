@@ -1,7 +1,6 @@
 package a2aserver
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/tool"
 )
 
 const (
@@ -35,6 +35,8 @@ const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent
 - If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + requestInputToolName + ` tool with the exact question, then end your turn without calling further tools so the task transitions to input-required state and the caller can reply on the same task.`
 
 var errServerShuttingDown = errors.New("server shutting down")
+
+type clientVisibleError struct{ error }
 
 type activeRun struct {
 	cancel context.CancelCauseFunc
@@ -172,19 +174,27 @@ func (e *agentExecutor) executeTurn(
 		yield:           emit,
 	}
 
-	lastErr, clientErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, &inputReq)
+	runErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, &inputReq)
 	if runCtx.Err() != nil || stopped {
 		return
 	}
 
-	if lastErr != "" {
-		log.Errorf("a2aserver: task %s execution failed: %s", execCtx.TaskID, lastErr)
-		if !sink.finish(true) {
+	complete := func(flushFailed, flushOnlyIfStarted bool, ev a2a.Event) {
+		if (!flushOnlyIfStarted || sink.artifactID != "") && !sink.finish(flushFailed) {
 			return
 		}
-		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(cmp.Or(clientErr, genericFailureMessage)))
 		finished = true
-		emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg), nil)
+		emit(ev, nil)
+	}
+
+	if runErr != nil {
+		log.Errorf("a2aserver: task %s execution failed: %v", execCtx.TaskID, runErr)
+		clientMsg := genericFailureMessage
+		if _, ok := errors.AsType[clientVisibleError](runErr); ok {
+			clientMsg = runErr.Error()
+		}
+		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
+		complete(true, false, a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
 		return
 	}
 
@@ -201,19 +211,10 @@ func (e *agentExecutor) executeTurn(
 		// Avoid duplicating the clarification question as a separate "response"
 		// artifact if nothing has been streamed out yet; if an artifact was
 		// already started, finalize it cleanly with LastChunk=true.
-		if sink.artifactID != "" && !sink.finish(false) {
-			return
-		}
-		finished = true
-		emit(buildInputRequiredEvent(execCtx, outputMediaType, req), nil)
+		complete(false, true, buildInputRequiredEvent(execCtx, outputMediaType, req))
 		return
 	}
-
-	if !sink.finish(false) {
-		return
-	}
-	finished = true
-	emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+	complete(false, false, a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
 }
 
 func consumeEventStream(
@@ -222,7 +223,7 @@ func consumeEventStream(
 	eventStream <-chan models.Event,
 	sink *artifactSink,
 	inputReq *atomic.Pointer[requestInputInput],
-) (lastErr, clientErr string, stopped bool) {
+) (lastErr error, stopped bool) {
 	defer func() {
 		cancelStream()
 		// Drain synchronously so core.Agent.Run finishes persisting and
@@ -239,20 +240,20 @@ func consumeEventStream(
 	for {
 		select {
 		case <-runCtx.Done():
-			return "", "", true
+			return nil, true
 		case rawEv, ok := <-eventStream:
 			if !ok {
-				return lastErr, "", false
+				return lastErr, false
 			}
 			if runCtx.Err() != nil {
-				return "", "", true
+				return nil, true
 			}
 			switch ev := rawEv.(type) {
 			case *models.Log:
 				if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
 					inSummary = ev.Kind == models.LogSummaryStart
 					if !emitHeartbeat() {
-						return "", "", true
+						return nil, true
 					}
 				}
 			case *models.OutputText:
@@ -263,9 +264,9 @@ func consumeEventStream(
 					continue
 				}
 				if ok, err := sink.writeText(ev.Text); err != nil {
-					return err.Error(), err.Error(), false
+					return clientVisibleError{err}, false
 				} else if !ok {
-					return "", "", true
+					return nil, true
 				}
 			case *models.ToolCalls:
 				inSummary = false
@@ -273,10 +274,10 @@ func consumeEventStream(
 				// Emit a lightweight working heartbeat (nil message avoids polluting
 				// task.History) to keep long tool loops alive under inactivity timeouts.
 				if !emitHeartbeat() {
-					return "", "", true
+					return nil, true
 				}
 			case *models.OutputErr:
-				lastErr = ev.Err
+				lastErr = errors.New(ev.Err)
 			}
 		}
 	}
@@ -489,4 +490,71 @@ func (k *keyedLock) release(key string, entry *lockEntry) {
 		delete(k.entries, key)
 	}
 	k.mu.Unlock()
+}
+
+const requestInputToolName = "a2a_request_input"
+
+type requestInputInput struct {
+	Prompt   string         `json:"prompt" jsonschema:"Clear question or instructions describing the additional input needed from the caller."`
+	Metadata map[string]any `json:"metadata,omitempty" jsonschema:"Optional structured metadata to include with the input-required status update."`
+}
+
+type requestInputOutput struct {
+	Requested bool   `json:"requested"`
+	Message   string `json:"message"`
+}
+
+type inputRequestKey struct{}
+
+// requestInputTool returns the built-in A2A server tool that lets the agent
+// explicitly transition the active A2A task into TASK_STATE_INPUT_REQUIRED
+// when additional user input or clarification is needed to continue.
+func requestInputTool() *tool.Tool {
+	return tool.NewJSONTool(
+		requestInputToolName,
+		"Request follow-up input from the A2A client and pause the current task in TASK_STATE_INPUT_REQUIRED state. "+
+			"Use this when you cannot complete the request without clarification, confirmation, or missing information from the caller. "+
+			"After calling this tool, stop calling additional tools and present the question clearly.",
+		func(ctx context.Context, in *requestInputInput) (*requestInputOutput, error) {
+			prompt := strings.TrimSpace(in.Prompt)
+			if prompt == "" {
+				return nil, errors.New("prompt is required")
+			}
+			req, _ := ctx.Value(inputRequestKey{}).(*atomic.Pointer[requestInputInput])
+			if req == nil {
+				return &requestInputOutput{
+					Requested: false,
+					Message:   "not running inside an A2A task execution",
+				}, nil
+			}
+			req.Store(&requestInputInput{Prompt: prompt, Metadata: in.Metadata})
+			return &requestInputOutput{
+				Requested: true,
+				Message:   "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
+			}, nil
+		},
+	)
+}
+
+func buildInputRequiredEvent(
+	execCtx *a2asrv.ExecutorContext,
+	outputMediaType string,
+	req *requestInputInput,
+) *a2a.TaskStatusUpdateEvent {
+	var content a2a.PartContent = a2a.Text(req.Prompt)
+	if outputMediaType == jsonOutputMimeType {
+		payload := map[string]any{"prompt": req.Prompt}
+		if len(req.Metadata) > 0 {
+			payload["metadata"] = maps.Clone(req.Metadata)
+		}
+		content = a2a.Data{Value: payload}
+	}
+	statusPart := &a2a.Part{Content: content, MediaType: outputMediaType}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, statusPart)
+	statusEv := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, msg)
+	if len(req.Metadata) > 0 {
+		msg.Metadata = maps.Clone(req.Metadata)
+		statusEv.Metadata = maps.Clone(req.Metadata)
+	}
+	return statusEv
 }

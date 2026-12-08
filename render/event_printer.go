@@ -205,15 +205,12 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 		}
 	case outputText:
 		text, overflow := ep.rewriteBuf.take()
-		if ep.printer.IsTTY() && !overflow {
-			termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
-			if rendered, err := renderText(termWidth-leftOffset, text); err == nil {
-				ep.replaceOutput(text, termWidth, leftOffset, badgeWidth+leftOffset,
-					rendered, printer.BgWhite, " ", printer.Reset, " ")
-				return
-			} else {
-				log.Errorf("failed to render markdown: %v", err)
-			}
+		if ep.printer.IsTTY() && !overflow && ep.rewriteTTY(
+			text, badgeWidth+ep.printer.IndentWidth(),
+			func(w int) (string, error) { return renderText(w, text) },
+			"markdown", printer.BgWhite, " ", printer.Reset, " ",
+		) {
+			return
 		}
 		ep.printer.Print("\n")
 	case outputFnArgs:
@@ -223,13 +220,26 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 	}
 }
 
-func (ep *EventPrinter) replaceOutput(rawText string, termWidth, leftOffset, initialCol int, rendered string, prefix ...string) {
+func (ep *EventPrinter) rewriteTTY(
+	rawText string,
+	initialCol int,
+	renderFn func(width int) (string, error),
+	errLabel string,
+	prefix ...string,
+) bool {
+	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
+	rendered, err := renderFn(termWidth - leftOffset)
+	if err != nil {
+		log.Errorf("failed to render %s: %v", errLabel, err)
+		return false
+	}
 	lines := countTextLines(rawText, termWidth, leftOffset, initialCol)
 	args := make([]string, 0, len(prefix)+4)
 	args = append(args, strings.Repeat(printer.ClearLine+printer.Up1Line, lines)+printer.ClearLine+"\r")
 	args = append(args, prefix...)
 	args = append(args, rendered, printer.Reset, "\n")
 	ep.printer.Print(args...)
+	return true
 }
 
 func countTextLines(text string, termWidth, leftOffset, initialCol int) int {

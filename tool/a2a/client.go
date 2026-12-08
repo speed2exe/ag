@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,8 +56,17 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	const a2aDiscoveryTimeout = 30 * time.Second
 	httpClient := newHTTPClient()
 	resolver := &agentcard.Resolver{
-		Client:     httpClient,
-		CardParser: parseAgentCard,
+		Client: httpClient,
+		CardParser: func(body []byte) (*a2acore.AgentCard, error) {
+			card, err := a2acompat.ParseAgentCard(body)
+			if err != nil {
+				return nil, err
+			}
+			if len(card.SupportedInterfaces) == 0 {
+				return nil, errors.New("agent card has no supported interfaces")
+			}
+			return card, nil
+		},
 	}
 	factory := newClientFactory(httpClient)
 
@@ -140,17 +150,17 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 
 	trimmed := strings.TrimSpace(target)
 	key := strings.TrimRight(trimmed, "/")
-	for _, a := range c.agents {
-		if strings.TrimRight(a.URL, "/") == key {
-			return a.client, nil
-		}
+	if idx := slices.IndexFunc(c.agents, func(a *agent) bool {
+		return strings.TrimRight(a.URL, "/") == key
+	}); idx >= 0 {
+		return c.agents[idx].client, nil
 	}
-	for _, a := range c.agents {
-		for _, iface := range a.Card.SupportedInterfaces {
-			if iface != nil && iface.URL != "" && strings.TrimRight(iface.URL, "/") == key {
-				return a.client, nil
-			}
-		}
+	if idx := slices.IndexFunc(c.agents, func(a *agent) bool {
+		return slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+			return iface != nil && iface.URL != "" && strings.TrimRight(iface.URL, "/") == key
+		})
+	}); idx >= 0 {
+		return c.agents[idx].client, nil
 	}
 	var matched *agent
 	for _, a := range c.agents {
@@ -178,19 +188,6 @@ func (c *Clients) summary() string {
 		}
 	}
 	return strings.Join(parts, ", ")
-}
-
-// parseAgentCard parses both A2A v1.0 and v0.3 agent cards and requires at
-// least one supported interface.
-func parseAgentCard(body []byte) (*a2acore.AgentCard, error) {
-	card, err := a2acompat.ParseAgentCard(body)
-	if err != nil {
-		return nil, err
-	}
-	if len(card.SupportedInterfaces) == 0 {
-		return nil, errors.New("agent card has no supported interfaces")
-	}
-	return card, nil
 }
 
 func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL string) (*a2acore.AgentCard, error) {

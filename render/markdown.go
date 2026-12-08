@@ -7,11 +7,12 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
-	xansi "github.com/charmbracelet/x/ansi"
 )
 
 var (
@@ -50,24 +51,30 @@ func fencedCodeBlock(lang, body string) string {
 	return fence + lang + "\n" + body + "\n" + fence
 }
 
-func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	termWidth = max(0, termWidth)
+func renderGlamour(termWidth int, s string) (string, error) {
 	rendererMu.Lock()
+	defer rendererMu.Unlock()
 	if cachedRenderer == nil || cachedWidth != termWidth {
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStyles(glamourStyle()),
 			glamour.WithWordWrap(termWidth),
 		)
 		if err != nil {
-			rendererMu.Unlock()
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
 		cachedWidth, cachedRenderer = termWidth, r
 	}
 	rendered, err := cachedRenderer.Render(s)
-	rendererMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
+	}
+	return rendered, nil
+}
+
+func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
+	rendered, err := renderGlamour(max(0, termWidth), s)
+	if err != nil {
+		return "", err
 	}
 	rendered = sanitizeRenderedANSI(rendered)
 
@@ -95,33 +102,36 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 // trimANSISpace trims trailing (and optionally leading) whitespace from s while
 // keeping surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, trimLeft bool) string {
+	if !strings.Contains(s, "\x1b") {
+		if trimLeft {
+			return strings.TrimSpace(s)
+		}
+		return strings.TrimRightFunc(s, unicode.IsSpace)
+	}
 	var leadingANSI, trailingANSI strings.Builder
 	firstStart, lastEnd := -1, -1
-	offset := 0
-	for state, rest := xansi.NormalState, s; len(rest) > 0; {
-		seq, _, size, nextState := xansi.DecodeSequence(rest, state, nil)
-		if size <= 0 {
-			size = 1
-			seq = rest[:1]
-		}
-		if seq[0] == '\x1b' {
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			end, _ := scanCSI(s, i+2)
 			if firstStart == -1 {
 				if trimLeft {
-					leadingANSI.WriteString(seq)
+					leadingANSI.WriteString(s[i:end])
 				}
 			} else {
-				trailingANSI.WriteString(seq)
+				trailingANSI.WriteString(s[i:end])
 			}
-		} else if strings.TrimSpace(seq) != "" {
+			i = end
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
 			if firstStart == -1 {
-				firstStart = offset
+				firstStart = i
 			}
-			lastEnd = offset + size
+			lastEnd = i + size
 			trailingANSI.Reset()
 		}
-		state = nextState
-		offset += size
-		rest = rest[size:]
+		i += size
 	}
 	if firstStart == -1 {
 		return ""

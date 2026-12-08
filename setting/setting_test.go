@@ -2,6 +2,7 @@ package setting
 
 import (
 	"errors"
+	"flag"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ func parseConfig(
 	lookupEnv func(string) (string, bool),
 ) (*Settings, error) {
 	p := defaultSettings()
-	if err := p.parse(m, argv, lookupEnv); err != nil {
+	if err := p.parse(m, "ag", argv, lookupEnv); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -52,11 +53,11 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 }
 
 func TestParseConfigHelpAndDashValue(t *testing.T) {
-	if _, err := parseConfig(modeCLI, []string{"-h"}, emptyEnv); !errors.Is(err, errHelp) {
-		t.Fatalf("expected errHelp for -h, got %v", err)
+	if _, err := parseConfig(modeCLI, []string{"-h"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for -h, got %v", err)
 	}
-	if _, err := parseConfig(modeCLI, []string{"--help"}, emptyEnv); !errors.Is(err, errHelp) {
-		t.Fatalf("expected errHelp for --help, got %v", err)
+	if _, err := parseConfig(modeCLI, []string{"--help"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for --help, got %v", err)
 	}
 
 	s, err := parseConfig(modeA2AServer, []string{
@@ -86,6 +87,7 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 		"AG_LLM_PROVIDER": "",
 		"AG_CONTEXT_TTL":  "not-a-duration",
 		"AG_SKILL_PATHS":  "env1,env2",
+		"AG_SESSION_KEY":  "env-session",
 	}
 	lookup := func(k string) (string, bool) {
 		v, ok := env[k]
@@ -95,6 +97,7 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 		"--llm-provider=openai",
 		"--context-ttl=1h",
 		"--skill-paths=cli1",
+		"-s", "cli-session",
 	}, lookup)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -104,6 +107,34 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 	}
 	if !slices.Equal(s.SkillPaths, []string{"env1", "env2", "cli1"}) {
 		t.Fatalf("SkillPaths = %v, want [env1 env2 cli1]", s.SkillPaths)
+	}
+	if s.SessionKey != "cli-session" {
+		t.Fatalf("SessionKey = %q, want cli-session", s.SessionKey)
+	}
+}
+
+func TestParseConfigReplaceSliceModes(t *testing.T) {
+	s, err := parseConfig(modeA2AServer, []string{
+		"--llm-provider=anthropic",
+		"--a2a-input-modes=text/plain,text/markdown",
+		"--a2a-input-modes=application/json",
+	}, func(k string) (string, bool) {
+		if k == "AG_A2A_INPUT_MODES" {
+			return "ignored/type", true
+		}
+		if k == "AG_A2A_OUTPUT_MODES" {
+			return "text/plain", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !slices.Equal(s.A2aServerInputModes, []string{"text/plain", "text/markdown", "application/json"}) {
+		t.Fatalf("A2aServerInputModes = %v", s.A2aServerInputModes)
+	}
+	if !slices.Equal(s.A2aServerOutputModes, []string{"text/plain"}) {
+		t.Fatalf("A2aServerOutputModes = %v", s.A2aServerOutputModes)
 	}
 }
 
@@ -157,7 +188,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 	// Simulate home directory unavailable (default SessionPath == "") with --session-key.
 	p := defaultSettings()
 	p.SessionPath = ""
-	if err := p.parse(modeCLI, []string{
+	if err := p.parse(modeCLI, "ag", []string{
 		"--llm-provider=openai",
 		"--session-key=my-session",
 	}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--session-path") {
@@ -167,7 +198,7 @@ func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
 	// Without --session-key, empty SessionPath is allowed.
 	p2 := defaultSettings()
 	p2.SessionPath = ""
-	if err := p2.parse(modeCLI, []string{
+	if err := p2.parse(modeCLI, "ag", []string{
 		"--llm-provider=openai",
 	}, emptyEnv); err != nil {
 		t.Fatalf("expected empty SessionPath without --session-key to succeed, got %v", err)
@@ -187,32 +218,15 @@ func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
 	// Simulate home directory unavailable (default A2aServerDataDir == "").
 	p := defaultSettings()
 	p.A2aServerDataDir = ""
-	if err := p.parse(modeA2AServer, []string{
+	if err := p.parse(modeA2AServer, "ag", []string{
 		"--llm-provider=anthropic",
 	}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
 		t.Fatalf("missing default A2aServerDataDir: got err=%v, want error mentioning --a2a-data-dir", err)
 	}
 }
 
-func TestParseConfigHelpFlag(t *testing.T) {
-	for _, args := range [][]string{
-		{"--help=false", "--llm-provider=anthropic"},
-		{"--help", "false", "--llm-provider=anthropic"},
-		{"-h", "false", "--llm-provider=anthropic"},
-	} {
-		s, err := parseConfig(modeCLI, args, emptyEnv)
-		if err != nil {
-			t.Fatalf("%v failed: %v", args, err)
-		}
-		if s.LlmProvider != LlmProviderAnthropic {
-			t.Fatalf("%v: LlmProvider = %q, want anthropic", args, s.LlmProvider)
-		}
+func TestParseConfigPositionalArgRejected(t *testing.T) {
+	if _, err := parseConfig(modeCLI, []string{"--llm-provider=openai", "extra"}, emptyEnv); err == nil {
+		t.Fatal("expected error for unexpected positional argument")
 	}
-	if _, err := parseConfig(modeCLI, []string{"--help", "true"}, emptyEnv); !errors.Is(err, errHelp) {
-		t.Fatalf("expected errHelp for --help true, got %v", err)
-	}
-	if _, err := parseConfig(modeCLI, []string{"--help", "notabool"}, emptyEnv); err == nil || errors.Is(err, errHelp) {
-		t.Fatalf("expected parse error for --help notabool, got %v", err)
-	}
-
 }

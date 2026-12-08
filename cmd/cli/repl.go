@@ -16,15 +16,14 @@ import (
 )
 
 type cliRunner struct {
-	printer *printer.Printer
 	subObs  *subagentObserver
 	runtime *app.Runtime
 	agent   *core.Agent
+	ctxId   string
 }
 
 func (r *cliRunner) runInteractive(ctx context.Context) {
 	settings := r.runtime.Settings
-	ctxId := resolveInitialContextId(settings)
 
 	// Restore interactive prompt history from SQLite.
 	readline.StifleHistory(settings.HistoryMaxCount)
@@ -48,33 +47,28 @@ func (r *cliRunner) runInteractive(ctx context.Context) {
 			log.Errorf("failed to save prompt history: %v", err)
 		}
 
-		if nextCtxId := r.processPrompt(ctx, ctxId, userPrompt, settings.BellOnDone); nextCtxId != "" {
-			ctxId = nextCtxId
-			persistSessionIfEnabled(settings, ctxId)
-		}
+		r.processPrompt(ctx, userPrompt, settings.BellOnDone)
 	}
 }
 
-func (r *cliRunner) processPrompt(
-	ctx context.Context,
-	contextId string,
-	userPrompt string,
-	bellOnDone bool,
-) string {
+func (r *cliRunner) processPrompt(ctx context.Context, userPrompt string, bellOnDone bool) {
 	// Cancel only the active turn on Ctrl+C without exiting the REPL.
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
 
-	eventStream, getCtxId := r.agent.Run(ctx, contextId, userPrompt)
+	eventStream, getCtxId := r.agent.Run(ctx, r.ctxId, userPrompt)
 	for ev := range eventStream {
 		r.subObs.printRoot(ev)
 	}
 	nextCtxId := getCtxId()
 	r.subObs.finishRoot(nextCtxId)
 	if ctx.Err() == nil && bellOnDone {
-		r.printer.Print(printer.Bell)
+		r.subObs.p.Print(printer.Bell)
 	}
-	return nextCtxId
+	if nextCtxId != "" {
+		r.ctxId = nextCtxId
+		persistSessionIfEnabled(r.runtime.Settings, nextCtxId)
+	}
 }
 
 func getUserPrompt(ctx context.Context) (string, bool) {

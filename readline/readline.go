@@ -14,20 +14,20 @@ package readline
 #include <signal.h>
 #include <stdatomic.h>
 
-static atomic_int got_sigint = 0;
-static atomic_int got_sigterm = 0;
+static atomic_int got_sig = 0; // 0 = none, 1 = SIGINT, 2 = SIGTERM/SIGHUP
 static atomic_int got_sigwinch = 0;
 
 static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
 static struct sigaction old_actions[4];
 
 static void native_signal_handler(int signo) {
-	if (signo == SIGINT) {
-		got_sigint = 1;
-	} else if (signo == SIGWINCH) {
+	if (signo == SIGWINCH) {
 		got_sigwinch = 1;
+	} else if (signo == SIGINT) {
+		int expected = 0;
+		atomic_compare_exchange_strong(&got_sig, &expected, 1);
 	} else {
-		got_sigterm = 1;
+		got_sig = 2;
 	}
 }
 
@@ -40,7 +40,7 @@ static int signal_event_hook(void) {
 	if (atomic_exchange(&got_sigwinch, 0)) {
 		rl_resize_terminal();
 	}
-	if (rl_done || (!got_sigterm && !got_sigint)) {
+	if (rl_done || !got_sig) {
 		return 0;
 	}
 	// Setting rl_done causes rl_read_key to return '\n', which normally
@@ -54,8 +54,7 @@ static int signal_event_hook(void) {
 static void setup_signal_handlers(void) {
 	struct sigaction action = {0};
 
-	got_sigint = 0;
-	got_sigterm = 0;
+	got_sig = 0;
 	got_sigwinch = 0;
 	rl_last_func = NULL;
 	action.sa_handler = native_signal_handler;
@@ -76,7 +75,7 @@ static int restore_signal_handlers(int has_line) {
 	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	int sig = got_sigterm ? 2 : (got_sigint ? 1 : 0);
+	int sig = got_sig;
 	if (sig != 0 && has_line && rl_last_func != rl_newline) {
 		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
 		// '\n' from rl_read_key without running rl_newline; advance one line.

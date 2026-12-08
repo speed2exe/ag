@@ -53,13 +53,12 @@ go build ./... && go vet ./... && go test -race ./...
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
     limits, send validation, and capped referenced-task loading
   - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
-    `core.Agent.Run` (with per-context locking and coalesced artifact
-    streaming), plus A2A message formatting
+    `core.Agent.Run` (with per-context locking, coalesced artifact streaming,
+    and the `a2a_request_input` tool), plus A2A message formatting
   - `task_store.go`, `stores.go` — disk-backed stores (`fileTaskStore`,
     `filePushConfigStore`, `contextMapStore`), per-key locking, and task
     filtering/pagination/projection
-  - `auth.go`, `card.go`, `input_required.go` — Bearer/API-key auth, Agent Card
-    builder, and `a2a_request_input` tool
+  - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
   step event collector (`stream.go`), automatic/on-demand compaction
   (`compact.go`), and embedded compaction prompts (`prompts.go`, `prompts/*.md`).
@@ -83,8 +82,8 @@ go build ./... && go vet ./... && go test -race ./...
   - `tool/mcp/` — MCP server config loader and transport/session client
     (`client.go`), and tool adapters (`tools.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery (`client.go`), HTTP/gRPC transports &
-    SSRF filtering (`transport.go`), `a2a_`-prefixed tools (`tools.go`), and
-    message/part conversion (`convert.go`)
+    SSRF filtering (`transport.go`), and `a2a_`-prefixed tools + message/part
+    conversion (`tools.go`)
   - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader (`loader.go`),
     typed metadata accessor, and instruction builder (`skill.go`)
 - `internal/` — Internal helpers shared across packages:
@@ -92,8 +91,8 @@ go build ./... && go vet ./... && go test -race ./...
     card path constant used by `tool/a2a` and `a2aserver`
   - `internal/fileutil/` — Atomic file writes and JSON string-map persistence
     (`fileutil.go`)
-- `setting/` — Settings struct & defaults (`setting.go`), flag/env definitions
-  (`flags.go`), and custom CLI/env parser (`parser.go`).
+- `setting/` — Settings struct, defaults, and CLI/env parsing (`setting.go`),
+  plus stdlib `flag.FlagSet` registration (`flags.go`).
 - `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
   CGo required) for conversation contexts (linked via `ContextId`) and
   interactive prompt history, with `ErrContextNotFound` sentinel.
@@ -123,8 +122,8 @@ go build ./... && go vet ./... && go test -race ./...
   and `llm/gemini`, so provider subpackages cannot import `llm`; shared provider
   helpers live in `llm/internal/provider`.
 - **Adding `models.Message` or `models.Event` types**:
-  - New `models.Message` types must be handled in `store/store.go`
-    (`messageKind`/`newMessageForKind`) and all three providers (`llm/anthropic`,
+  - New `models.Message` types must be registered in `store/store.go`
+    (`messageTypes`) and handled in all three providers (`llm/anthropic`,
     `llm/openai`, `llm/gemini`) — providers panic and `SaveContext` returns an
     error on unknown message types.
   - New `models.Event` types should be checked against `core/stream.go`
@@ -143,7 +142,6 @@ go build ./... && go vet ./... && go test -race ./...
   each `agent` tool to an immutable allow-listed tool map and `skill.Skills`
   subset, re-scoping nested `agent` tools so subagents cannot escalate beyond
   their parent's permissions.
-- **Settings & CLI flags**: `setting/parser.go` implements a custom flag parser
-  (not stdlib `flag`). Register new options in `setting/flags.go`
-  (`commonFlagDefs` / `cliFlagDefs` / `a2aServerFlagDefs`) with both a `--flag`
-  and an `AG_*` env var (CLI flags override env vars).
+- **Settings & CLI flags**: Uses stdlib `flag.FlagSet` with automatic `AG_*`
+  environment variable fallback (CLI flags override env vars). Register new
+  options in `(*Settings).flagSet` in `setting/flags.go`.

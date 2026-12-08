@@ -117,19 +117,16 @@ static int ag_set_io_stream(lua_State *state, const char *name, FILE *file) {
 static int ag_configure_runtime(lua_State *state) {
 	const char *setup =
 		"local install_hook = ... "
-		"local stdout, select, tostring, error, type = io.stdout, select, tostring, error, type "
+		"local stdout, select, tostring, concat, error, type = io.stdout, select, tostring, table.concat, error, type "
 		// Strip process-destructive, shell-spawning, thread-unsafe, and native-loader APIs
 		// (including Lua 5.4 C library searchers: searcher_C at 3, searcher_Croot at 4).
 		"os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil "
 		"package.cpath = '' "
 		"package.searchers[3], package.searchers[4] = nil "
 		"function print(...) "
-		"  local n = select('#', ...) "
-		"  for i = 1, n do "
-		"    if i > 1 then stdout:write('\\t') end "
-		"    stdout:write(tostring(select(i, ...))) "
-		"  end "
-		"  stdout:write('\\n') "
+		"  local t = {...} "
+		"  for i = 1, select('#', ...) do t[i] = tostring(t[i]) end "
+		"  stdout:write(concat(t, '\\t'), '\\n') "
 		"end "
 		"local orig_create, resume = coroutine.create, coroutine.resume "
 		"local function safe_create(fn) "

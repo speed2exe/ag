@@ -112,25 +112,18 @@ func readFrontmatter(filePath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	content := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
-	first, rest, hasRest := strings.Cut(content, "\n")
+	first, rest, _ := strings.Cut(strings.TrimPrefix(string(data), "\xef\xbb\xbf"), "\n")
 	if strings.TrimRight(first, " \t\r") != "---" {
 		return nil, errors.New("SKILL.md must begin with YAML frontmatter (---)")
 	}
-	if !hasRest {
-		return nil, errors.New("SKILL.md has unclosed frontmatter (missing closing ---)")
-	}
-	for pos := 0; pos < len(rest); {
-		line, next, ok := strings.Cut(rest[pos:], "\n")
+	pos := 0
+	for line := range strings.Lines(rest) {
 		// Closing delimiter must start at column 0 so indented "---" inside
 		// multiline YAML block scalars does not prematurely end frontmatter.
-		if strings.TrimRight(line, " \t\r") == "---" {
+		if strings.TrimRight(line, " \t\r\n") == "---" {
 			return []byte(rest[:pos]), nil
 		}
-		if !ok {
-			break
-		}
-		pos = len(rest) - len(next)
+		pos += len(line)
 	}
 	return nil, errors.New("SKILL.md has unclosed frontmatter (missing closing ---)")
 }

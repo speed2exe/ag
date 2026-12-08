@@ -482,9 +482,9 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 
 			sink, artifacts := newRecordingArtifactSink(mediaType)
 
-			lastErr, _, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, &inputReq)
-			if lastErr != "" || stopped {
-				t.Fatalf("lastErr=%q stopped=%v", lastErr, stopped)
+			lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, &inputReq)
+			if lastErr != nil || stopped {
+				t.Fatalf("lastErr=%v stopped=%v", lastErr, stopped)
 			}
 			if len(*artifacts) != 0 || sink.artifactID != "" {
 				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(*artifacts), sink.artifactID)
