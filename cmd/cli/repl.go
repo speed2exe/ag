@@ -77,8 +77,14 @@ func (r *cliRunner) processPrompt(
 	}
 	nextCtxId := getCtxId()
 	r.subObs.finishRoot(nextCtxId)
-	if !focus.Stop() && ctx.Err() == nil {
-		r.printer.Print(printer.Bell)
+	focused, typeahead := focus.Stop()
+	if ctx.Err() != nil {
+		readline.ClearInput()
+	} else {
+		if !focused {
+			r.printer.Print(printer.Bell)
+		}
+		readline.PushInput(typeahead)
 	}
 	return nextCtxId
 }

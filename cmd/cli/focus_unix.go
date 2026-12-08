@@ -17,21 +17,30 @@ import (
 const (
 	enableFocusReporting  = "\033[?1004h"
 	disableFocusReporting = "\033[?1004l"
+	maxTypeaheadBytes     = 64 * 1024
 )
 
 // focusParser scans terminal input bytes for xterm DECSET 1004 focus events:
 //   - ESC [ I: terminal gained focus
 //   - ESC [ O: terminal lost focus
+//
+// All other bytes are preserved in typeahead (capped at maxTypeaheadBytes) so
+// keystrokes typed while a turn is processing can be replayed into readline.
 type focusParser struct {
-	state   uint8 // 0=ground, 1=ESC, 2=CSI
-	focused bool
+	state     uint8 // 0=ground, 1=ESC, 2=CSI
+	focused   bool
+	typeahead []byte
+}
+
+func (p *focusParser) appendTypeahead(b byte) {
+	if len(p.typeahead) < maxTypeaheadBytes {
+		p.typeahead = append(p.typeahead, b)
+	}
 }
 
 func (p *focusParser) feed(data []byte) {
 	for _, b := range data {
 		switch {
-		case b == 0x1b:
-			p.state = 1
 		case p.state == 1 && b == '[':
 			p.state = 2
 		case p.state == 2 && b == 'I':
@@ -39,9 +48,25 @@ func (p *focusParser) feed(data []byte) {
 		case p.state == 2 && b == 'O':
 			p.focused, p.state = false, 0
 		default:
-			p.state = 0
+			p.flush()
+			if b == 0x1b {
+				p.state = 1
+			} else {
+				p.appendTypeahead(b)
+			}
 		}
 	}
+}
+
+// flush emits any trailing incomplete ESC / ESC[ prefix when input watching ends.
+func (p *focusParser) flush() {
+	if p.state >= 1 {
+		p.appendTypeahead(0x1b)
+	}
+	if p.state == 2 {
+		p.appendTypeahead('[')
+	}
+	p.state = 0
 }
 
 // focusTracker monitors terminal focus events (DECSET 1004) while an
@@ -55,6 +80,7 @@ type focusTracker struct {
 	wakeW       *os.File
 	wg          sync.WaitGroup
 	focused     atomic.Bool
+	typeahead   []byte
 	stopOnce    sync.Once
 }
 
@@ -126,7 +152,12 @@ func pollRetry(fds []unix.PollFd, timeout int) (int, error) {
 
 func (ft *focusTracker) watch() {
 	parser := focusParser{focused: true}
-	buf := make([]byte, 64)
+	defer func() {
+		parser.flush()
+		ft.typeahead = parser.typeahead
+	}()
+
+	buf := make([]byte, 256)
 	pollFds := []unix.PollFd{
 		{Fd: int32(ft.fd), Events: unix.POLLIN},
 		{Fd: int32(ft.wakeR.Fd()), Events: unix.POLLIN},
@@ -176,11 +207,12 @@ func (ft *focusTracker) watch() {
 }
 
 // Stop disables focus reporting, stops the input watcher, restores terminal
-// settings, and reports whether the terminal was focused when stopped.
+// settings, and returns whether the terminal was focused when stopped along
+// with any non-focus keystrokes buffered while watching.
 // Stop is idempotent and safe to call on a nil receiver.
-func (ft *focusTracker) Stop() bool {
+func (ft *focusTracker) Stop() (bool, []byte) {
 	if ft == nil {
-		return true
+		return true, nil
 	}
 	ft.stopOnce.Do(func() {
 		if ft.printer != nil {
@@ -193,5 +225,5 @@ func (ft *focusTracker) Stop() bool {
 			restoreTermios(ft.fd, ft.origTermios)
 		}
 	})
-	return ft.focused.Load()
+	return ft.focused.Load(), ft.typeahead
 }

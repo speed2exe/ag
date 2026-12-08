@@ -10,6 +10,6 @@ func startFocusTracker(_ *printer.Printer) *focusTracker {
 	return nil
 }
 
-func (*focusTracker) Stop() bool {
-	return true
+func (*focusTracker) Stop() (bool, []byte) {
+	return true, nil
 }
