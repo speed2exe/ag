@@ -43,10 +43,9 @@ static int signal_event_hook(void) {
 	if (rl_done || (!got_sigterm && !got_sigint)) {
 		return 0;
 	}
-	rl_crlf();
-	if (!got_sigterm) {
-		rl_on_new_line();
-	}
+	// Setting rl_done causes rl_read_key to return '\n', which normally
+	// dispatches to rl_newline and emits the single newline we want.
+	// Calling rl_crlf() here would emit a duplicate second newline.
 	rl_replace_line("", 0);
 	rl_done = 1;
 	return 0;
@@ -58,6 +57,7 @@ static void setup_signal_handlers(void) {
 	got_sigint = 0;
 	got_sigterm = 0;
 	got_sigwinch = 0;
+	rl_last_func = NULL;
 	action.sa_handler = native_signal_handler;
 	action.sa_flags = SA_ONSTACK;
 	sigemptyset(&action.sa_mask);
@@ -71,12 +71,18 @@ static void setup_signal_handlers(void) {
 // Restores previous handlers before reading sticky signal flags so signals
 // arriving between readline returning and handler restoration are observed.
 // Returns 2 for SIGTERM/SIGHUP, 1 for SIGINT, or 0 if no signal fired.
-static int restore_signal_handlers(void) {
+static int restore_signal_handlers(int has_line) {
 	rl_event_hook = NULL;
 	for (size_t i = 0; i < sizeof(handled_signals)/sizeof(handled_signals[0]); i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	return got_sigterm ? 2 : (got_sigint ? 1 : 0);
+	int sig = got_sigterm ? 2 : (got_sigint ? 1 : 0);
+	if (sig != 0 && has_line && rl_last_func != rl_newline) {
+		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
+		// '\n' from rl_read_key without running rl_newline; advance one line.
+		rl_crlf();
+	}
+	return sig;
 }
 
 */
@@ -115,10 +121,12 @@ func ReadLine(prompt string) (string, error) {
 
 	C.setup_signal_handlers()
 	line := C.readline(promptCStr)
+	hasLine := C.int(0)
 	if line != nil {
+		hasLine = 1
 		defer C.free(unsafe.Pointer(line))
 	}
-	switch C.restore_signal_handlers() {
+	switch C.restore_signal_handlers(hasLine) {
 	case 2:
 		return "", io.EOF
 	case 1:
