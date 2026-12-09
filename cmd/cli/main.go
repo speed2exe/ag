@@ -55,7 +55,9 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
 
-		nextCtxId := subObs.drainRoot(agent.Run(turnCtx, ctxId, userPrompt))
+		nextCtxId := subObs.runRoot(func(onEvent func(models.Event)) string {
+			return agent.Run(turnCtx, ctxId, userPrompt, onEvent)
+		})
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
 		}
@@ -162,13 +164,12 @@ func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
 	}
 }
 
-func (o *subagentObserver) drainRoot(eventStream <-chan models.Event, getCtxId func() string) string {
-	for ev := range eventStream {
+func (o *subagentObserver) runRoot(run func(onEvent func(models.Event)) string) string {
+	nextCtxId := run(func(ev models.Event) {
 		o.mu.Lock()
 		o.root.Print(ev)
 		o.mu.Unlock()
-	}
-	nextCtxId := getCtxId()
+	})
 	o.mu.Lock()
 	o.finishLocked(o.root, nextCtxId)
 	o.mu.Unlock()
@@ -184,22 +185,20 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.active = ep
 	o.mu.Unlock()
 
-	var done bool
+	var once sync.Once
 	onEvent := func(ev models.Event) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		ep.Print(ev)
 	}
 	onDone := func(ctxID string) {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		if done {
-			return
-		}
-		done = true
-		o.finishLocked(ep, ctxID)
-		o.p.UnIndent()
-		o.active = prev
+		once.Do(func() {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			o.finishLocked(ep, ctxID)
+			o.p.UnIndent()
+			o.active = prev
+		})
 	}
 	return onEvent, onDone
 }

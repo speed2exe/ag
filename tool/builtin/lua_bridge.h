@@ -16,17 +16,19 @@ enum {
 typedef struct {
 	lua_State *state;
 	FILE *streams[AG_STREAM_COUNT];
+	int cancel_flag;
 } ag_lua_session;
 
-void ag_cancel_flag_set(int *flag);
+void ag_lua_cancel(ag_lua_session *sess);
 void ag_lua_close(ag_lua_session *sess);
 const char *ag_lua_run(
 	ag_lua_session *sess,
+	const char *setup,
+	size_t setup_size,
 	const char *name,
 	const char *script,
-	size_t script_size,
-	int *cancel_flag
+	size_t script_size
 );
-char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncated);
+int ag_lua_read_file(FILE *file, size_t max_bytes, char **out, size_t *size, int *truncated);
 
 #endif // AG_LUA_BRIDGE_H

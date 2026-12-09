@@ -14,17 +14,10 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-// SubagentTurn represents an active subagent invocation. Events streams the
-// turn's events until completion, after which ContextId (when non-nil) returns
-// the persisted context ID (or "" if the context was not persisted).
-type SubagentTurn struct {
-	Events    <-chan models.Event
-	ContextId func() string
-}
-
-// SubagentRunner launches an isolated subagent turn scoped to the requested
-// tool names and skill paths, optionally continuing from contextId.
-type SubagentRunner func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*SubagentTurn, error)
+// SubagentRunner executes an isolated subagent turn scoped to the requested
+// tool names and skill paths, optionally continuing from contextId, invoking
+// onEvent for each streaming event and returning the persisted context ID.
+type SubagentRunner func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error)
 
 // TurnObserver optionally observes a subagent turn's streaming events
 // (for example, to render indented terminal output in CLI mode).
@@ -42,95 +35,78 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			turn, err := run(ctx, strings.TrimSpace(input.ContextId), input.ToolNames, input.SkillPaths, input.Prompts)
+
+			var (
+				obsEvent       func(models.Event)
+				onDone         func(string)
+				persistedCtxId string
+				tokens         models.TokenUsage
+				textBuf        strings.Builder
+				lastText       string
+				lastErr        *models.OutputErr
+				inSummary      bool
+			)
+			if observe != nil {
+				obsEvent, onDone = observe()
+				defer func() {
+					if onDone != nil {
+						onDone(persistedCtxId)
+					}
+				}()
+			}
+
+			ctxID, err := run(ctx, strings.TrimSpace(input.ContextId), input.ToolNames, input.SkillPaths, input.Prompts, func(event models.Event) {
+				if obsEvent != nil {
+					obsEvent(event)
+				}
+				switch e := event.(type) {
+				case *models.Log:
+					if e.Kind == models.LogSummaryStart || e.Kind == models.LogSummaryEnd {
+						inSummary = e.Kind == models.LogSummaryStart
+					}
+				case *models.OutputText:
+					if !inSummary {
+						textBuf.WriteString(e.Text)
+					}
+				case *models.TokenUsage:
+					tokens.Add(*e)
+				case *models.ToolCalls:
+					inSummary = false
+					if textBuf.Len() > 0 {
+						lastText = textBuf.String()
+						textBuf.Reset()
+					}
+					lastErr = nil
+					for _, tc := range e.Items {
+						if tc.Name != models.AgentToolName {
+							continue
+						}
+						var subOut models.AgentOutput
+						if err := json.Unmarshal([]byte(tc.Result), &subOut); err == nil {
+							tokens.Add(subOut.Tokens)
+						}
+					}
+				case *models.OutputErr:
+					lastErr = e
+				}
+			})
+			persistedCtxId = ctxID
 			if err != nil {
 				return nil, err
 			}
-			if turn == nil || turn.Events == nil {
-				return nil, errors.New("subagent runner returned nil event stream")
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			return collectSubagentOutput(ctx, turn, observe)
+			out := &models.AgentOutput{
+				ContextId: persistedCtxId,
+				Tokens:    tokens,
+			}
+			if lastErr != nil {
+				out.Error = fmt.Sprintf("error generating response: %s", lastErr.Err)
+			} else {
+				out.LastResponseText = cmp.Or(textBuf.String(), lastText)
+			}
+			return out, nil
 		},
 	)
-}
-
-func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe TurnObserver) (*models.AgentOutput, error) {
-	var (
-		onEvent        func(models.Event)
-		onDone         func(string)
-		persistedCtxId string
-	)
-	defer func() {
-		for range turn.Events {
-		}
-		if onDone != nil {
-			onDone(persistedCtxId)
-		}
-	}()
-	if observe != nil {
-		onEvent, onDone = observe()
-	}
-
-	var (
-		tokens    models.TokenUsage
-		textBuf   strings.Builder
-		lastText  string
-		lastErr   *models.OutputErr
-		inSummary bool
-	)
-	for event := range turn.Events {
-		if onEvent != nil {
-			onEvent(event)
-		}
-		switch e := event.(type) {
-		case *models.Log:
-			if e.Kind == models.LogSummaryStart || e.Kind == models.LogSummaryEnd {
-				inSummary = e.Kind == models.LogSummaryStart
-			}
-		case *models.OutputText:
-			if !inSummary {
-				textBuf.WriteString(e.Text)
-			}
-		case *models.TokenUsage:
-			tokens.Add(*e)
-		case *models.ToolCalls:
-			inSummary = false
-			if textBuf.Len() > 0 {
-				lastText = textBuf.String()
-				textBuf.Reset()
-			}
-			lastErr = nil
-			addNestedSubagentTokens(&tokens, e.Items)
-		case *models.OutputErr:
-			lastErr = e
-		}
-	}
-	if turn.ContextId != nil {
-		persistedCtxId = turn.ContextId()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	out := &models.AgentOutput{
-		ContextId: persistedCtxId,
-		Tokens:    tokens,
-	}
-	if lastErr != nil {
-		out.Error = fmt.Sprintf("error generating response: %s", lastErr.Err)
-	} else {
-		out.LastResponseText = cmp.Or(textBuf.String(), lastText)
-	}
-	return out, nil
-}
-
-func addNestedSubagentTokens(dst *models.TokenUsage, items []*models.ToolCall) {
-	for _, tc := range items {
-		if tc.Name != models.AgentToolName {
-			continue
-		}
-		var subOut models.AgentOutput
-		if err := json.Unmarshal([]byte(tc.Result), &subOut); err == nil {
-			dst.Add(subOut.Tokens)
-		}
-	}
 }

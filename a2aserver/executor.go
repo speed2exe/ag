@@ -34,17 +34,20 @@ const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent
 - Provide clear, self-contained responses to the caller's request.
 - If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + requestInputToolName + ` tool with the exact question, then end your turn without calling further tools so the task transitions to input-required state and the caller can reply on the same task.`
 
-var errServerShuttingDown = errors.New("server shutting down")
-
-type clientVisibleError struct{ error }
+var (
+	errServerShuttingDown   = errors.New("server shutting down")
+	errJSONResponseTooLarge = fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
+)
 
 type activeRun struct {
 	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
 
-// agentExecutor adapts a core.Agent to the a2asrv.AgentExecutor interface.
+// agentExecutor adapts a core.Agent to the a2asrv.AgentExecutor and
+// a2asrv.CallInterceptor interfaces.
 type agentExecutor struct {
+	a2asrv.PassthroughCallInterceptor
 	agent       *core.Agent
 	outputModes []string
 	store       *store.Store
@@ -89,22 +92,12 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 
-		runCtx, cancel := context.WithCancelCause(ctx)
-		run := &activeRun{cancel: cancel, done: make(chan struct{})}
-		if !e.registerRun(execCtx.TaskID, run) {
-			cancel(nil)
+		runCtx, cleanupRun, ok := e.startRun(ctx, execCtx.TaskID)
+		if !ok {
 			yield(nil, errServerShuttingDown)
 			return
 		}
-		defer func() {
-			cancel(nil)
-			e.mu.Lock()
-			if e.active[execCtx.TaskID] == run {
-				delete(e.active, execCtx.TaskID)
-			}
-			e.mu.Unlock()
-			close(run.done)
-		}()
+		defer cleanupRun()
 
 		var yieldStopped, finished bool
 		taskSubmitted := execCtx.StoredTask != nil
@@ -150,6 +143,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		}
 
 		streamCtx, cancelStream := context.WithCancel(runCtx)
+		defer cancelStream()
 		var inputReq atomic.Pointer[requestInputInput]
 		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
 
@@ -159,7 +153,6 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 				slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
 			}
 		}
-		eventStream, getNextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
 		sink := &artifactSink{
 			execCtx:         execCtx,
@@ -167,8 +160,14 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield:           emit,
 		}
 
-		runErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, &inputReq)
-		if runCtx.Err() != nil || stopped {
+		consumer := &eventConsumer{
+			runCtx:       runCtx,
+			cancelStream: cancelStream,
+			sink:         sink,
+			inputReq:     &inputReq,
+		}
+		nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, consumer.handle)
+		if runCtx.Err() != nil || consumer.stopped {
 			return
 		}
 
@@ -177,11 +176,11 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			emit(ev, nil)
 		}
 
-		if runErr != nil {
-			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", runErr)
+		if consumer.err != nil {
+			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", consumer.err)
 			clientMsg := genericFailureMessage
-			if _, ok := errors.AsType[clientVisibleError](runErr); ok {
-				clientMsg = runErr.Error()
+			if errors.Is(consumer.err, errJSONResponseTooLarge) {
+				clientMsg = consumer.err.Error()
 			}
 			if !sink.finish(true) {
 				return
@@ -191,7 +190,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 
-		if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" && e.store != nil {
+		if nextAgCtxID != "" && e.store != nil {
 			if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
 				slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 			}
@@ -217,69 +216,58 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	}
 }
 
-func consumeEventStream(
-	runCtx context.Context,
-	cancelStream context.CancelFunc,
-	eventStream <-chan models.Event,
-	sink *artifactSink,
-	inputReq *atomic.Pointer[requestInputInput],
-) (lastErr error, stopped bool) {
-	defer func() {
-		cancelStream()
-		// Drain synchronously so core.Agent.Run finishes persisting and
-		// exits before the per-context lock is released or shutdown events are yielded.
-		for range eventStream {
-		}
-	}()
+type eventConsumer struct {
+	runCtx       context.Context
+	cancelStream context.CancelFunc
+	sink         *artifactSink
+	inputReq     *atomic.Pointer[requestInputInput]
+	inSummary    bool
+	err          error
+	stopped      bool
+}
 
-	var inSummary bool
-	emitHeartbeat := func() bool {
-		return sink.yield(a2a.NewStatusUpdateEvent(sink.execCtx, a2a.TaskStateWorking, nil), nil)
+func (c *eventConsumer) emitHeartbeat() bool {
+	return c.sink.yield(a2a.NewStatusUpdateEvent(c.sink.execCtx, a2a.TaskStateWorking, nil), nil)
+}
+
+func (c *eventConsumer) handle(rawEv models.Event) {
+	if c.stopped || c.err != nil || c.runCtx.Err() != nil {
+		return
 	}
-
-	for {
-		select {
-		case <-runCtx.Done():
-			return nil, true
-		case rawEv, ok := <-eventStream:
-			if !ok {
-				return lastErr, false
-			}
-			if runCtx.Err() != nil {
-				return nil, true
-			}
-			switch ev := rawEv.(type) {
-			case *models.Log:
-				if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
-					inSummary = ev.Kind == models.LogSummaryStart
-					if !emitHeartbeat() {
-						return nil, true
-					}
-				}
-			case *models.OutputText:
-				if inSummary || ev.Text == "" {
-					continue
-				}
-				if sink.artifactID == "" && inputReq != nil && inputReq.Load() != nil {
-					continue
-				}
-				if ok, err := sink.writeText(ev.Text); err != nil {
-					return clientVisibleError{err}, false
-				} else if !ok {
-					return nil, true
-				}
-			case *models.ToolCalls:
-				inSummary = false
-				sink.onToolCalls()
-				// Emit a lightweight working heartbeat (nil message avoids polluting
-				// task.History) to keep long tool loops alive under inactivity timeouts.
-				if !emitHeartbeat() {
-					return nil, true
-				}
-			case *models.OutputErr:
-				lastErr = errors.New(ev.Err)
+	switch ev := rawEv.(type) {
+	case *models.Log:
+		if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
+			c.inSummary = ev.Kind == models.LogSummaryStart
+			if !c.emitHeartbeat() {
+				c.stopped = true
+				c.cancelStream()
 			}
 		}
+	case *models.OutputText:
+		if c.inSummary || ev.Text == "" {
+			return
+		}
+		if c.sink.artifactID == "" && c.inputReq != nil && c.inputReq.Load() != nil {
+			return
+		}
+		if ok, err := c.sink.writeText(ev.Text); err != nil {
+			c.err = err
+			c.cancelStream()
+		} else if !ok {
+			c.stopped = true
+			c.cancelStream()
+		}
+	case *models.ToolCalls:
+		c.inSummary = false
+		c.sink.onToolCalls()
+		// Emit a lightweight working heartbeat (nil message avoids polluting
+		// task.History) to keep long tool loops alive under inactivity timeouts.
+		if !c.emitHeartbeat() {
+			c.stopped = true
+			c.cancelStream()
+		}
+	case *models.OutputErr:
+		c.err = errors.New(ev.Err)
 	}
 }
 
@@ -305,14 +293,24 @@ func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorCont
 	}
 }
 
-func (e *agentExecutor) registerRun(taskID a2a.TaskID, run *activeRun) bool {
+func (e *agentExecutor) startRun(ctx context.Context, taskID a2a.TaskID) (context.Context, func(), bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.shuttingDown {
-		return false
+		return nil, nil, false
 	}
+	runCtx, cancel := context.WithCancelCause(ctx)
+	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	e.active[taskID] = run
-	return true
+	return runCtx, func() {
+		cancel(nil)
+		e.mu.Lock()
+		if e.active[taskID] == run {
+			delete(e.active, taskID)
+		}
+		e.mu.Unlock()
+		close(run.done)
+	}, true
 }
 
 // shutdown rejects new executions, cancels all active runs, and waits for them
@@ -373,7 +371,7 @@ func (a *artifactSink) onToolCalls() {
 func (a *artifactSink) writeText(chunk string) (bool, error) {
 	if a.outputMediaType == jsonOutputMimeType {
 		if a.buf.Len()+len(chunk) > maxJSONBufferBytes {
-			return false, fmt.Errorf("JSON response exceeded maximum size (%d bytes)", maxJSONBufferBytes)
+			return false, errJSONResponseTooLarge
 		}
 		a.buf.WriteString(chunk)
 		return true, nil
@@ -452,25 +450,24 @@ func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
 	entry.refs++
 	k.mu.Unlock()
 
+	release := func() {
+		k.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(k.entries, key)
+		}
+		k.mu.Unlock()
+	}
 	select {
 	case entry.sem <- struct{}{}:
 		return func() {
 			<-entry.sem
-			k.release(key, entry)
+			release()
 		}, nil
 	case <-ctx.Done():
-		k.release(key, entry)
+		release()
 		return nil, ctx.Err()
 	}
-}
-
-func (k *keyedLock) release(key string, entry *lockEntry) {
-	k.mu.Lock()
-	entry.refs--
-	if entry.refs == 0 {
-		delete(k.entries, key)
-	}
-	k.mu.Unlock()
 }
 
 const requestInputToolName = "a2a_request_input"

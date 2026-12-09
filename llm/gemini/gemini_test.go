@@ -325,24 +325,22 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 	}
 
 	// Empty input should synchronously return an OutputErr without making an HTTP call.
-	emptyCh := c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}})
 	var emptyErr *models.OutputErr
-	for ev := range emptyCh {
+	c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}}, func(ev models.Event) {
 		if e, ok := ev.(*models.OutputErr); ok {
 			emptyErr = e
 		}
-	}
+	})
 	if emptyErr == nil || hits != 0 {
 		t.Fatalf("empty input: err=%v hits=%d, want error and 0 HTTP hits", emptyErr, hits)
 	}
 
-	ch := c.GenerateStream(t.Context(), []string{"sys"}, nil, []models.Message{
-		&models.UserPrompt{Text: "go"},
-	})
 	var got []models.Event
-	for ev := range ch {
+	c.GenerateStream(t.Context(), []string{"sys"}, nil, []models.Message{
+		&models.UserPrompt{Text: "go"},
+	}, func(ev models.Event) {
 		got = append(got, ev)
-	}
+	})
 	if hits != 1 {
 		t.Fatalf("hits = %d, want 1", hits)
 	}

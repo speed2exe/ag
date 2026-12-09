@@ -19,14 +19,10 @@ type stubModel struct {
 	handler func(instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event
 }
 
-func (m *stubModel) GenerateStream(_ context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) <-chan models.Event {
-	evs := m.handler(instructions, tools, messages)
-	ch := make(chan models.Event, len(evs))
-	for _, ev := range evs {
-		ch <- ev
+func (m *stubModel) GenerateStream(_ context.Context, instructions []string, tools []*tool.Tool, messages []models.Message, emit func(models.Event)) {
+	for _, ev := range m.handler(instructions, tools, messages) {
+		emit(ev)
 	}
-	close(ch)
-	return ch
 }
 
 func findAgentTool(t *testing.T, tools []*tool.Tool) *tool.Tool {
@@ -478,10 +474,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 	}
 	agent := rt.NewAgent(AgentOptions{RestrictSubagentContexts: true})
 
-	s1, turn1CtxFn := agent.Run(t.Context(), "", "parent turn 1")
-	for range s1 {
-	}
-	turn1Ctx := turn1CtxFn()
+	turn1Ctx := agent.Run(t.Context(), "", "parent turn 1", nil)
 	if !strings.Contains(restrictedErr, "not found or not accessible") {
 		t.Fatalf("expected cross-tenant error, got %q", restrictedErr)
 	}
@@ -492,9 +485,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 		t.Fatalf("continuedSubReply = %q, want %q", continuedSubReply, "sub-reply:sub:one|sub:two")
 	}
 
-	s2, _ := agent.Run(t.Context(), turn1Ctx, "parent turn 2")
-	for range s2 {
-	}
+	agent.Run(t.Context(), turn1Ctx, "parent turn 2", nil)
 	if nextTurnSubReply != "sub-reply:sub:one|sub:three" {
 		t.Fatalf("nextTurnSubReply = %q, want %q", nextTurnSubReply, "sub-reply:sub:one|sub:three")
 	}

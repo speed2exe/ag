@@ -68,8 +68,8 @@ go build ./... && go vet ./... && go test -race ./...
 - `render/` — Streaming ANSI terminal renderer, line-wrap/cursor rewriting, and
   tool-call formatting (`event_printer.go`, `EventPrinter`), ANSI sanitization
   (`sanitize.go`), and Markdown/JSON/YAML/code formatting (`markdown.go`).
-- `models/` — Sealed `Event` (`events.go`), `Message` (`messages.go`), and
-  built-in tool names & input/output structs (`tools.go`).
+- `models/` — Sealed `Event`, `Message`, and built-in tool names & input/output
+  structs (`models.go`).
 - `tool/` — `Tool` definition, `NewJSONTool`, and `SortedListFromMap`
   (`tool.go`), and implementations:
   - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (C Lua bridge in
@@ -77,9 +77,9 @@ go build ./... && go vet ./... && go test -race ./...
     `compact` (wired via callback; does not import `core`)
   - `tool/mcp/` — MCP server config loader, transport/session client, and tool
     adapters (`client.go`) for `stdio`, `http`, `sse`
-  - `tool/a2a/` — A2A client discovery (`client.go`), HTTP/gRPC transports &
-    SSRF filtering (`transport.go`), and `a2a_`-prefixed tools + message/part
-    conversion (`tools.go`)
+  - `tool/a2a/` — A2A client discovery, HTTP/gRPC transports & SSRF filtering
+    (`client.go`), and `a2a_`-prefixed tools + message/part conversion
+    (`tools.go`)
   - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader, typed metadata
     accessor, and instruction builder (`skill.go`)
 - `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
@@ -121,7 +121,7 @@ go build ./... && go vet ./... && go test -race ./...
   - New `models.Event` types should be checked against `core/core.go`
     (`runModelStep`) and `render/event_printer.go` (`EventPrinter`).
 - **Adding a built-in tool**: Define its name constant and input/output structs
-  in `models/tools.go`, build it with `tool.NewJSONTool` in `tool/builtin/`
+  in `models/models.go`, build it with `tool.NewJSONTool` in `tool/builtin/`
   (JSON schema is derived automatically via
   `github.com/google/jsonschema-go/jsonschema` from `json` and `jsonschema`
   struct tags), and register it in `(*Runtime).NewAgent` in `app/app.go`.

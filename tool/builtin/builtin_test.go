@@ -153,20 +153,15 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	var observedEvents int
 	var observedCtxID string
 	agentTool := Agent(
-		func(_ context.Context, _ string, toolNames, skillPaths []string, prompt string) (*SubagentTurn, error) {
-			ch := make(chan models.Event, 5)
-			ch <- &models.OutputText{Text: "first"}
-			ch <- &models.ToolCalls{Items: []*models.ToolCall{
+		func(_ context.Context, _ string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error) {
+			onEvent(&models.OutputText{Text: "first"})
+			onEvent(&models.ToolCalls{Items: []*models.ToolCall{
 				{CallId: "1", Name: models.AgentToolName, Result: string(nestedOut)},
-			}}
-			ch <- &models.TokenUsage{InputTokens: 200, InputTokensCached: 50, OutputTokens: 40, OutputTokensReasoning: 10}
-			ch <- &models.OutputText{Text: "final "}
-			ch <- &models.OutputText{Text: "answer"}
-			close(ch)
-			return &SubagentTurn{
-				Events:    ch,
-				ContextId: func() string { return "ctx-123" },
-			}, nil
+			}})
+			onEvent(&models.TokenUsage{InputTokens: 200, InputTokensCached: 50, OutputTokens: 40, OutputTokensReasoning: 10})
+			onEvent(&models.OutputText{Text: "final "})
+			onEvent(&models.OutputText{Text: "answer"})
+			return "ctx-123", nil
 		},
 		func() (func(models.Event), func(string)) {
 			return func(models.Event) { observedEvents++ }, func(ctxID string) { observedCtxID = ctxID }
@@ -266,17 +261,12 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 }
 
 func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
-	agentTool := Agent(func(ctx context.Context, _ string, toolNames, skillPaths []string, prompt string) (*SubagentTurn, error) {
-		ch := make(chan models.Event, 8)
-		ch <- &models.Log{Text: "Compacting...", Kind: models.LogSummaryStart}
-		ch <- &models.OutputText{Text: "internal summary text"}
-		ch <- &models.Log{Text: "Done", Kind: models.LogSummaryEnd}
-		ch <- &models.OutputText{Text: "final answer"}
-		close(ch)
-		return &SubagentTurn{
-			Events:    ch,
-			ContextId: func() string { return "ctx-sum" },
-		}, nil
+	agentTool := Agent(func(ctx context.Context, _ string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error) {
+		onEvent(&models.Log{Text: "Compacting...", Kind: models.LogSummaryStart})
+		onEvent(&models.OutputText{Text: "internal summary text"})
+		onEvent(&models.Log{Text: "Done", Kind: models.LogSummaryEnd})
+		onEvent(&models.OutputText{Text: "final answer"})
+		return "ctx-sum", nil
 	}, nil)
 
 	out := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "work"})
@@ -380,16 +370,10 @@ func TestLuaSandboxHardening(t *testing.T) {
 
 func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
 	var gotCtxIDs []string
-	agentTool := Agent(func(_ context.Context, contextId string, _, _ []string, _ string) (*SubagentTurn, error) {
+	agentTool := Agent(func(_ context.Context, contextId string, _, _ []string, _ string, onEvent func(models.Event)) (string, error) {
 		gotCtxIDs = append(gotCtxIDs, contextId)
-		id := fmt.Sprintf("ctx-%d", len(gotCtxIDs))
-		ch := make(chan models.Event, 1)
-		ch <- &models.OutputText{Text: "ok"}
-		close(ch)
-		return &SubagentTurn{
-			Events:    ch,
-			ContextId: func() string { return id },
-		}, nil
+		onEvent(&models.OutputText{Text: "ok"})
+		return fmt.Sprintf("ctx-%d", len(gotCtxIDs)), nil
 	}, nil)
 
 	// Verify context_id is present in schema properties and not required.
@@ -421,14 +405,9 @@ func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
 func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 	observedCtxID := "sentinel"
 	agentTool := Agent(
-		func(_ context.Context, _ string, _, _ []string, _ string) (*SubagentTurn, error) {
-			ch := make(chan models.Event, 1)
-			ch <- &models.OutputText{Text: "ok"}
-			close(ch)
-			return &SubagentTurn{
-				Events:    ch,
-				ContextId: func() string { return "" },
-			}, nil
+		func(_ context.Context, _ string, _, _ []string, _ string, onEvent func(models.Event)) (string, error) {
+			onEvent(&models.OutputText{Text: "ok"})
+			return "", nil
 		},
 		func() (func(models.Event), func(string)) {
 			return func(models.Event) {}, func(ctxID string) { observedCtxID = ctxID }
@@ -448,47 +427,30 @@ func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 	}
 }
 
-func TestCollectSubagentOutputDrainsBeforeOnDoneOnPanic(t *testing.T) {
-	ch := make(chan models.Event)
-	producerDone := make(chan struct{})
-	go func() {
-		defer close(producerDone)
-		ch <- &models.OutputText{Text: "first"}
-		ch <- &models.OutputText{Text: "second"}
-		ch <- &models.OutputText{Text: "third"}
-		close(ch)
-	}()
-
-	drainedBeforeOnDone := false
+func TestAgentToolCallsOnDoneOnObserverPanic(t *testing.T) {
 	onDoneCalled := false
+	agentTool := Agent(
+		func(_ context.Context, _ string, _, _ []string, _ string, onEvent func(models.Event)) (string, error) {
+			onEvent(&models.OutputText{Text: "first"})
+			return "ctx-1", nil
+		},
+		func() (func(models.Event), func(string)) {
+			return func(models.Event) { panic("observer boom") }, func(string) { onDoneCalled = true }
+		},
+	)
+
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		_, _ = collectSubagentOutput(t.Context(), &SubagentTurn{Events: ch}, func() (func(models.Event), func(string)) {
-			return func(models.Event) {
-					panic("observer boom")
-				}, func(string) {
-					onDoneCalled = true
-					// Channel must already be closed/drained before onDone executes.
-					select {
-					case _, ok := <-ch:
-						drainedBeforeOnDone = !ok
-					default:
-						drainedBeforeOnDone = false
-					}
-				}
-		})
+		args, _ := json.Marshal(models.AgentInput{Prompts: "go"})
+		_, _ = agentTool.Call(t.Context(), args)
 	}()
 
-	<-producerDone
 	if recovered != "observer boom" {
 		t.Fatalf("recovered = %v, want %q", recovered, "observer boom")
 	}
 	if !onDoneCalled {
 		t.Fatal("expected onDone to be called on panic")
-	}
-	if !drainedBeforeOnDone {
-		t.Fatal("expected turn.Events to be completely drained before onDone ran")
 	}
 }
 

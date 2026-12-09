@@ -30,6 +30,88 @@ func Lua() *tool.Tool {
 	)
 }
 
+// luaSandboxScript strips process-destructive, shell-spawning, thread-unsafe,
+// and native-loader APIs (including Lua 5.4 C library searchers 3 and 4),
+// redirects print() to io.stdout, propagates cancellation hooks to coroutines,
+// and restricts chunk loaders to text mode.
+const luaSandboxScript = `
+local install_hook = ...
+local stdout, select, tostring, concat, error, type = io.stdout, select, tostring, table.concat, error, type
+os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil
+package.cpath = ''
+package.searchers[3], package.searchers[4] = nil
+
+function print(...)
+	local t = {...}
+	for i = 1, select('#', ...) do t[i] = tostring(t[i]) end
+	stdout:write(concat(t, '\t'), '\n')
+end
+
+local orig_create, resume = coroutine.create, coroutine.resume
+local function safe_create(fn)
+	local co = orig_create(fn)
+	install_hook(co)
+	return co
+end
+coroutine.create = safe_create
+local function check_resume(ok, ...)
+	if not ok then error((...), 2) end
+	return ...
+end
+function coroutine.wrap(fn)
+	local co = safe_create(fn)
+	return function(...) return check_resume(resume(co, ...)) end
+end
+
+local orig_load = load
+function load(chunk, chunkname, mode, ...)
+	if mode ~= nil and mode ~= 't' then return nil, 'binary chunks are not allowed' end
+	return orig_load(chunk, chunkname, 't', ...)
+end
+local orig_loadfile = loadfile
+local function safe_loadfile(filename, mode, ...)
+	if type(filename) ~= 'string' then return nil, 'filename must be a string' end
+	if mode ~= nil and mode ~= 't' then return nil, 'binary chunks are not allowed' end
+	return orig_loadfile(filename, 't', ...)
+end
+loadfile = safe_loadfile
+function dofile(filename)
+	local fn, err = safe_loadfile(filename)
+	if not fn then error(err, 2) end
+	return fn()
+end
+local pkg, searchpath = package, package.searchpath
+package.searchers[2] = function(name)
+	local filename, err = searchpath(name, pkg.path)
+	if not filename then return err end
+	local fn, load_err = safe_loadfile(filename)
+	if not fn then
+		error("error loading module '" .. name .. "' from file '" .. filename .. "':\n\t" .. tostring(load_err), 2)
+	end
+	return fn, filename
+end
+`
+
+func readLuaFile(file *C.FILE) (string, error) {
+	var (
+		data      *C.char
+		size      C.size_t
+		truncated C.int
+	)
+	if C.ag_lua_read_file(file, maxOutputBytes, &data, &size, &truncated) != 0 {
+		return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
+	}
+	if data == nil {
+		return "", nil
+	}
+	defer C.free(unsafe.Pointer(data))
+	out := C.GoStringN(data, C.int(size))
+	if truncated != 0 {
+		out += outputTruncatedSuffix
+	}
+	return out, nil
+}
+
 func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
 	// C.CString requires NUL-free script names.
 	if strings.IndexByte(input.Name, 0) >= 0 {
@@ -39,22 +121,19 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		return nil, err
 	}
 
-	var cancelFlag C.int
-	var cancelPtr *C.int
+	var sess C.ag_lua_session
+	defer C.ag_lua_close(&sess)
 	if ctx.Done() != nil {
-		cancelPtr = &cancelFlag
-		stop := context.AfterFunc(ctx, func() { C.ag_cancel_flag_set(cancelPtr) })
+		stop := context.AfterFunc(ctx, func() { C.ag_lua_cancel(&sess) })
 		defer stop()
 	}
 
 	name := C.CString(input.Name)
 	defer C.free(unsafe.Pointer(name))
 
-	var sess C.ag_lua_session
-	defer C.ag_lua_close(&sess)
-
+	setupPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(luaSandboxScript)))
 	scriptPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(input.Script)))
-	errMsg := C.ag_lua_run(&sess, name, scriptPtr, C.size_t(len(input.Script)), cancelPtr)
+	errMsg := C.ag_lua_run(&sess, setupPtr, C.size_t(len(luaSandboxScript)), name, scriptPtr, C.size_t(len(input.Script)))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -66,29 +145,11 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 	if err != nil {
 		return nil, fmt.Errorf("failed to capture Lua result: %w", err)
 	}
-
-	readOutput := func(file *C.FILE) (string, error) {
-		var (
-			size      C.size_t
-			truncated C.int
-		)
-		data := C.ag_lua_read_file(file, maxOutputBytes, &size, &truncated)
-		if data == nil {
-			return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
-		}
-		defer C.free(unsafe.Pointer(data))
-		out := C.GoStringN(data, C.int(size))
-		if truncated != 0 {
-			out += outputTruncatedSuffix
-		}
-		return out, nil
-	}
-
-	stdout, err := readOutput(sess.streams[C.AG_STREAM_STDOUT])
+	stdout, err := readLuaFile(sess.streams[C.AG_STREAM_STDOUT])
 	if err != nil {
 		return nil, err
 	}
-	stderr, err := readOutput(sess.streams[C.AG_STREAM_STDERR])
+	stderr, err := readLuaFile(sess.streams[C.AG_STREAM_STDERR])
 	if err != nil {
 		return nil, err
 	}

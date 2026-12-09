@@ -164,7 +164,7 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 			if err != nil {
 				return err
 			}
-			data, err := json.Marshal(msg, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+			data, err := json.Marshal(msg, jsontext.AllowInvalidUTF8(true))
 			if err != nil {
 				return fmt.Errorf("failed to encode json: %w", err)
 			}
@@ -201,7 +201,8 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	found := false
 	for rows.Next() {
 		found = true
-		var kind, payload sql.NullString
+		var kind sql.NullString
+		var payload []byte
 		if err := rows.Scan(&kind, &payload); err != nil {
 			return nil, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
 		}
@@ -213,7 +214,7 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 			return nil, fmt.Errorf("unsupported message kind: %q", kind.String)
 		}
 		msg := newMsg()
-		if err := json.Unmarshal([]byte(payload.String), msg); err != nil {
+		if err := json.Unmarshal(payload, msg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
 		}
 		messages = append(messages, msg)

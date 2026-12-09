@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/tool"
 )
 
 func newTestClient(baseURL string) *Client {
@@ -40,11 +42,11 @@ func serveSSE(t *testing.T, events []string) (*httptest.Server, *int) {
 	return srv, &hits
 }
 
-func collectEvents(ch <-chan models.Event) []models.Event {
+func collectStream(c *Client, ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event {
 	var out []models.Event
-	for ev := range ch {
+	c.GenerateStream(ctx, instructions, tools, messages, func(ev models.Event) {
 		out = append(out, ev)
-	}
+	})
 	return out
 }
 
@@ -72,9 +74,9 @@ func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
 	c := newTestClient(srv.URL)
 
 	// Empty input should synchronously return an OutputErr with 0 HTTP requests.
-	evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.AgentReasoning{Reasoning: "omitted"},
-	}))
+	})
 	if *hits != 0 {
 		t.Fatalf("hits = %d, want 0", *hits)
 	}
@@ -102,9 +104,9 @@ func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
 	})
 	c := newTestClient(srv.URL)
 
-	evs := collectEvents(c.GenerateStream(t.Context(), []string{"sys"}, nil, []models.Message{
+	evs := collectStream(c, t.Context(), []string{"sys"}, nil, []models.Message{
 		&models.UserPrompt{Text: "run both"},
-	}))
+	})
 	if len(evs) != 5 {
 		t.Fatalf("got %d events (%#v), want 5", len(evs), evs)
 	}
@@ -134,9 +136,9 @@ func TestGenerateStreamAddedWithoutItemIDReconcilesWithDone(t *testing.T) {
 	})
 	c := newTestClient(srv.URL)
 
-	evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.UserPrompt{Text: "pwd"},
-	}))
+	})
 	// Expect exactly 1 FnCall + 1 FnArgs (no duplicate tool call, no zero TokenUsage).
 	if len(evs) != 2 {
 		t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
@@ -159,9 +161,9 @@ func TestGenerateStreamOrphanDeltaBufferedAndBackfilledOnDone(t *testing.T) {
 	})
 	c := newTestClient(srv.URL)
 
-	evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.UserPrompt{Text: "hi"},
-	}))
+	})
 	if len(evs) != 2 {
 		t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
 	}
@@ -180,9 +182,9 @@ func TestGenerateStreamZeroUsageNotEmitted(t *testing.T) {
 	})
 	c := newTestClient(srv.URL)
 
-	evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.UserPrompt{Text: "hi"},
-	}))
+	})
 	if len(evs) != 1 {
 		t.Fatalf("got %d events (%#v), want only OutputText without zero TokenUsage", len(evs), evs)
 	}
@@ -197,9 +199,9 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 			`{"type":"response.output_text.delta","delta":"partial"}`,
 		})
 		c := newTestClient(srv.URL)
-		evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
-		}))
+		})
 		if len(evs) != 2 {
 			t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
 		}
@@ -213,9 +215,9 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 			`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"max_output_tokens"}}}`,
 		})
 		c := newTestClient(srv.URL)
-		evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
-		}))
+		})
 		if len(evs) != 1 {
 			t.Fatalf("got %d events (%#v), want 1 (no zero TokenUsage)", len(evs), evs)
 		}
@@ -229,9 +231,9 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 			`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":15,"output_tokens":5}}}`,
 		})
 		c := newTestClient(srv.URL)
-		evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
-		}))
+		})
 		if len(evs) != 2 {
 			t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
 		}
@@ -248,9 +250,9 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 			`{"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error","message":"backend down"},"usage":{"input_tokens":10,"output_tokens":0}}}`,
 		})
 		c := newTestClient(srv.URL)
-		evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
+		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
-		}))
+		})
 		if len(evs) != 2 {
 			t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
 		}

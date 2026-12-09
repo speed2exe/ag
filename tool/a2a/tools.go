@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
@@ -84,7 +85,7 @@ func newTool[Req, Out any](
 		Type:        "string",
 		Description: "URL of the A2A agent (from the agent cards listed in instructions).",
 	}
-	s.Required = append([]string{"agent_url"}, s.Required...)
+	s.Required = slices.Insert(s.Required, 0, "agent_url")
 
 	return tool.NewJSONToolWithSchema(fullName, desc, s, func(ctx context.Context, in *a2aInput[Req]) (*Out, error) {
 		client, err := c.resolveClient(in.AgentURL)

@@ -30,15 +30,9 @@ func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.C
 	return outputMediaType, msgText, nil
 }
 
-// sendValidationInterceptor validates SendMessage / SendStreamingMessage
-// parameters (output modes, message parts, non-empty content) before a2asrv
-// mutates any stored task.
-type sendValidationInterceptor struct {
-	a2asrv.PassthroughCallInterceptor
-	outputModes []string
-}
-
-func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
+// Before validates SendMessage / SendStreamingMessage parameters (output modes,
+// message parts, non-empty content) before a2asrv mutates any stored task.
+func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
 	if req == nil {
 		return ctx, nil, nil
 	}
@@ -53,7 +47,7 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	_, msgText, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
+	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message.Parts)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -206,10 +200,13 @@ func formatRelatedTasks(tasks []*a2a.Task) string {
 			break
 		}
 		fmt.Fprintf(&sb, "\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State)
-		if t.Status.Message != nil {
-			if txt, err := formatMessageParts(t.Status.Message.Parts); err == nil && txt != "" {
-				writeCapped(&sb, "\n  Status message: "+txt, maxRelatedTasksBytes)
+		appendParts := func(prefix string, parts a2a.ContentParts) {
+			if txt, err := formatMessageParts(parts); err == nil && txt != "" {
+				writeCapped(&sb, prefix+txt, maxRelatedTasksBytes)
 			}
+		}
+		if t.Status.Message != nil {
+			appendParts("\n  Status message: ", t.Status.Message.Parts)
 		}
 		for _, art := range t.Artifacts {
 			if art == nil {
@@ -219,9 +216,7 @@ func formatRelatedTasks(tasks []*a2a.Task) string {
 				sb.WriteString("\n  ... (artifacts truncated)")
 				break
 			}
-			if txt, err := formatMessageParts(art.Parts); err == nil && txt != "" {
-				writeCapped(&sb, fmt.Sprintf("\n  Artifact %s (%s): %s", art.ID, art.Name, txt), maxRelatedTasksBytes)
-			}
+			appendParts(fmt.Sprintf("\n  Artifact %s (%s): ", art.ID, art.Name), art.Parts)
 		}
 	}
 	return sb.String()

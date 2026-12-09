@@ -6,10 +6,8 @@
 
 #define AG_LUA_CANCEL_HOOK_COUNT 10000
 
-void ag_cancel_flag_set(int *flag) {
-	if (flag != NULL) {
-		__atomic_store_n(flag, 1, __ATOMIC_RELEASE);
-	}
+void ag_lua_cancel(ag_lua_session *sess) {
+	__atomic_store_n(&sess->cancel_flag, 1, __ATOMIC_RELEASE);
 }
 
 static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
@@ -24,7 +22,7 @@ static void ag_cancel_hook(lua_State *state, lua_Debug *ar) {
 
 static int ag_lua_install_hook(lua_State *state) {
 	lua_State *co = lua_tothread(state, 1);
-	if (co != NULL && lua_gethook(state) != NULL) {
+	if (co != NULL) {
 		lua_sethook(co, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
 	}
 	return 0;
@@ -49,15 +47,19 @@ static void ag_open_safe_libs(lua_State *state) {
 	}
 }
 
-char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncated) {
+int ag_lua_read_file(FILE *file, size_t max_bytes, char **out, size_t *size, int *truncated) {
+	*out = NULL;
 	*size = 0;
 	*truncated = 0;
 	if (fflush(file) != 0 || fseek(file, 0, SEEK_END) != 0) {
-		return NULL;
+		return -1;
 	}
 	long length = ftell(file);
 	if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
-		return NULL;
+		return -1;
+	}
+	if (length == 0) {
+		return 0;
 	}
 
 	size_t read_len = (size_t)length;
@@ -65,83 +67,17 @@ char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncate
 		read_len = max_bytes;
 		*truncated = 1;
 	}
-
-	char *buffer = malloc(read_len > 0 ? read_len : 1);
+	char *buffer = malloc(read_len);
 	if (buffer == NULL) {
-		return NULL;
+		return -1;
 	}
-	size_t bytes_read = fread(buffer, 1, read_len, file);
-	if (bytes_read != read_len || ferror(file)) {
+	if (fread(buffer, 1, read_len, file) != read_len || ferror(file)) {
 		free(buffer);
-		return NULL;
+		return -1;
 	}
-	*size = bytes_read;
-	return buffer;
-}
-
-static int ag_configure_runtime(lua_State *state) {
-	const char *setup =
-		"local install_hook = ... "
-		"local stdout, select, tostring, concat, error, type = io.stdout, select, tostring, table.concat, error, type "
-		// Strip process-destructive, shell-spawning, thread-unsafe, and native-loader APIs
-		// (including Lua 5.4 C library searchers: searcher_C at 3, searcher_Croot at 4).
-		"os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil "
-		"package.cpath = '' "
-		"package.searchers[3], package.searchers[4] = nil "
-		"function print(...) "
-		"  local t = {...} "
-		"  for i = 1, select('#', ...) do t[i] = tostring(t[i]) end "
-		"  stdout:write(concat(t, '\\t'), '\\n') "
-		"end "
-		"local orig_create, resume = coroutine.create, coroutine.resume "
-		"local function safe_create(fn) "
-		"  local co = orig_create(fn) "
-		"  install_hook(co) "
-		"  return co "
-		"end "
-		"coroutine.create = safe_create "
-		"local function check_resume(ok, ...) "
-		"  if not ok then error((...), 2) end "
-		"  return ... "
-		"end "
-		"function coroutine.wrap(fn) "
-		"  local co = safe_create(fn) "
-		"  return function(...) return check_resume(resume(co, ...)) end "
-		"end "
-		"local orig_load = load "
-		"function load(chunk, chunkname, mode, ...) "
-		"  if mode ~= nil and mode ~= 't' then return nil, 'binary chunks are not allowed' end "
-		"  return orig_load(chunk, chunkname, 't', ...) "
-		"end "
-		"local orig_loadfile = loadfile "
-		"local function safe_loadfile(filename, mode, ...) "
-		"  if type(filename) ~= 'string' then return nil, 'filename must be a string' end "
-		"  if mode ~= nil and mode ~= 't' then return nil, 'binary chunks are not allowed' end "
-		"  return orig_loadfile(filename, 't', ...) "
-		"end "
-		"loadfile = safe_loadfile "
-		"function dofile(filename) "
-		"  local fn, err = safe_loadfile(filename) "
-		"  if not fn then error(err, 2) end "
-		"  return fn() "
-		"end "
-		"local pkg, searchpath = package, package.searchpath "
-		"package.searchers[2] = function(name) "
-		"  local filename, err = searchpath(name, pkg.path) "
-		"  if not filename then return err end "
-		"  local fn, load_err = safe_loadfile(filename) "
-		"  if not fn then "
-		"    error(\"error loading module '\" .. name .. \"' from file '\" .. filename .. \"':\\n\\t\" .. tostring(load_err), 2) "
-		"  end "
-		"  return fn, filename "
-		"end";
-
-	int status = luaL_loadstring(state, setup);
-	if (status != LUA_OK) {
-		return status;
-	}
-	lua_pushcfunction(state, ag_lua_install_hook);
-	return lua_pcall(state, 1, 0, 0);
+	*out = buffer;
+	*size = read_len;
+	return 0;
 }
 
 void ag_lua_close(ag_lua_session *sess) {
@@ -159,10 +95,11 @@ void ag_lua_close(ag_lua_session *sess) {
 
 const char *ag_lua_run(
 	ag_lua_session *sess,
+	const char *setup,
+	size_t setup_size,
 	const char *name,
 	const char *script,
-	size_t script_size,
-	int *cancel_flag
+	size_t script_size
 ) {
 	static const char *const stream_names[AG_STREAM_COUNT] = {"stdin", "stdout", "stderr"};
 
@@ -172,7 +109,7 @@ const char *ag_lua_run(
 	}
 
 	const char *err = NULL;
-	*(int **)lua_getextraspace(sess->state) = cancel_flag;
+	*(int **)lua_getextraspace(sess->state) = &sess->cancel_flag;
 
 	ag_open_safe_libs(sess->state);
 	lua_getglobal(sess->state, "io");
@@ -193,11 +130,13 @@ const char *ag_lua_run(
 	}
 	lua_pop(sess->state, 1);
 
-	if (cancel_flag != NULL) {
-		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
-	}
+	lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
 
-	int status = ag_configure_runtime(sess->state);
+	int status = luaL_loadbufferx(sess->state, setup, setup_size, "=sandbox", "t");
+	if (status == LUA_OK) {
+		lua_pushcfunction(sess->state, ag_lua_install_hook);
+		status = lua_pcall(sess->state, 1, 0, 0);
+	}
 	if (status == LUA_OK) {
 		status = luaL_loadbufferx(sess->state, script, script_size, name, "t");
 	}

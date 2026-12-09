@@ -18,16 +18,6 @@ import (
 	"time"
 )
 
-// mode selects which set of CLI flags and defaults to register.
-type mode int
-
-const (
-	// modeCLI registers common flags plus interactive/piped CLI flags.
-	modeCLI mode = iota
-	// modeA2AServer registers common flags plus A2A HTTP/gRPC server flags.
-	modeA2AServer
-)
-
 // LlmProvider identifies a supported LLM backend.
 type LlmProvider string
 
@@ -82,7 +72,7 @@ type Settings struct {
 	GeminiApiKey  string
 	GeminiModel   string
 
-	// A2A server settings (used in modeA2AServer by cmd/a2a).
+	// A2A server settings (used by cmd/a2a).
 	A2aServerAddr              string
 	A2aServerGrpcAddr          string
 	A2aServerPublicURL         string
@@ -131,16 +121,16 @@ func defaultSettings() Settings {
 
 // Init parses CLI flags and environment variables for CLI mode.
 func Init() (*Settings, error) {
-	return initWithMode(modeCLI)
+	return initWithMode(false)
 }
 
 // InitA2AServer parses CLI flags and environment variables for A2A server mode.
 func InitA2AServer() (*Settings, error) {
-	return initWithMode(modeA2AServer)
+	return initWithMode(true)
 }
 
-func initWithMode(m mode) (*Settings, error) {
-	s, fs, err := parse(os.Args[0], m, os.Args[1:], os.LookupEnv)
+func initWithMode(a2aServer bool) (*Settings, error) {
+	s, fs, err := parse(os.Args[0], a2aServer, os.Args[1:], os.LookupEnv)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.SetOutput(os.Stdout)
@@ -152,9 +142,9 @@ func initWithMode(m mode) (*Settings, error) {
 	return s, nil
 }
 
-func parse(progName string, m mode, argv []string, lookupEnv func(string) (string, bool)) (*Settings, *flag.FlagSet, error) {
+func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string) (string, bool)) (*Settings, *flag.FlagSet, error) {
 	p := defaultSettings()
-	fs := p.flagSet(progName, m)
+	fs := p.flagSet(progName, a2aServer)
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(argv); err != nil {
 		return nil, fs, err
@@ -195,7 +185,7 @@ func parse(progName string, m mode, argv []string, lookupEnv func(string) (strin
 		return nil, fs, errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
-	if m == modeCLI && p.SessionKey != "" && p.ContextId != "" {
+	if !a2aServer && p.SessionKey != "" && p.ContextId != "" {
 		return nil, fs, errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 	}
 

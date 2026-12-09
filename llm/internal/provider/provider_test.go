@@ -14,53 +14,47 @@ func TestStreamSkipsEmitWhenContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	ch := Stream(ctx, func(emit func(models.Event)) error {
+	Stream(ctx, func(ev models.Event) {
+		t.Fatalf("unexpected event on canceled stream: %T", ev)
+	}, func(emit func(models.Event)) error {
 		for range 20 {
 			emit(&models.OutputText{Text: "x"})
 		}
 		return nil
 	})
-	for ev := range ch {
-		t.Fatalf("unexpected event on canceled stream: %T", ev)
-	}
 }
 
 func TestStreamEmitsErrorOnlyWhenActive(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	ch := Stream(ctx, func(_ func(models.Event)) error {
-		return errors.New("boom")
-	})
-	for ev := range ch {
+	Stream(ctx, func(ev models.Event) {
 		t.Fatalf("unexpected event on canceled stream: %T", ev)
-	}
-
-	ch2 := Stream(t.Context(), func(_ func(models.Event)) error {
+	}, func(_ func(models.Event)) error {
 		return errors.New("boom")
 	})
+
 	var gotErr *models.OutputErr
-	for ev := range ch2 {
+	Stream(t.Context(), func(ev models.Event) {
 		if e, ok := ev.(*models.OutputErr); ok {
 			gotErr = e
 		}
-	}
+	}, func(_ func(models.Event)) error {
+		return errors.New("boom")
+	})
 	if gotErr == nil || gotErr.Err != "boom" {
 		t.Fatalf("got OutputErr=%v, want boom", gotErr)
 	}
 }
 
-func TestErrorStream(t *testing.T) {
-	ch := ErrorStream(errors.New("sync error"))
-	ev, ok := <-ch
-	if !ok {
-		t.Fatal("expected OutputErr event before close")
+func TestEmitError(t *testing.T) {
+	var got []models.Event
+	EmitError(func(ev models.Event) { got = append(got, ev) }, errors.New("sync error"))
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
 	}
-	outErr, ok := ev.(*models.OutputErr)
+	outErr, ok := got[0].(*models.OutputErr)
 	if !ok || outErr.Err != "sync error" {
-		t.Fatalf("got %#v, want OutputErr{Err: sync error}", ev)
-	}
-	if _, stillOpen := <-ch; stillOpen {
-		t.Fatal("expected channel to be closed after error event")
+		t.Fatalf("got %#v, want OutputErr{Err: sync error}", got[0])
 	}
 }
 

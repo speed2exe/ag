@@ -9,6 +9,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 )
 
 const (
@@ -101,4 +102,16 @@ func authenticatedUser(ctx context.Context) string {
 		return callCtx.User.Name
 	}
 	return ""
+}
+
+func taskStoreAuthenticator(requireAuth bool) taskstore.Authenticator {
+	return func(ctx context.Context) (string, error) {
+		if user := authenticatedUser(ctx); user != "" {
+			return user, nil
+		}
+		if requireAuth {
+			return "", a2a.ErrUnauthenticated
+		}
+		return "anonymous", nil
+	}
 }

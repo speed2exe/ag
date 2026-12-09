@@ -150,7 +150,8 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 		r.A2aClients.Tools(),
 		opts.ExtraTools,
 	)
-	toolsByName := make(map[string]*tool.Tool, len(allTools))
+	toolsByName := make(map[string]*tool.Tool, len(allTools)+1)
+	toolsByName[models.AgentToolName] = nil // sentinel; re-scoped inside newAgentTool
 	for _, t := range allTools {
 		if t == nil {
 			continue
@@ -161,12 +162,8 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 		}
 		toolsByName[t.Name] = t
 	}
-	if _, exists := toolsByName[models.AgentToolName]; exists {
-		r.logf("warning: tool %s collides with built-in agent tool, replacing\n", models.AgentToolName)
-	}
 
 	subagentAllowed := maps.Clone(toolsByName)
-	subagentAllowed[models.AgentToolName] = nil // sentinel; re-scoped inside newAgentTool
 	for _, name := range opts.SubagentExcludedTools {
 		delete(subagentAllowed, name)
 	}
@@ -220,18 +217,11 @@ func (r *Runtime) Close() {
 // buildInstructions assembles the ordered system prompt sections from the user
 // instruction file, discovered AGENTS.md files, skills, and A2A agent cards.
 func (r *Runtime) buildInstructions() []string {
-	var instructions []string
-	if content := r.loadInstructionFile(r.Settings.InstructionPath); content != "" {
-		instructions = append(instructions, content)
-	}
-	if s := r.loadAgentsMD(); s != "" {
-		instructions = append(instructions, s)
-	}
-	instructions = append(instructions, r.Skills.BuildInstructions()...)
-	if s := r.A2aClients.BuildInstructions(); s != "" {
-		instructions = append(instructions, s)
-	}
-	return instructions
+	return slices.DeleteFunc(slices.Concat(
+		[]string{r.loadInstructionFile(r.Settings.InstructionPath), r.loadAgentsMD()},
+		r.Skills.BuildInstructions(),
+		[]string{r.A2aClients.BuildInstructions()},
+	), func(s string) bool { return s == "" })
 }
 
 func (r *Runtime) loadInstructionFile(path string) string {
@@ -261,14 +251,12 @@ func (r *Runtime) loadAgentsMD() string {
 	dirs := []string{"."}
 	if cwd, err := os.Getwd(); err == nil {
 		dirs = []string{cwd}
-		for cur, walked := cwd, []string(nil); ; cur = filepath.Dir(cur) {
+		var walked []string
+		for cur, prev := cwd, ""; cur != prev; prev, cur = cur, filepath.Dir(cur) {
 			walked = append(walked, cur)
 			if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
 				slices.Reverse(walked)
 				dirs = walked
-				break
-			}
-			if filepath.Dir(cur) == cur {
 				break
 			}
 		}
@@ -291,23 +279,23 @@ func (r *Runtime) newAgentTool(
 	observer builtin.TurnObserver,
 	restrictContexts bool,
 ) *tool.Tool {
-	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string) (*builtin.SubagentTurn, error) {
+	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error) {
 		if err := r.validateSubagentContext(ctx, contextId, restrictContexts); err != nil {
-			return nil, err
+			return "", err
 		}
 
 		subTools := make(map[string]*tool.Tool, len(toolNames))
 		for _, name := range toolNames {
 			subTool, ok := allowedTools[name]
 			if !ok {
-				return nil, fmt.Errorf("tool %s not found", name)
+				return "", fmt.Errorf("tool %s not found", name)
 			}
 			subTools[name] = subTool
 		}
 
 		subSkills, err := allowedSkills.Subset(skillPaths)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 
 		// Re-scope the agent tool when delegated so nested subagents cannot
@@ -325,11 +313,7 @@ func (r *Runtime) newAgentTool(
 		}
 
 		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
-		stream, nextCtxID := subAgent.Run(ctx, contextId, prompt)
-		return &builtin.SubagentTurn{
-			Events:    stream,
-			ContextId: nextCtxID,
-		}, nil
+		return subAgent.Run(ctx, contextId, prompt, onEvent), nil
 	}, observer)
 }
 

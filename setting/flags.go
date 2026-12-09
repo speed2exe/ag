@@ -28,12 +28,12 @@ func parseCSV(raw string) []string {
 	return out
 }
 
-func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
+func (s *Settings) flagSet(progName string, a2aServer bool) *flag.FlagSet {
 	fs := flag.NewFlagSet(progName, flag.ContinueOnError)
 	fs.Usage = func() {
 		out := fs.Output()
 		fmt.Fprintf(out, "Usage: %s [options]\n\n", fs.Name())
-		if m == modeA2AServer {
+		if a2aServer {
 			fmt.Fprintln(out, "Description:\n  Run ag as an A2A (Agent2Agent) protocol server.\n\nOptions:")
 		} else {
 			fmt.Fprintln(out, "Input:\n  Read the user message from stdin.\n\nOptions:")
@@ -93,8 +93,7 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 	bind(&s.GeminiApiKey, "gemini-api-key", "Gemini API key (falls back to GEMINI_API_KEY / GOOGLE_API_KEY)")
 	bind(&s.GeminiModel, "gemini-model", "Gemini model name, e.g. gemini-4-hydrogen")
 
-	switch m {
-	case modeCLI:
+	if !a2aServer {
 		bind(&s.SessionKey, "session-key",
 			"Specify a session key to use for this run or resume a previous session, session key is mapped to a context ID and would be updated on conversation turn.")
 		fs.Var(fs.Lookup("session-key").Value, "s", "Shorthand for --session-key")
@@ -106,7 +105,7 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 		bind(&s.BellOnDone, "bell-on-done",
 			"Ring the terminal bell when an interactive response finishes")
 
-	case modeA2AServer:
+	} else {
 		bind(&s.A2aServerAddr, "a2a-addr",
 			"HTTP listen address for A2A JSON-RPC, HTTP+JSON REST, and Agent Card endpoints")
 		bind(&s.A2aServerGrpcAddr, "a2a-grpc-addr",

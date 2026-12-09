@@ -15,46 +15,51 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-const streamBufferSize = 64
-
-// Stream runs a provider streaming function in a goroutine, returning a buffered
-// event channel that closes when run returns. If run returns a non-nil error
-// (or panics) while ctx is still active, the error is emitted as a *models.OutputErr.
-func Stream(ctx context.Context, run func(emit func(models.Event)) error) <-chan models.Event {
-	events := make(chan models.Event, streamBufferSize)
-	go func() {
-		defer close(events)
-		send := func(ev models.Event) {
-			if ctx.Err() != nil {
-				return
-			}
-			select {
-			case events <- ev:
-			case <-ctx.Done():
-			}
+// Stream executes a provider streaming function synchronously, forwarding
+// events to emit while ctx is active. If run returns a non-nil error (or
+// panics) while ctx is still active, the error is emitted as a *models.OutputErr.
+func Stream(ctx context.Context, emit func(models.Event), run func(send func(models.Event)) error) {
+	send := func(ev models.Event) {
+		if ctx.Err() == nil && emit != nil {
+			emit(ev)
 		}
-		defer func() {
-			if r := recover(); r != nil {
-				send(&models.OutputErr{Err: fmt.Sprintf("provider stream panic: %v", r)})
-			}
-		}()
-		if err := run(send); err != nil {
-			send(&models.OutputErr{Err: err.Error()})
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			send(&models.OutputErr{Err: fmt.Sprintf("provider stream panic: %v", r)})
 		}
 	}()
-	return events
+	if err := run(send); err != nil {
+		send(&models.OutputErr{Err: err.Error()})
+	}
 }
 
-// ErrorStream returns a closed, 1-buffered event channel containing a single
-// *models.OutputErr for err. It is used for synchronous validation or
-// conversion errors before spawning a streaming goroutine.
-func ErrorStream(err error) <-chan models.Event {
-	events := make(chan models.Event, 1)
-	if err != nil {
-		events <- &models.OutputErr{Err: err.Error()}
+// EmitError emits err as a *models.OutputErr when emit and err are non-nil.
+func EmitError(emit func(models.Event), err error) {
+	if emit != nil && err != nil {
+		emit(&models.OutputErr{Err: err.Error()})
 	}
-	close(events)
-	return events
+}
+
+type rawStream interface {
+	Next() bool
+	Err() error
+	Close() error
+}
+
+// Drain iterates an SDK event stream until EOF, context cancellation, or an
+// error from onEvent/s.Err, closing s on return.
+func Drain(ctx context.Context, s rawStream, onEvent func() error) error {
+	defer func() { _ = s.Close() }()
+	for ctx.Err() == nil && s.Next() {
+		if err := onEvent(); err != nil {
+			return err
+		}
+	}
+	if err := s.Err(); err != nil {
+		return fmt.Errorf("stream error: %w", err)
+	}
+	return nil
 }
 
 // JoinInstructions joins non-empty system instruction blocks separated by blank lines.
@@ -83,7 +88,7 @@ func MapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, sche
 
 // EmitUsage emits u when it contains at least one non-zero count.
 func EmitUsage(emit func(models.Event), u models.TokenUsage) {
-	if !u.IsZero() {
+	if u != (models.TokenUsage{}) {
 		emit(&u)
 	}
 }
@@ -196,7 +201,7 @@ type ThoughtCache[T any] struct {
 // Put stores a clone of items under callID, clearing the cache once
 // maxCachedThoughts is reached.
 func (c *ThoughtCache[T]) Put(callID string, items []T) {
-	if c == nil || callID == "" || len(items) == 0 {
+	if callID == "" || len(items) == 0 {
 		return
 	}
 	cloned := slices.Clone(items)
@@ -204,18 +209,15 @@ func (c *ThoughtCache[T]) Put(callID string, items []T) {
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[string][]T)
-	} else if _, exists := c.entries[callID]; !exists && len(c.entries) >= maxCachedThoughts {
+	} else if len(c.entries) >= maxCachedThoughts && c.entries[callID] == nil {
 		clear(c.entries)
 	}
 	c.entries[callID] = cloned
 }
 
-// Get returns the cached items for callID, or nil if absent or if c is nil.
+// Get returns the cached items for callID, or nil if absent.
 // Callers must not mutate the returned slice.
 func (c *ThoughtCache[T]) Get(callID string) []T {
-	if c == nil {
-		return nil
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.entries[callID]

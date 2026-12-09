@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/speed2exe/ag/llm"
@@ -66,7 +65,7 @@ func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 // compaction requests.
 type turnRunner struct {
 	agent    *Agent
-	events   chan<- models.Event
+	onEvent  func(models.Event)
 	messages []models.Message
 	step     int
 
@@ -89,20 +88,15 @@ func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	select {
-	case r.events <- ev:
-		return true
-	case <-ctx.Done():
-		return false
+	if r.onEvent != nil {
+		r.onEvent(ev)
 	}
+	return true
 }
 
-func (r *turnRunner) emitBestEffort(ctx context.Context, ev models.Event) {
-	if !r.emit(ctx, ev) {
-		select {
-		case r.events <- ev:
-		default:
-		}
+func (r *turnRunner) emitAlways(ev models.Event) {
+	if r.onEvent != nil {
+		r.onEvent(ev)
 	}
 }
 
@@ -141,60 +135,40 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
-// conversation ctxId.
+// conversation ctxId, invoking onEvent for each streaming models.Event.
 //
-// It returns a streaming event channel that closes once the turn finishes (and
-// the new context has been persisted, if a.Store is non-nil), along with a
-// function returning the persisted context ID (or "" if nothing was persisted).
-func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan models.Event, func() string) {
-	newCtxId := time.Now().Format(time.RFC3339Nano) + "-" + rand.Text()[:8]
-	events := make(chan models.Event, 1)
-	var saved atomic.Bool
-
-	go func() {
-		defer close(events)
-
-		if ctx.Err() != nil {
-			return
-		}
-
-		runner := &turnRunner{agent: a, events: events}
-		runner.loadHistory(ctx, ctxId)
-
-		if !runner.maybeSummarizeBeforeUserPrompt(ctx) {
-			return
-		}
-
-		if !runner.emit(ctx, &models.Spin{}) {
-			return
-		}
-
-		runner.messages = append(runner.messages, &models.UserPrompt{Text: prompt})
-		if a.Store != nil {
-			defer func() {
-				if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
-					msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
-					slog.Error(msg)
-					runner.emitBestEffort(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
-					return
-				}
-				slog.Info("saved context", "id", newCtxId)
-				saved.Store(true)
-				if parent := turnFromContext(ctx); parent != nil {
-					parent.allowContext(newCtxId)
-				}
-			}()
-		}
-
-		runner.runToolLoop(ctx)
-	}()
-
-	return events, func() string {
-		if saved.Load() {
-			return newCtxId
-		}
+// It returns the persisted context ID (or "" if nothing was persisted).
+func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(models.Event)) (savedCtxId string) {
+	if ctx.Err() != nil {
 		return ""
 	}
+
+	runner := &turnRunner{agent: a, onEvent: onEvent}
+	runner.loadHistory(ctx, ctxId)
+	if !runner.maybeSummarizeBeforeUserPrompt(ctx) || !runner.emit(ctx, &models.Spin{}) {
+		return ""
+	}
+
+	runner.messages = append(runner.messages, &models.UserPrompt{Text: prompt})
+	if a.Store != nil {
+		newCtxId := time.Now().Format(time.RFC3339Nano) + "-" + rand.Text()[:8]
+		defer func() {
+			if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
+				msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
+				slog.Error(msg)
+				runner.emitAlways(&models.Log{Text: msg, Kind: models.LogWarn})
+				return
+			}
+			slog.Info("saved context", "id", newCtxId)
+			savedCtxId = newCtxId
+			if parent := turnFromContext(ctx); parent != nil {
+				parent.allowContext(newCtxId)
+			}
+		}()
+	}
+
+	runner.runToolLoop(ctx)
+	return ""
 }
 
 // runToolLoop executes repeated LLM calls and tool invocations until the model
@@ -280,9 +254,9 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		buf.WriteString(text)
 	}
 
-	for ev := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages) {
+	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages, func(ev models.Event) {
 		if !r.emit(ctx, ev) {
-			continue
+			return
 		}
 		switch e := ev.(type) {
 		case *models.OutputFnCall:
@@ -306,7 +280,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 			messages = append(messages, e)
 			hasErr = true
 		}
-	}
+	})
 	if ctx.Err() != nil {
 		return nil, nil, false
 	}

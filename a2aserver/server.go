@@ -34,9 +34,8 @@ import (
 )
 
 const (
-	pathJSONRPC      = "/jsonrpc"
-	pathV0JSONRPC    = "/v0/jsonrpc"
-	pathV1RESTPrefix = "/v1/"
+	pathJSONRPC   = "/jsonrpc"
+	pathV0JSONRPC = "/v0/jsonrpc"
 )
 
 const (
@@ -132,7 +131,7 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	if authCfg.enabled() {
 		interceptors = append(interceptors, authCfg)
 	}
-	interceptors = append(interceptors, cardEnforcer, &sendValidationInterceptor{outputModes: executor.outputModes})
+	interceptors = append(interceptors, cardEnforcer, executor)
 
 	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
 		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,
@@ -175,8 +174,14 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	if grpcLn != nil {
 		grpcSrv = grpc.NewServer(
 			grpc.MaxRecvMsgSize(maxHTTPRequestBodyBytes),
-			grpc.UnaryInterceptor(grpcUnaryPanicRecovery),
-			grpc.StreamInterceptor(grpcStreamPanicRecovery),
+			grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
+				defer recoverGRPCPanic(&err)
+				return handler(ctx, req)
+			}),
+			grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+				defer recoverGRPCPanic(&err)
+				return handler(srv, ss)
+			}),
 		)
 		a2agrpcv1.NewHandler(reqHandler).RegisterWith(grpcSrv)
 		if s.A2aServerCompatV0 {
@@ -192,7 +197,7 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	if s.A2aServerCompatV0 {
 		fmt.Fprintf(&summary, "  v0.3 Card:  %s%s\n", httpBaseURL, a2acompat.LegacyAgentCardPath)
 		fmt.Fprintf(&summary, "  v0.3 RPC:   %s%s\n", httpBaseURL, pathV0JSONRPC)
-		fmt.Fprintf(&summary, "  v0.3 REST:  %s%s...\n", httpBaseURL, pathV1RESTPrefix)
+		fmt.Fprintf(&summary, "  v0.3 REST:  %s%s/...\n", httpBaseURL, a2av0.RESTPathPrefix)
 	}
 	if grpcLn != nil {
 		fmt.Fprintf(&summary, "  gRPC:       %s\n", grpcLn.Addr())
@@ -233,11 +238,9 @@ func buildHTTPMux(
 ) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	var cardHandler http.Handler
+	cardHandler := a2asrv.NewStaticAgentCardHandler(publicCard)
 	if compatV0 {
 		cardHandler = a2asrv.NewAgentCardHandler(a2av0.NewStaticAgentCardProducer(publicCard))
-	} else {
-		cardHandler = a2asrv.NewStaticAgentCardHandler(publicCard)
 	}
 	mux.Handle(a2asrv.WellKnownAgentCardPath, cardHandler)
 
@@ -250,7 +253,7 @@ func buildHTTPMux(
 		mux.Handle(a2acompat.LegacyAgentCardPath, cardHandler)
 		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
 		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
-		mux.Handle(pathV1RESTPrefix, a2av0.NewRESTHandler(reqHandler, transportOpts...))
+		mux.Handle(a2av0.RESTPathPrefix+"/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
 	}
 
 	// Fallback to v1.0 HTTP+JSON REST routes.
@@ -355,48 +358,18 @@ func recoverGRPCPanic(errp *error) {
 	}
 }
 
-func grpcUnaryPanicRecovery(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-	defer recoverGRPCPanic(&err)
-	return handler(ctx, req)
-}
-
-func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
-	defer recoverGRPCPanic(&err)
-	return handler(srv, ss)
-}
-
-func taskStoreAuthenticator(requireAuth bool) taskstore.Authenticator {
-	return func(ctx context.Context) (string, error) {
-		if user := authenticatedUser(ctx); user != "" {
-			return user, nil
-		}
-		if requireAuth {
-			return "", a2a.ErrUnauthenticated
-		}
-		return "anonymous", nil
-	}
-}
-
 // validatedPushConfigStore wraps push.InMemoryPushConfigStore with strict
 // http/https URL validation.
 type validatedPushConfigStore struct {
 	*push.InMemoryPushConfigStore
 }
 
-func (s *validatedPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, config *a2a.PushConfig) (*a2a.PushConfig, error) {
-	if err := validatePushConfig(config); err != nil {
-		return nil, fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
-	}
-	return s.InMemoryPushConfigStore.Save(ctx, taskID, config)
-}
-
-func validatePushConfig(cfg *a2a.PushConfig) error {
+func (s *validatedPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, cfg *a2a.PushConfig) (*a2a.PushConfig, error) {
 	if cfg == nil {
-		return errors.New("push config cannot be nil")
+		return nil, fmt.Errorf("%w: push config cannot be nil", a2a.ErrInvalidParams)
 	}
-	u, err := url.Parse(cfg.URL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return fmt.Errorf("invalid push config endpoint URL %q: must be an http or https URL with a host", cfg.URL)
+	if u, err := url.Parse(cfg.URL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, fmt.Errorf("%w: invalid push config endpoint URL %q: must be an http or https URL with a host", a2a.ErrInvalidParams, cfg.URL)
 	}
-	return nil
+	return s.InMemoryPushConfigStore.Save(ctx, taskID, cfg)
 }

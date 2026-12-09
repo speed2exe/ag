@@ -41,11 +41,9 @@ func New(s *setting.Settings) (*Client, error) {
 }
 
 type pendingFnCall struct {
-	index     int
-	callID    string
-	name      string
-	startArgs string
-	deltaArgs strings.Builder
+	index                   int
+	callID, name, startArgs string
+	deltaArgs               strings.Builder
 }
 
 type streamState struct {
@@ -65,8 +63,8 @@ type streamState struct {
 }
 
 func (s *streamState) addThoughtSignature(sig *string) {
-	if v := deref(sig); v != "" {
-		s.pendingThoughts = append(s.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: new(v)}))
+	if sig != nil && *sig != "" {
+		s.pendingThoughts = append(s.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: sig}))
 	}
 }
 
@@ -96,7 +94,7 @@ func (s *streamState) handleInteractionStatus(status interactions.InteractionSse
 			OutputTokens:          deref(u.TotalOutputTokens),
 			OutputTokensReasoning: deref(u.TotalThoughtTokens),
 		}
-		if !tu.IsZero() {
+		if tu != (models.TokenUsage{}) {
 			s.hopUsage = tu
 		}
 	}
@@ -125,10 +123,12 @@ func (c *Client) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
-) <-chan models.Event {
+	emit func(models.Event),
+) {
 	steps := c.toSteps(messages)
 	if len(steps) == 0 {
-		return provider.ErrorStream(errors.New("no non-empty messages to send to Gemini API"))
+		provider.EmitError(emit, errors.New("no non-empty messages to send to Gemini API"))
+		return
 	}
 	geminiTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
 		fn := interactions.Function{
@@ -141,7 +141,8 @@ func (c *Client) GenerateStream(
 		return interactions.NewTool(fn)
 	})
 	if err != nil {
-		return provider.ErrorStream(err)
+		provider.EmitError(emit, err)
+		return
 	}
 	body := interactions.CreateModelInteraction{
 		Model:  interactions.Model(c.model),
@@ -159,7 +160,7 @@ func (c *Client) GenerateStream(
 		Body: operations.NewCreateInteractionRequestBody(body),
 	}
 
-	return provider.Stream(ctx, func(emit func(models.Event)) error {
+	provider.Stream(ctx, emit, func(send func(models.Event)) error {
 		res, err := c.client.Interactions.Create(ctx, req)
 		if err != nil {
 			return fmt.Errorf("interaction error: %w", err)
@@ -168,21 +169,16 @@ func (c *Client) GenerateStream(
 		if stream == nil {
 			return errors.New("interaction error: empty response stream")
 		}
-		defer stream.Close()
 
-		state := streamState{thoughts: &c.thoughts, emit: emit}
+		state := streamState{thoughts: &c.thoughts, emit: send}
 		defer func() {
 			state.committedUsage.Add(state.hopUsage)
-			provider.EmitUsage(emit, state.committedUsage)
+			provider.EmitUsage(send, state.committedUsage)
 		}()
-		for ctx.Err() == nil && stream.Next() {
-			if err := state.handleSSEEvent(stream.Value()); err != nil {
-				return err
-			}
-		}
-
-		if err := stream.Err(); err != nil {
-			return fmt.Errorf("stream error: %w", err)
+		if err := provider.Drain(ctx, stream, func() error {
+			return state.handleSSEEvent(stream.Value())
+		}); err != nil {
+			return err
 		}
 		if !state.terminalCompleted {
 			return errors.New("stream truncated: ended before interaction.completed")
@@ -244,12 +240,12 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 				s.emit(&models.OutputText{Text: item.TextContent.Text})
 			}
 		}
-	default:
+	case start.Step.FunctionCallStep != nil:
 		if s.fnCallIndex(start.Index) >= 0 {
 			s.flushAllFnCalls()
 		}
 		fc := start.Step.FunctionCallStep
-		if fc == nil || fc.ID == "" || fc.Name == "" {
+		if fc.ID == "" || fc.Name == "" {
 			return nil
 		}
 		s.thoughts.Put(fc.ID, s.pendingThoughts)
@@ -268,6 +264,8 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 			name:      fc.Name,
 			startArgs: startArgs,
 		})
+	default:
+		s.flushAllFnCalls()
 	}
 	return nil
 }

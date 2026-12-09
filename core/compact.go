@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -45,15 +46,14 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		return true
 	}
 
-	summary, err := r.summarizeMessagesWithPrompt(ctx,
+	summary, ok := r.trySummarize(ctx,
 		promptBeforeLastUserPrompt,
-		"summarizing",
+		"summarize", "summarizing",
 		"Summarizing messages before last user prompt to reduce context length...")
-	if err != nil {
-		if ctx.Err() != nil {
-			return false
-		}
-		r.warnf(ctx, "failed to summarize messages: %v", err)
+	if !ok {
+		return false
+	}
+	if summary == nil {
 		// Only take the last MaxMessagesBeforeUserPrompt messages as context,
 		// aligned to a user turn so providers do not reject a leading tool/model turn.
 		// If the tail contains no user/summary turn (e.g. a long multi-step tool run),
@@ -99,17 +99,16 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	if requested {
 		action, verb, prompt = "compact", "compacting", promptCompact
 		startLog = "Compacting conversation messages..."
-		if compactInstructions := strings.Join(notes, "\n"); compactInstructions != "" {
-			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
+		if len(notes) > 0 {
+			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + strings.Join(notes, "\n")
 		}
 	}
 
-	summary, err := r.summarizeMessagesWithPrompt(ctx, prompt, verb, startLog)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false
-		}
-		r.warnf(ctx, "failed to %s messages: %v", action, err)
+	summary, ok := r.trySummarize(ctx, prompt, action, verb, startLog)
+	if !ok {
+		return false
+	}
+	if summary == nil {
 		if maxSteps > 0 && r.step >= maxSteps-1 {
 			// Back off auto-compaction by another full step window rather than
 			// retrying a failing summarization call on every subsequent step.
@@ -161,6 +160,18 @@ func lastMessageIndex(messages []models.Message, match func(models.Message) bool
 	return -1
 }
 
+func (r *turnRunner) trySummarize(ctx context.Context, summaryPrompt, action, verb, startLog string) (*models.Summary, bool) {
+	summary, err := r.summarizeMessagesWithPrompt(ctx, summaryPrompt, verb, startLog)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		r.warnf(ctx, "failed to %s messages: %v", action, err)
+		return nil, true
+	}
+	return summary, true
+}
+
 func (r *turnRunner) summarizeMessagesWithPrompt(
 	ctx context.Context,
 	summaryPrompt, verb, startLog string,
@@ -177,7 +188,7 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		default:
 			status = "Failed"
 		}
-		r.emitBestEffort(ctx, &models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
+		r.emitAlways(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
 	}()
 	if !r.emit(ctx, &models.Spin{}) {
 		return nil, ctx.Err()
@@ -190,9 +201,9 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		sb     strings.Builder
 		sumErr error
 	)
-	for e := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request) {
+	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request, func(e models.Event) {
 		if sumErr != nil || ctx.Err() != nil {
-			continue
+			return
 		}
 		switch ev := e.(type) {
 		case *models.OutputText:
@@ -204,12 +215,9 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
 		}
-	}
-	if err := ctx.Err(); err != nil {
+	})
+	if err := cmp.Or(ctx.Err(), sumErr); err != nil {
 		return nil, err
-	}
-	if sumErr != nil {
-		return nil, sumErr
 	}
 	if strings.TrimSpace(sb.String()) == "" {
 		return nil, errors.New("summarization produced empty output")

@@ -118,13 +118,12 @@ func (ep *EventPrinter) takeRewrite() (string, bool) {
 	return text, ok
 }
 
-func (ep *EventPrinter) enterOutput(next outputKind) bool {
+func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 	prev := ep.currentOutput
-	isNew := prev != next || next == outputFnCall
-	ep.currentOutput = next
-	if !isNew {
-		return false
+	if prev == next && next != outputFnCall {
+		return
 	}
+	ep.currentOutput = next
 	switch prev {
 	case outputFnCall:
 		if next != outputFnArgs {
@@ -140,7 +139,14 @@ func (ep *EventPrinter) enterOutput(next outputKind) bool {
 	case outputReasoning, outputErr:
 		ep.printer.Print(printer.Reset, "\n")
 	}
-	return true
+	if len(header) > 0 {
+		ep.printer.Print(header...)
+	}
+}
+
+func formatTokens(u models.TokenUsage) string {
+	return fmt.Sprintf("in: %d (cached: %d) out: %d (reasoning: %d)",
+		u.InputTokens, u.InputTokensCached, u.OutputTokens, u.OutputTokensReasoning)
 }
 
 // Print renders a single streaming event to the underlying printer.
@@ -154,33 +160,24 @@ func (ep *EventPrinter) Print(event models.Event) {
 
 	switch e := event.(type) {
 	case *models.OutputText:
-		if ep.enterOutput(outputText) {
-			ep.printer.Print(badge(printer.BgWhite))
-		}
+		ep.enterOutput(outputText, badge(printer.BgWhite))
 		safe := sanitizeTerminal(e.Text)
 		ep.appendRewrite(safe)
 		ep.printer.Print(safe)
 	case *models.OutputReasoning:
-		if ep.enterOutput(outputReasoning) {
-			ep.printer.Print(badge(printer.BgBrightBlack), printer.ColorBrightBlack)
-		}
+		ep.enterOutput(outputReasoning, badge(printer.BgBrightBlack), printer.ColorBrightBlack)
 		ep.printer.Print(sanitizeTerminal(e.Reasoning))
 	case *models.OutputFnCall:
-		ep.enterOutput(outputFnCall)
+		ep.enterOutput(outputFnCall, printer.ColorBlue, "$ ", printer.ColorGreen, sanitizeTerminal(e.Name))
 		ep.toolCallName = e.Name
-		ep.printer.Print(printer.ColorBlue, "$ ", printer.ColorGreen, sanitizeTerminal(e.Name))
 	case *models.OutputFnArgs:
-		if ep.enterOutput(outputFnArgs) {
-			ep.printer.Print(printer.ColorCyan)
-		}
+		ep.enterOutput(outputFnArgs, printer.ColorCyan)
 		if ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName {
 			ep.appendRewrite(e.Args)
 		}
 		ep.printer.Print(sanitizeTerminal(e.Args))
 	case *models.OutputErr:
-		if ep.enterOutput(outputErr) {
-			ep.printer.Print(badge(printer.BgRed), printer.ColorRed)
-		}
+		ep.enterOutput(outputErr, badge(printer.BgRed), printer.ColorRed)
 		ep.printer.Print(sanitizeTerminal(e.Err))
 	case *models.Spin:
 		ep.enterOutput(outputNone)
@@ -196,9 +193,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 		ep.enterOutput(outputNone)
 		ep.totalTokens.Add(*e)
 		ep.printer.Print(badge(printer.BgYellow), printer.ColorYellow,
-			fmt.Sprintf("tokens in: %d (cached: %d) out: %d (reasoning: %d) | total in: %d (cached: %d) out: %d (reasoning: %d)",
-				e.InputTokens, e.InputTokensCached, e.OutputTokens, e.OutputTokensReasoning,
-				ep.totalTokens.InputTokens, ep.totalTokens.InputTokensCached, ep.totalTokens.OutputTokens, ep.totalTokens.OutputTokensReasoning),
+			"tokens "+formatTokens(*e)+" | total "+formatTokens(ep.totalTokens),
 			printer.Reset, "\n",
 		)
 	case *models.ToolCalls:
@@ -308,13 +303,15 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 	formatted, ok := "", false
 	switch toolCall.Name {
-	case models.LuaToolName:
-		if out, parsed := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); parsed {
-			formatted, ok = formatCommandOutput(0, out.Stderr, out.Stdout, out.Result), true
+	case models.BashToolName, models.LuaToolName:
+		type cmdOut struct {
+			Stdout   string `json:"stdout"`
+			Stderr   string `json:"stderr"`
+			ExitCode int    `json:"exit_code"`
+			Result   any    `json:"result"`
 		}
-	case models.BashToolName:
-		if out, parsed := unmarshalJSON[models.BashOutput](toolCall.Result, toolCall.Name+" output"); parsed {
-			formatted, ok = formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil), true
+		if out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output"); parsed {
+			formatted, ok = formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, out.Result), true
 		}
 	case models.AgentToolName:
 		if out, parsed := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); parsed {

@@ -11,13 +11,13 @@ import (
 
 func emptyEnv(string) (string, bool) { return "", false }
 
-func parseConfig(m mode, argv []string, lookupEnv func(string) (string, bool)) (*Settings, error) {
-	s, _, err := parse("ag", m, argv, lookupEnv)
+func parseConfig(a2aServer bool, argv []string, lookupEnv func(string) (string, bool)) (*Settings, error) {
+	s, _, err := parse("ag", a2aServer, argv, lookupEnv)
 	return s, err
 }
 
 func TestParseConfigFlagsAndValues(t *testing.T) {
-	s, err := parseConfig(modeCLI, []string{
+	s, err := parseConfig(false, []string{
 		"--llm-provider=openai",
 		"--max-steps-after-user-prompt", "-1",
 		"-s=my-session",
@@ -46,14 +46,14 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 }
 
 func TestParseConfigHelpAndDashValue(t *testing.T) {
-	if _, err := parseConfig(modeCLI, []string{"-h"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
+	if _, err := parseConfig(false, []string{"-h"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp for -h, got %v", err)
 	}
-	if _, err := parseConfig(modeCLI, []string{"--help"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
+	if _, err := parseConfig(false, []string{"--help"}, emptyEnv); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp for --help, got %v", err)
 	}
 
-	s, err := parseConfig(modeA2AServer, []string{
+	s, err := parseConfig(true, []string{
 		"--llm-provider", "anthropic",
 		"--a2a-description", "-h",
 	}, emptyEnv)
@@ -66,7 +66,7 @@ func TestParseConfigHelpAndDashValue(t *testing.T) {
 }
 
 func TestParseConfigSliceMissingValueErrors(t *testing.T) {
-	_, err := parseConfig(modeCLI, []string{
+	_, err := parseConfig(false, []string{
 		"--llm-provider", "anthropic",
 		"--skill-paths",
 	}, emptyEnv)
@@ -86,7 +86,7 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 		v, ok := env[k]
 		return v, ok
 	}
-	s, err := parseConfig(modeCLI, []string{
+	s, err := parseConfig(false, []string{
 		"--llm-provider=openai",
 		"--context-ttl=1h",
 		"--skill-paths=cli1",
@@ -107,7 +107,7 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 }
 
 func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
-	s, err := parseConfig(modeCLI, []string{"--llm-provider=openai"}, emptyEnv)
+	s, err := parseConfig(false, []string{"--llm-provider=openai"}, emptyEnv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
 		t.Fatalf("default DBPath = %q, want suffix %q", s.DBPath, wantSuffix)
 	}
 
-	s2, err := parseConfig(modeCLI, []string{"--llm-provider=openai", "--db-path=/tmp/custom.db"}, emptyEnv)
+	s2, err := parseConfig(false, []string{"--llm-provider=openai", "--db-path=/tmp/custom.db"}, emptyEnv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -126,13 +126,13 @@ func TestParseConfigDBPathDefaultAndOverride(t *testing.T) {
 }
 
 func TestParseConfigRejectsMalformedEarlierRepeatedFlag(t *testing.T) {
-	if _, err := parseConfig(modeCLI, []string{
+	if _, err := parseConfig(false, []string{
 		"--llm-provider=bogus",
 		"--llm-provider=openai",
 	}, emptyEnv); err == nil {
 		t.Fatal("expected error for invalid earlier --llm-provider value")
 	}
-	if _, err := parseConfig(modeCLI, []string{
+	if _, err := parseConfig(false, []string{
 		"--llm-provider=openai",
 		"--logging-enabled=notabool",
 		"--logging-enabled",
@@ -142,7 +142,7 @@ func TestParseConfigRejectsMalformedEarlierRepeatedFlag(t *testing.T) {
 }
 
 func TestParseConfigPositionalArgRejected(t *testing.T) {
-	if _, err := parseConfig(modeCLI, []string{"--llm-provider=openai", "extra"}, emptyEnv); err == nil {
+	if _, err := parseConfig(false, []string{"--llm-provider=openai", "extra"}, emptyEnv); err == nil {
 		t.Fatal("expected error for unexpected positional argument")
 	}
 }

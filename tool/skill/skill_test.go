@@ -65,7 +65,7 @@ func TestSkillMetadataAndSubsetClonesPreload(t *testing.T) {
 					"description": " Demo skill ",
 					"category":    " dev ",
 					"tags":        []any{"go", " ", 123},
-					"examples":    []string{"run demo"},
+					"examples":    []any{"run demo"},
 				},
 			},
 		},

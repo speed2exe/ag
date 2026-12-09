@@ -4,13 +4,18 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,8 +23,14 @@ import (
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2aclient/agentcard"
+	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
+	a2agrpcv0 "github.com/a2aproject/a2a-go/v2/a2agrpc/v0"
+	a2agrpcv1 "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/speed2exe/ag/internal/a2acompat"
 	"github.com/speed2exe/ag/tool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type agent struct {
@@ -36,6 +47,10 @@ type Clients struct {
 	closeOnce  sync.Once
 }
 
+func normalizeURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
 // New resolves agent cards and initializes A2A clients for each configured URL.
 // Failed URLs emit warnings via log and are skipped.
 func New(ctx context.Context, log func(string), urls []string) *Clients {
@@ -43,8 +58,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	unique := make([]string, 0, len(urls))
 	for _, u := range urls {
 		u = strings.TrimSpace(u)
-		norm := strings.TrimRight(u, "/")
-		if norm != "" && !seen[norm] {
+		if norm := normalizeURL(u); norm != "" && !seen[norm] {
 			seen[norm] = true
 			unique = append(unique, u)
 		}
@@ -143,32 +157,33 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	if trimmed == "" {
 		return nil, fmt.Errorf("unknown A2A agent %q; available agents: %s", target, c.summary())
 	}
-	key := strings.TrimRight(trimmed, "/")
-	if idx := slices.IndexFunc(c.agents, func(a *agent) bool {
-		return strings.TrimRight(a.URL, "/") == key
-	}); idx >= 0 {
-		return c.agents[idx].client, nil
-	}
-	if idx := slices.IndexFunc(c.agents, func(a *agent) bool {
-		return slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
-			return iface != nil && iface.URL != "" && strings.TrimRight(iface.URL, "/") == key
-		})
-	}); idx >= 0 {
-		return c.agents[idx].client, nil
-	}
-	var matched *agent
+	key := normalizeURL(trimmed)
+
+	var ifaceMatch, nameMatch *agent
+	nameMatches := 0
 	for _, a := range c.agents {
+		if normalizeURL(a.URL) == key {
+			return a.client, nil
+		}
+		if ifaceMatch == nil && slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+			return iface != nil && iface.URL != "" && normalizeURL(iface.URL) == key
+		}) {
+			ifaceMatch = a
+		}
 		if name := strings.TrimSpace(a.Card.Name); name != "" && name == trimmed {
-			if matched != nil {
-				return nil, fmt.Errorf("A2A agent name %q is ambiguous; specify one of: %s", target, c.summary())
-			}
-			matched = a
+			nameMatch = a
+			nameMatches++
 		}
 	}
-	if matched != nil {
-		return matched.client, nil
+	if ifaceMatch != nil {
+		return ifaceMatch.client, nil
 	}
-
+	if nameMatches > 1 {
+		return nil, fmt.Errorf("A2A agent name %q is ambiguous; specify one of: %s", target, c.summary())
+	}
+	if nameMatch != nil {
+		return nameMatch.client, nil
+	}
 	return nil, fmt.Errorf("unknown A2A agent %q; available agents: %s", target, c.summary())
 }
 
@@ -198,4 +213,134 @@ func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL strin
 		}
 	}
 	return nil, err
+}
+
+func newHTTPClient() *http.Client {
+	// Use ResponseHeaderTimeout instead of http.Client.Timeout so long-lived
+	// requests are bounded by context cancellation rather than a fixed timeout.
+	httpClient := &http.Client{
+		CheckRedirect: safeRedirectPolicy,
+	}
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := dt.Clone()
+		transport.ResponseHeaderTimeout = 3 * time.Minute
+		httpClient.Transport = transport
+	}
+	return httpClient
+}
+
+func newClientFactory(httpClient *http.Client) *a2aclient.Factory {
+	return a2aclient.NewFactory(
+		a2aclient.WithConfig(a2aclient.Config{
+			PreferredTransports: []a2acore.TransportProtocol{
+				a2acore.TransportProtocolJSONRPC,
+				a2acore.TransportProtocolHTTPJSON,
+				a2acore.TransportProtocolGRPC,
+			},
+		}),
+		a2aclient.WithJSONRPCTransport(httpClient),
+		a2aclient.WithRESTTransport(httpClient),
+		a2av0.WithJSONRPCTransport(a2av0.JSONRPCTransportConfig{Client: httpClient}),
+		a2av0.WithRESTTransport(a2av0.RESTTransportConfig{Client: httpClient}),
+		a2aclient.WithTransport(a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv1.NewGRPCTransport)),
+		a2aclient.WithCompatTransport(a2av0.Version, a2acore.TransportProtocolGRPC, grpcTransportFactory(a2agrpcv0.NewGRPCTransport)),
+	)
+}
+
+// safeRedirectPolicy restricts HTTP redirects to at most 10 hops on the same
+// hostname and rejects non-HTTP(S) schemes and HTTPS-to-HTTP downgrades.
+func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+	}
+	if len(via) > 0 {
+		orig, prev := via[0].URL, via[len(via)-1].URL
+		if strings.EqualFold(prev.Scheme, "https") && scheme != "https" {
+			return fmt.Errorf("disallowed redirect scheme downgrade to %q", req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {
+			return fmt.Errorf("disallowed cross-host redirect from %q to %q", orig.Hostname(), req.URL.Hostname())
+		}
+	}
+	return nil
+}
+
+func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transport) a2aclient.TransportFactory {
+	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2acore.AgentCard, iface *a2acore.AgentInterface) (a2aclient.Transport, error) {
+		_, target, useTLS, ok := parseInterfaceEndpoint(iface.URL, a2acore.TransportProtocolGRPC)
+		if !ok {
+			return nil, fmt.Errorf("invalid gRPC endpoint %q", iface.URL)
+		}
+		creds := insecure.NewCredentials()
+		if useTLS {
+			creds = credentials.NewTLS(&tls.Config{})
+		}
+		conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
+		if err != nil {
+			return nil, err
+		}
+		return newTransport(conn), nil
+	})
+}
+
+// filterSafeInterfaces drops remote-advertised interface URLs that use
+// disallowed schemes or redirect traffic to a different hostname than rawURL
+// (preventing SSRF via untrusted AgentCards while permitting multi-port
+// HTTP/gRPC endpoints on the same host).
+func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
+	baseURL, err := url.Parse(rawURL)
+	if err != nil || (baseURL.Scheme != "file" && baseURL.Hostname() == "") {
+		return fmt.Errorf("invalid configured agent URL %q", rawURL)
+	}
+	isFileCard, baseHost, requireTLS := baseURL.Scheme == "file", baseURL.Hostname(), baseURL.Scheme == "https"
+	card.SupportedInterfaces = slices.DeleteFunc(card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+		if iface == nil || iface.URL == "" {
+			return true
+		}
+		host, _, useTLS, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
+		return !ok || (requireTLS && !useTLS) || (!isFileCard && !strings.EqualFold(host, baseHost))
+	})
+	if len(card.SupportedInterfaces) == 0 {
+		return fmt.Errorf("no supported interfaces match configured host %q", baseHost)
+	}
+	return nil
+}
+
+func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (host, grpcTarget string, useTLS, ok bool) {
+	schemelessGRPC := !strings.Contains(rawURL, "://") && protocol == a2acore.TransportProtocolGRPC
+	if schemelessGRPC {
+		rawURL = "grpc://" + rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return "", "", false, false
+	}
+	if schemelessGRPC {
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || err != nil || port == 0 {
+			return "", "", false, false
+		}
+		host = u.Hostname()
+		addr, addrErr := netip.ParseAddr(host)
+		loopback := strings.EqualFold(host, "localhost") || (addrErr == nil && addr.IsLoopback())
+		return host, u.Host, !loopback, true
+	}
+	var defaultPort string
+	switch u.Scheme {
+	case "https", "grpcs":
+		useTLS, defaultPort = true, "443"
+	case "http", "grpc":
+		useTLS, defaultPort = false, "80"
+	default:
+		return "", "", false, false
+	}
+	if (u.Scheme == "grpc" || u.Scheme == "grpcs") && protocol != a2acore.TransportProtocolGRPC {
+		return "", "", false, false
+	}
+	host = u.Hostname()
+	return host, net.JoinHostPort(host, cmp.Or(u.Port(), defaultPort)), useTLS, true
 }

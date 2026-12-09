@@ -43,10 +43,12 @@ func (c *Client) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
-) <-chan models.Event {
+	emit func(models.Event),
+) {
 	inputItems := toResponsesInput(messages)
 	if len(inputItems) == 0 {
-		return provider.ErrorStream(errors.New("no non-empty messages to send to OpenAI API"))
+		provider.EmitError(emit, errors.New("no non-empty messages to send to OpenAI API"))
+		return
 	}
 	respTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
 		fn := &responses.FunctionToolParam{
@@ -60,7 +62,8 @@ func (c *Client) GenerateStream(
 		return responses.ToolUnionParam{OfFunction: fn}
 	})
 	if err != nil {
-		return provider.ErrorStream(err)
+		provider.EmitError(emit, err)
+		return
 	}
 	params := responses.ResponseNewParams{
 		Model: c.model,
@@ -73,41 +76,39 @@ func (c *Client) GenerateStream(
 		params.Instructions = openai.String(joined)
 	}
 
-	return provider.Stream(ctx, func(emit func(models.Event)) error {
+	provider.Stream(ctx, emit, func(send func(models.Event)) error {
 		stream := c.client.Responses.NewStreaming(ctx, params)
-		defer stream.Close()
-
 		var (
 			refusal   string
 			completed bool
 			usage     responses.ResponseUsage
 		)
 		defer func() {
-			provider.EmitUsage(emit, models.TokenUsage{
+			provider.EmitUsage(send, models.TokenUsage{
 				InputTokens:           int(usage.InputTokens),
 				InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
 				OutputTokens:          int(usage.OutputTokens),
 				OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
 			})
 		}()
-		for ctx.Err() == nil && stream.Next() {
+		if err := provider.Drain(ctx, stream, func() error {
 			ev := stream.Current()
 			switch ev.Type {
 			case "response.output_text.delta":
 				if ev.Delta.OfString != "" {
-					emit(&models.OutputText{Text: ev.Delta.OfString})
+					send(&models.OutputText{Text: ev.Delta.OfString})
 				}
 			case "response.refusal.done":
 				refusal = ev.Refusal
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 				if ev.Delta.OfString != "" {
-					emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
+					send(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
 				}
 			case "response.output_item.done":
 				if ev.Item.Type == "function_call" && ev.Item.CallID != "" && ev.Item.Name != "" {
-					emit(&models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name})
+					send(&models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name})
 					if ev.Item.Arguments != "" {
-						emit(&models.OutputFnArgs{Args: ev.Item.Arguments})
+						send(&models.OutputFnArgs{Args: ev.Item.Arguments})
 					}
 				}
 			case "response.completed":
@@ -125,10 +126,9 @@ func (c *Client) GenerateStream(
 			case "error":
 				return fmt.Errorf("response error: %s", cmp.Or(ev.Message, ev.Code, "unknown error"))
 			}
-		}
-
-		if err := stream.Err(); err != nil {
-			return fmt.Errorf("stream error: %w", err)
+			return nil
+		}); err != nil {
+			return err
 		}
 		if !completed {
 			return errors.New("stream truncated: ended before response.completed")

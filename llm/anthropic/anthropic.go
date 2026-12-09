@@ -22,13 +22,11 @@ const (
 	defaultThinkingBudgetTokens = int64(16000) // must be strictly less than defaultMaxTokens
 )
 
-type thoughtCache = provider.ThoughtCache[anthropic.ContentBlockParamUnion]
-
 // Client implements llm.Model backed by the Anthropic Messages streaming API.
 type Client struct {
 	client   anthropic.Client
 	model    string
-	thoughts thoughtCache
+	thoughts provider.ThoughtCache[anthropic.ContentBlockParamUnion]
 }
 
 // New creates a new Anthropic Client from s.
@@ -48,32 +46,28 @@ func New(s *setting.Settings) *Client {
 // TokenUsage.InputTokens reports total input tokens consistently with OpenAI
 // and Gemini.
 type usageAccumulator struct {
-	inputTokens           int
-	cacheCreationTokens   int
-	cacheReadTokens       int
-	outputTokens          int
-	outputTokensReasoning int
+	input, cacheCreate, cacheRead, output, reasoning int64
 }
 
 func (u *usageAccumulator) update(input, cacheCreate, cacheRead, output, reasoning int64) {
-	u.inputTokens = cmp.Or(int(max(input, 0)), u.inputTokens)
-	u.cacheCreationTokens = cmp.Or(int(max(cacheCreate, 0)), u.cacheCreationTokens)
-	u.cacheReadTokens = cmp.Or(int(max(cacheRead, 0)), u.cacheReadTokens)
-	u.outputTokens = cmp.Or(int(max(output, 0)), u.outputTokens)
-	u.outputTokensReasoning = cmp.Or(int(max(reasoning, 0)), u.outputTokensReasoning)
+	u.input = cmp.Or(max(input, 0), u.input)
+	u.cacheCreate = cmp.Or(max(cacheCreate, 0), u.cacheCreate)
+	u.cacheRead = cmp.Or(max(cacheRead, 0), u.cacheRead)
+	u.output = cmp.Or(max(output, 0), u.output)
+	u.reasoning = cmp.Or(max(reasoning, 0), u.reasoning)
 }
 
 func (u *usageAccumulator) toModel() models.TokenUsage {
 	return models.TokenUsage{
-		InputTokens:           u.inputTokens + u.cacheCreationTokens + u.cacheReadTokens,
-		InputTokensCached:     u.cacheReadTokens,
-		OutputTokens:          u.outputTokens,
-		OutputTokensReasoning: u.outputTokensReasoning,
+		InputTokens:           int(u.input + u.cacheCreate + u.cacheRead),
+		InputTokensCached:     int(u.cacheRead),
+		OutputTokens:          int(u.output),
+		OutputTokensReasoning: int(u.reasoning),
 	}
 }
 
 type streamState struct {
-	thoughts        *thoughtCache
+	thoughts        *provider.ThoughtCache[anthropic.ContentBlockParamUnion]
 	usage           usageAccumulator
 	stopReason      anthropic.StopReason
 	sawMessageStop  bool
@@ -170,10 +164,12 @@ func (c *Client) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
-) <-chan models.Event {
-	anthropicMsgs := toAnthropicMessages(messages, &c.thoughts, len(tools) > 0)
+	emit func(models.Event),
+) {
+	anthropicMsgs := c.toAnthropicMessages(messages, len(tools) > 0)
 	if len(anthropicMsgs) == 0 {
-		return provider.ErrorStream(errors.New("no non-empty messages to send to Anthropic API"))
+		provider.EmitError(emit, errors.New("no non-empty messages to send to Anthropic API"))
+		return
 	}
 	anthropicTools, err := provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
 		// Drop non-functional JSON Schema metadata like $schema to keep
@@ -189,7 +185,8 @@ func (c *Client) GenerateStream(
 		return anthropic.ToolUnionParam{OfTool: tp}
 	})
 	if err != nil {
-		return provider.ErrorStream(err)
+		provider.EmitError(emit, err)
+		return
 	}
 	params := anthropic.MessageNewParams{
 		Messages:     anthropicMsgs,
@@ -205,20 +202,19 @@ func (c *Client) GenerateStream(
 		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
 	}
 
-	return provider.Stream(ctx, func(emit func(models.Event)) error {
+	provider.Stream(ctx, emit, func(send func(models.Event)) error {
 		stream := c.client.Messages.NewStreaming(ctx, params)
-		defer stream.Close()
-
 		state := streamState{thoughts: &c.thoughts}
-		for ctx.Err() == nil && stream.Next() {
+		defer func() {
+			provider.EmitUsage(send, state.usage.toModel())
+		}()
+		if err := provider.Drain(ctx, stream, func() error {
 			if out := state.handleEvent(stream.Current()); out != nil {
-				emit(out)
+				send(out)
 			}
-		}
-
-		provider.EmitUsage(emit, state.usage.toModel())
-		if err := stream.Err(); err != nil {
-			return fmt.Errorf("stream error: %w", err)
+			return nil
+		}); err != nil {
+			return err
 		}
 		if !state.sawMessageStop && state.stopReason == "" {
 			return errors.New("stream truncated: ended before message completion")
@@ -269,7 +265,7 @@ func hasLeadingThought(blocks []anthropic.ContentBlockParamUnion) bool {
 	return len(blocks) > 0 && (blocks[0].OfThinking != nil || blocks[0].OfRedactedThinking != nil)
 }
 
-func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
+func (c *Client) toAnthropicMessages(messages []models.Message, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	appendRole := func(role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) {
 		if n := len(res); n > 0 && res[n-1].Role == role {
@@ -299,7 +295,7 @@ func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allo
 					))
 					continue
 				}
-				if cached := thoughts.Get(tc.CallId); len(cached) > 0 {
+				if cached := c.thoughts.Get(tc.CallId); len(cached) > 0 {
 					// Anthropic requires initial thinking/redacted_thinking blocks at
 					// the beginning of the assistant turn ahead of any text/tool_use.
 					if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {

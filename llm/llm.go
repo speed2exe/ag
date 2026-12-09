@@ -16,18 +16,19 @@ import (
 
 // Model abstracts a streaming LLM provider.
 //
-// GenerateStream initiates a model generation for the given system instructions,
-// available tools, and conversation history, returning a channel of streaming
-// models.Event values. The returned channel is closed when the turn finishes
-// or ctx is cancelled. Provider and transport errors are emitted on the channel
-// as *models.OutputErr events. Providers panic on unknown models.Message types.
+// GenerateStream executes a model generation for the given system instructions,
+// available tools, and conversation history, invoking emit for each streaming
+// models.Event until the turn finishes or ctx is cancelled. Provider and
+// transport errors are emitted as *models.OutputErr events. Providers panic on
+// unknown models.Message types.
 type Model interface {
 	GenerateStream(
 		ctx context.Context,
 		instructions []string,
 		tools []*tool.Tool,
 		messages []models.Message,
-	) <-chan models.Event
+		emit func(models.Event),
+	)
 }
 
 // New constructs the Model configured by s.LlmProvider.

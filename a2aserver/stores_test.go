@@ -9,6 +9,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool/skill"
@@ -106,14 +107,15 @@ func TestValidatePushConfigRejectsNonHTTP(t *testing.T) {
 		"http://",
 		"javascript:alert(1)",
 	}
+	store := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
 	for _, u := range bad {
-		if err := validatePushConfig(&a2a.PushConfig{URL: u}); err == nil {
-			t.Fatalf("validatePushConfig(%q) = nil, want error", u)
+		if _, err := store.Save(t.Context(), "t1", &a2a.PushConfig{URL: u}); !errors.Is(err, a2a.ErrInvalidParams) {
+			t.Fatalf("Save(%q) = %v, want ErrInvalidParams", u, err)
 		}
 	}
 	for _, u := range []string{"http://localhost:9000/hook", "https://example.com/cb"} {
-		if err := validatePushConfig(&a2a.PushConfig{URL: u}); err != nil {
-			t.Fatalf("validatePushConfig(%q) = %v, want nil", u, err)
+		if _, err := store.Save(t.Context(), "t1", &a2a.PushConfig{URL: u}); err != nil {
+			t.Fatalf("Save(%q) = %v, want nil", u, err)
 		}
 	}
 }
@@ -139,20 +141,17 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 	streamCtx, cancelStream := context.WithCancel(t.Context())
 	defer cancelStream()
 
-	events := make(chan models.Event, 2)
-	events <- &models.OutputText{Text: strings.Repeat("a", maxJSONBufferBytes+1)}
-	close(events)
-
 	sink := &artifactSink{
 		outputMediaType: jsonOutputMimeType,
 		yield:           func(a2a.Event, error) bool { return true },
 	}
-	lastErr, stopped := consumeEventStream(t.Context(), cancelStream, events, sink, nil)
-	if stopped {
+	consumer := &eventConsumer{runCtx: t.Context(), cancelStream: cancelStream, sink: sink}
+	consumer.handle(&models.OutputText{Text: strings.Repeat("a", maxJSONBufferBytes+1)})
+	if consumer.stopped {
 		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
 	}
-	if _, ok := errors.AsType[clientVisibleError](lastErr); !ok || !strings.Contains(lastErr.Error(), "exceeded maximum size") {
-		t.Fatalf("lastErr=%v, want clientVisibleError with size-limit message", lastErr)
+	if !errors.Is(consumer.err, errJSONResponseTooLarge) {
+		t.Fatalf("err=%v, want errJSONResponseTooLarge", consumer.err)
 	}
 	if streamCtx.Err() == nil {
 		t.Fatalf("expected streamCtx to be cancelled on overflow")
@@ -160,16 +159,13 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 }
 
 func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
-	ch := make(chan models.Event, 8)
-	ch <- &models.OutputText{Text: "Checking files..."}
-	ch <- &models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}}
-	ch <- &models.OutputText{Text: `{"ok":true}`}
-	close(ch)
-
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
-	lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, nil)
-	if lastErr != nil || stopped {
-		t.Fatalf("lastErr=%v stopped=%v", lastErr, stopped)
+	consumer := &eventConsumer{runCtx: t.Context(), cancelStream: func() {}, sink: sink}
+	consumer.handle(&models.OutputText{Text: "Checking files..."})
+	consumer.handle(&models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}})
+	consumer.handle(&models.OutputText{Text: `{"ok":true}`})
+	if consumer.err != nil || consumer.stopped {
+		t.Fatalf("err=%v stopped=%v", consumer.err, consumer.stopped)
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
@@ -189,7 +185,7 @@ func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
 }
 
 func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *testing.T) {
-	v := &sendValidationInterceptor{outputModes: parseOutputModes([]string{"text/plain"})}
+	v := &agentExecutor{outputModes: parseOutputModes([]string{"text/plain"})}
 	badMode := &a2a.SendMessageRequest{
 		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
 		Config:  &a2a.SendMessageConfig{AcceptedOutputModes: []string{"application/pdf"}},
@@ -248,14 +244,13 @@ func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *test
 
 func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	exec := newAgentExecutor(nil, nil, []string{"text/plain"})
-	ctx, cancel := context.WithCancelCause(t.Context())
-	run := &activeRun{cancel: cancel, done: make(chan struct{})}
-	if !exec.registerRun("t1", run) {
-		t.Fatal("registerRun failed")
+	ctx, cleanup, ok := exec.startRun(t.Context(), "t1")
+	if !ok {
+		t.Fatal("startRun failed")
 	}
 	go func() {
 		<-ctx.Done()
-		close(run.done)
+		cleanup()
 	}()
 	shutdownCtx, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
@@ -263,7 +258,7 @@ func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	if !errors.Is(context.Cause(ctx), errServerShuttingDown) {
 		t.Fatalf("context.Cause(ctx) = %v, want errServerShuttingDown", context.Cause(ctx))
 	}
-	if exec.registerRun("t2", &activeRun{cancel: func(error) {}, done: make(chan struct{})}) {
-		t.Fatal("expected registerRun to reject after shutdown")
+	if _, _, ok := exec.startRun(t.Context(), "t2"); ok {
+		t.Fatal("expected startRun to reject after shutdown")
 	}
 }

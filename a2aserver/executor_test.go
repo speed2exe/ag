@@ -25,7 +25,7 @@ import (
 )
 
 type stubModel struct {
-	fn func(ctx context.Context) <-chan models.Event
+	fn func(ctx context.Context, emit func(models.Event))
 }
 
 func (m *stubModel) GenerateStream(
@@ -33,8 +33,9 @@ func (m *stubModel) GenerateStream(
 	_ []string,
 	_ []*tool.Tool,
 	_ []models.Message,
-) <-chan models.Event {
-	return m.fn(ctx)
+	emit func(models.Event),
+) {
+	m.fn(ctx, emit)
 }
 
 func newTestStores(t *testing.T) (*taskstore.InMemory, *store.Store) {
@@ -54,16 +55,11 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	var drained atomic.Int32
 
 	model := &stubModel{
-		fn: func(ctx context.Context) <-chan models.Event {
-			ch := make(chan models.Event)
-			go func() {
-				defer close(ch)
-				started <- struct{}{}
-				<-ctx.Done()
-				time.Sleep(25 * time.Millisecond)
-				drained.Add(1)
-			}()
-			return ch
+		fn: func(ctx context.Context, _ func(models.Event)) {
+			started <- struct{}{}
+			<-ctx.Done()
+			time.Sleep(25 * time.Millisecond)
+			drained.Add(1)
 		},
 	}
 
@@ -187,13 +183,8 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 
 func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 	model := &stubModel{
-		fn: func(ctx context.Context) <-chan models.Event {
-			ch := make(chan models.Event)
-			go func() {
-				defer close(ch)
-				<-ctx.Done()
-			}()
-			return ch
+		fn: func(ctx context.Context, _ func(models.Event)) {
+			<-ctx.Done()
 		},
 	}
 
@@ -387,16 +378,12 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 			var inputReq atomic.Pointer[requestInputInput]
 			inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
 
-			ch := make(chan models.Event, 2)
-			ch <- &models.OutputText{Text: `{"ignored": true}`}
-			ch <- &models.OutputText{Text: "more ignored text"}
-			close(ch)
-
 			sink, artifacts := newRecordingArtifactSink(mediaType)
-
-			lastErr, stopped := consumeEventStream(t.Context(), func() {}, ch, sink, &inputReq)
-			if lastErr != nil || stopped {
-				t.Fatalf("lastErr=%v stopped=%v", lastErr, stopped)
+			consumer := &eventConsumer{runCtx: t.Context(), cancelStream: func() {}, sink: sink, inputReq: &inputReq}
+			consumer.handle(&models.OutputText{Text: `{"ignored": true}`})
+			consumer.handle(&models.OutputText{Text: "more ignored text"})
+			if consumer.err != nil || consumer.stopped {
+				t.Fatalf("err=%v stopped=%v", consumer.err, consumer.stopped)
 			}
 			if len(*artifacts) != 0 || sink.artifactID != "" {
 				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(*artifacts), sink.artifactID)

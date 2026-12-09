@@ -16,11 +16,6 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-var (
-	defaultInputModes  = []string{"text/plain", "text/markdown", "application/json", "application/octet-stream"}
-	defaultOutputModes = []string{"text/plain", "text/markdown", "application/json"}
-)
-
 // buildAgentCards constructs the public and optional authenticated extended
 // AgentCard from server settings, loaded SKILL.md definitions, tools, active
 // transport endpoints, and optional JSON override files.
@@ -51,8 +46,8 @@ func buildAgentCards(
 		Description:          s.A2aServerDescription,
 		Version:              s.A2aServerVersion,
 		SupportedInterfaces:  interfaces,
-		DefaultInputModes:    slices.Clone(defaultInputModes),
-		DefaultOutputModes:   slices.Clone(defaultOutputModes),
+		DefaultInputModes:    []string{"text/plain", "text/markdown", "application/json", "application/octet-stream"},
+		DefaultOutputModes:   []string{"text/plain", "text/markdown", "application/json"},
 		Skills:               cardSkills,
 		SecuritySchemes:      secSchemes,
 		SecurityRequirements: secReqs,
@@ -68,9 +63,8 @@ func buildAgentCards(
 	}
 
 	if hasExtended {
-		cp := *publicCard
-		cp.Skills = slices.Clone(publicCard.Skills)
-		extendedCard = &cp
+		extendedCard = new(*publicCard)
+		extendedCard.Skills = slices.Clone(publicCard.Skills)
 		if s.A2aServerExtendedCardPath != "" {
 			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err
