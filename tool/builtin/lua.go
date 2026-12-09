@@ -49,13 +49,12 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 
 	name := C.CString(input.Name)
 	defer C.free(unsafe.Pointer(name))
-	script := C.CBytes([]byte(input.Script))
-	defer C.free(script)
 
 	var sess C.ag_lua_session
 	defer C.ag_lua_close(&sess)
 
-	errMsg := C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelPtr)
+	scriptPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(input.Script)))
+	errMsg := C.ag_lua_run(&sess, name, scriptPtr, C.size_t(len(input.Script)), cancelPtr)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -150,7 +149,7 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 	}
 	values := make([]any, resultCount)
 	for index := range values {
-		val, err := d.readValue(C.int(index-resultCount), 0)
+		val, err := d.readValue(C.int(index+1), 0)
 		if err != nil {
 			return nil, err
 		}

@@ -26,7 +26,6 @@ const mcpConnectTimeout = 30 * time.Second
 
 type serverConfig struct {
 	path string
-	name string
 
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
@@ -92,7 +91,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 			recLog := func(format string, args ...any) {
 				r.logs = append(r.logs, fmt.Sprintf(format, args...))
 			}
-			session, tools, err := connectServer(serverCtx, recLog, cfg)
+			session, tools, err := connectServer(serverCtx, recLog, serverName, cfg)
 			if err != nil {
 				recLog("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
 				return
@@ -133,7 +132,6 @@ func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfi
 			if v == nil {
 				continue
 			}
-			v.name = k
 			v.path = path
 			merged[k] = v
 		}
@@ -176,7 +174,7 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 	}
 }
 
-func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {
+func connectServer(ctx context.Context, logf func(string, ...any), serverName string, cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {
 	transport, err := buildTransport(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -196,15 +194,15 @@ func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverCo
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to list tools: %w", err)
 		}
-		t, err := convertGoSDKTool(session, cfg.name, mt)
+		t, err := convertGoSDKTool(session, serverName, mt)
 		if err != nil {
-			logf("warning: MCP config server %q: failed to convert tool %q: %v; skipping\n", cfg.name, mt.Name, err)
+			logf("warning: MCP config server %q: failed to convert tool %q: %v; skipping\n", serverName, mt.Name, err)
 			continue
 		}
 		tools = append(tools, t)
 	}
 
-	logf("loaded MCP server from file: %s %q (%d tools)\n", cfg.path, cfg.name, len(tools))
+	logf("loaded MCP server from file: %s %q (%d tools)\n", cfg.path, serverName, len(tools))
 	if len(tools) == 0 {
 		return nil, nil, nil
 	}

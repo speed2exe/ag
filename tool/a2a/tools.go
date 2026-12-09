@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
@@ -26,9 +25,19 @@ func (c *Clients) Tools() []*tool.Tool {
 }
 
 func (c *Clients) buildTools() []*tool.Tool {
+	partSchema, err := jsonschema.For[partInput](nil)
+	if err != nil {
+		panic(fmt.Errorf("failed to generate part json schema: %w", err))
+	}
+	sendSchemaOpts := &jsonschema.ForOptions{
+		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+			reflect.TypeFor[a2acore.Part](): partSchema,
+		},
+	}
 	return []*tool.Tool{
 		newTool(c, "send_message",
 			"Send a message to an A2A agent. Creates a new task, continues an existing task when taskId is set, or returns a direct message response.",
+			sendSchemaOpts,
 			func(client *a2aclient.Client, ctx context.Context, in *sendMessageInput) (*a2acore.StreamResponse, error) {
 				req, err := in.toRequest()
 				if err != nil {
@@ -42,12 +51,15 @@ func (c *Clients) buildTools() []*tool.Tool {
 			}),
 		newTool(c, "get_task",
 			"Get the current state, status, artifacts, and optional history of a task from an A2A agent.",
+			nil,
 			(*a2aclient.Client).GetTask),
 		newTool(c, "list_tasks",
 			"List tasks from an A2A agent with optional filtering (status: TASK_STATE_SUBMITTED, TASK_STATE_WORKING, TASK_STATE_COMPLETED, TASK_STATE_FAILED, TASK_STATE_CANCELED, TASK_STATE_INPUT_REQUIRED, TASK_STATE_REJECTED, TASK_STATE_AUTH_REQUIRED; statusTimestampAfter: RFC3339) and pagination.",
+			nil,
 			(*a2aclient.Client).ListTasks),
 		newTool(c, "cancel_task",
 			"Request cancellation of an ongoing task on an A2A agent.",
+			nil,
 			(*a2aclient.Client).CancelTask),
 	}
 }
@@ -57,38 +69,22 @@ type a2aInput[Req any] struct {
 	Req      Req    `json:",embed"`
 }
 
-var partSchemaOpts = func() *jsonschema.ForOptions {
-	partSchema, err := jsonschema.For[partInput](nil)
-	if err != nil {
-		panic(fmt.Errorf("failed to generate part json schema: %w", err))
-	}
-	return &jsonschema.ForOptions{
-		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
-			reflect.TypeFor[a2acore.Part](): partSchema,
-		},
-	}
-}()
-
 func newTool[Req, Out any](
 	c *Clients,
 	name, desc string,
+	schemaOpts *jsonschema.ForOptions,
 	fn func(*a2aclient.Client, context.Context, *Req) (*Out, error),
 ) *tool.Tool {
 	fullName := ToolPrefix + name
-	s, err := jsonschema.For[Req](partSchemaOpts)
+	s, err := jsonschema.For[Req](schemaOpts)
 	if err != nil {
 		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", fullName, err))
-	}
-	if s.Properties == nil {
-		s.Properties = make(map[string]*jsonschema.Schema)
 	}
 	s.Properties["agent_url"] = &jsonschema.Schema{
 		Type:        "string",
 		Description: "URL of the A2A agent (from the agent cards listed in instructions).",
 	}
-	if !slices.Contains(s.Required, "agent_url") {
-		s.Required = slices.Insert(s.Required, 0, "agent_url")
-	}
+	s.Required = append([]string{"agent_url"}, s.Required...)
 
 	return tool.NewJSONToolWithSchema(fullName, desc, s, func(ctx context.Context, in *a2aInput[Req]) (*Out, error) {
 		client, err := c.resolveClient(in.AgentURL)

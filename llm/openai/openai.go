@@ -37,50 +37,6 @@ func New(s *setting.Settings) *Client {
 	}
 }
 
-type streamState struct {
-	emit      func(models.Event)
-	refusal   string
-	completed bool
-	usage     responses.ResponseUsage
-}
-
-func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion) error {
-	switch ev.Type {
-	case "response.output_text.delta":
-		if ev.Delta.OfString != "" {
-			s.emit(&models.OutputText{Text: ev.Delta.OfString})
-		}
-	case "response.refusal.done":
-		s.refusal = ev.Refusal
-	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-		if ev.Delta.OfString != "" {
-			s.emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
-		}
-	case "response.output_item.done":
-		if ev.Item.Type == "function_call" && ev.Item.CallID != "" && ev.Item.Name != "" {
-			s.emit(&models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name})
-			if ev.Item.Arguments != "" {
-				s.emit(&models.OutputFnArgs{Args: ev.Item.Arguments})
-			}
-		}
-	case "response.completed":
-		s.completed = true
-		s.usage = ev.Response.Usage
-		if s.refusal != "" {
-			return fmt.Errorf("response refused: %s", s.refusal)
-		}
-	case "response.incomplete":
-		s.usage = ev.Response.Usage
-		return fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
-	case "response.failed":
-		s.usage = ev.Response.Usage
-		return fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
-	case "error":
-		return fmt.Errorf("response error: %s", cmp.Or(ev.Message, ev.Code, "unknown error"))
-	}
-	return nil
-}
-
 // GenerateStream streams an OpenAI Responses API generation as models.Event values.
 func (c *Client) GenerateStream(
 	ctx context.Context,
@@ -121,25 +77,60 @@ func (c *Client) GenerateStream(
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 
-		state := streamState{emit: emit}
+		var (
+			refusal   string
+			completed bool
+			usage     responses.ResponseUsage
+		)
 		defer func() {
 			provider.EmitUsage(emit, models.TokenUsage{
-				InputTokens:           int(state.usage.InputTokens),
-				InputTokensCached:     int(state.usage.InputTokensDetails.CachedTokens),
-				OutputTokens:          int(state.usage.OutputTokens),
-				OutputTokensReasoning: int(state.usage.OutputTokensDetails.ReasoningTokens),
+				InputTokens:           int(usage.InputTokens),
+				InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
+				OutputTokens:          int(usage.OutputTokens),
+				OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
 			})
 		}()
 		for ctx.Err() == nil && stream.Next() {
-			if err := state.handleEvent(stream.Current()); err != nil {
-				return err
+			ev := stream.Current()
+			switch ev.Type {
+			case "response.output_text.delta":
+				if ev.Delta.OfString != "" {
+					emit(&models.OutputText{Text: ev.Delta.OfString})
+				}
+			case "response.refusal.done":
+				refusal = ev.Refusal
+			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+				if ev.Delta.OfString != "" {
+					emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
+				}
+			case "response.output_item.done":
+				if ev.Item.Type == "function_call" && ev.Item.CallID != "" && ev.Item.Name != "" {
+					emit(&models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name})
+					if ev.Item.Arguments != "" {
+						emit(&models.OutputFnArgs{Args: ev.Item.Arguments})
+					}
+				}
+			case "response.completed":
+				completed = true
+				usage = ev.Response.Usage
+				if refusal != "" {
+					return fmt.Errorf("response refused: %s", refusal)
+				}
+			case "response.incomplete":
+				usage = ev.Response.Usage
+				return fmt.Errorf("response incomplete: %s", cmp.Or(ev.Response.IncompleteDetails.Reason, "unknown reason"))
+			case "response.failed":
+				usage = ev.Response.Usage
+				return fmt.Errorf("response failed: %s", cmp.Or(ev.Response.Error.Message, string(ev.Response.Error.Code), "unknown error"))
+			case "error":
+				return fmt.Errorf("response error: %s", cmp.Or(ev.Message, ev.Code, "unknown error"))
 			}
 		}
 
 		if err := stream.Err(); err != nil {
 			return fmt.Errorf("stream error: %w", err)
 		}
-		if !state.completed {
+		if !completed {
 			return errors.New("stream truncated: ended before response.completed")
 		}
 		return nil

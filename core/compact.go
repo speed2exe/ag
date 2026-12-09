@@ -81,7 +81,7 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 }
 
 // maybeCompactMessages compacts or checkpoints r.messages when requested by the
-// compact tool or when completed loop steps reach nextAutoCompactStep.
+// compact tool or when completed loop steps reach MaxStepsAfterUserPrompt.
 // Returns false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	r.mu.Lock()
@@ -89,14 +89,10 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	r.compactRequested = false
 	r.compactNotes = nil
 	r.mu.Unlock()
-	if !requested && (r.nextAutoCompactStep <= 0 || r.step < r.nextAutoCompactStep) {
+	maxSteps := r.agent.MaxStepsAfterUserPrompt
+	if !requested && (maxSteps <= 0 || r.step < maxSteps) {
 		return true
 	}
-
-	lastUserIdx := lastMessageIndex(r.messages, func(msg models.Message) bool {
-		_, ok := msg.(*models.UserPrompt)
-		return ok
-	})
 
 	action, verb, prompt := "summarize", "summarizing", promptAfterLastUserPrompt
 	startLog := "Summarizing messages after last user prompt to reduce context length..."
@@ -114,21 +110,27 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 			return false
 		}
 		r.warnf(ctx, "failed to %s messages: %v", action, err)
-		if r.nextAutoCompactStep > 0 && r.step >= r.nextAutoCompactStep-1 {
+		if maxSteps > 0 && r.step >= maxSteps-1 {
 			// Back off auto-compaction by another full step window rather than
 			// retrying a failing summarization call on every subsequent step.
-			r.nextAutoCompactStep = r.step + r.agent.MaxStepsAfterUserPrompt
+			r.step = 0
 		}
 		return true
 	}
 
-	if requested {
+	lastUserIdx := lastMessageIndex(r.messages, func(msg models.Message) bool {
+		_, ok := msg.(*models.UserPrompt)
+		return ok
+	})
+	switch {
+	case lastUserIdx < 0:
+		r.messages = []models.Message{summary}
+	case requested:
 		r.messages = []models.Message{r.messages[lastUserIdx], summary}
-	} else {
+	default:
 		r.messages = append(slices.Clip(r.messages[:lastUserIdx+1]), summary)
 	}
 	r.step = 0
-	r.nextAutoCompactStep = r.agent.MaxStepsAfterUserPrompt
 	return r.emit(ctx, &models.Spin{})
 }
 

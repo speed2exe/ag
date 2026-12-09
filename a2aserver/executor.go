@@ -88,141 +88,133 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield(nil, err)
 			return
 		}
-		e.executeTurn(ctx, execCtx, outputMediaType, prompt, yield)
-	}
-}
 
-func (e *agentExecutor) executeTurn(
-	ctx context.Context,
-	execCtx *a2asrv.ExecutorContext,
-	outputMediaType string,
-	prompt string,
-	yield func(a2a.Event, error) bool,
-) {
-	runCtx, cancel := context.WithCancelCause(ctx)
-	run := &activeRun{cancel: cancel, done: make(chan struct{})}
-	if !e.registerRun(execCtx.TaskID, run) {
-		cancel(nil)
-		yield(nil, errServerShuttingDown)
-		return
-	}
-	defer func() {
-		cancel(nil)
-		e.mu.Lock()
-		if e.active[execCtx.TaskID] == run {
-			delete(e.active, execCtx.TaskID)
+		runCtx, cancel := context.WithCancelCause(ctx)
+		run := &activeRun{cancel: cancel, done: make(chan struct{})}
+		if !e.registerRun(execCtx.TaskID, run) {
+			cancel(nil)
+			yield(nil, errServerShuttingDown)
+			return
 		}
-		e.mu.Unlock()
-		close(run.done)
-	}()
+		defer func() {
+			cancel(nil)
+			e.mu.Lock()
+			if e.active[execCtx.TaskID] == run {
+				delete(e.active, execCtx.TaskID)
+			}
+			e.mu.Unlock()
+			close(run.done)
+		}()
 
-	var yieldStopped, finished bool
-	taskSubmitted := execCtx.StoredTask != nil
-	emit := func(ev a2a.Event, err error) bool {
-		if !yieldStopped && yield(ev, err) {
-			return true
+		var yieldStopped, finished bool
+		taskSubmitted := execCtx.StoredTask != nil
+		emit := func(ev a2a.Event, err error) bool {
+			if !yieldStopped && yield(ev, err) {
+				return true
+			}
+			yieldStopped = true
+			return false
 		}
-		yieldStopped = true
-		return false
-	}
-	defer func() {
-		if !finished && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
-			if taskSubmitted {
-				emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
-			} else {
-				emit(nil, errServerShuttingDown)
+		defer func() {
+			if !finished && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
+				if taskSubmitted {
+					emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+				} else {
+					emit(nil, errServerShuttingDown)
+				}
+			}
+		}()
+
+		if !taskSubmitted {
+			if runCtx.Err() != nil {
+				return
+			}
+			submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
+			submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
+			if !emit(submitted, nil) {
+				return
+			}
+			taskSubmitted = true
+		}
+
+		// Serialize turns per context before transitioning from submitted to working.
+		contextKey := scopedContextKey(ctx, execCtx.ContextID)
+		sessionKey := a2aSessionPrefix + contextKey
+		unlock, err := e.ctxLocks.lock(runCtx, contextKey)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if runCtx.Err() != nil || !emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+			return
+		}
+
+		streamCtx, cancelStream := context.WithCancel(runCtx)
+		var inputReq atomic.Pointer[requestInputInput]
+		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
+
+		var prevAgCtxID string
+		if e.store != nil {
+			if prevAgCtxID, err = e.store.GetSession(sessionKey); err != nil {
+				slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
 			}
 		}
-	}()
+		eventStream, getNextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
-	if !taskSubmitted {
+		sink := &artifactSink{
+			execCtx:         execCtx,
+			outputMediaType: outputMediaType,
+			yield:           emit,
+		}
+
+		runErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, &inputReq)
+		if runCtx.Err() != nil || stopped {
+			return
+		}
+
+		finish := func(ev a2a.Event) {
+			finished = true
+			emit(ev, nil)
+		}
+
+		if runErr != nil {
+			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", runErr)
+			clientMsg := genericFailureMessage
+			if _, ok := errors.AsType[clientVisibleError](runErr); ok {
+				clientMsg = runErr.Error()
+			}
+			if !sink.finish(true) {
+				return
+			}
+			errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
+			finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
+			return
+		}
+
+		if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" && e.store != nil {
+			if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
+				slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
+			}
+		}
+
 		if runCtx.Err() != nil {
 			return
 		}
-		submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
-		submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
-		if !emit(submitted, nil) {
+		if req := inputReq.Load(); req != nil {
+			// Avoid duplicating the clarification question as a separate "response"
+			// artifact if nothing has been streamed out yet; if an artifact was
+			// already started, finalize it cleanly with LastChunk=true.
+			if sink.artifactID != "" && !sink.finish(false) {
+				return
+			}
+			finish(buildInputRequiredEvent(execCtx, outputMediaType, req))
 			return
 		}
-		taskSubmitted = true
-	}
-
-	// Serialize turns per context before transitioning from submitted to working.
-	contextKey := scopedContextKey(ctx, execCtx.ContextID)
-	unlock, err := e.ctxLocks.lock(runCtx, contextKey)
-	if err != nil {
-		return
-	}
-	defer unlock()
-	if runCtx.Err() != nil || !emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
-		return
-	}
-
-	streamCtx, cancelStream := context.WithCancel(runCtx)
-	var inputReq atomic.Pointer[requestInputInput]
-	genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
-
-	var prevAgCtxID string
-	if e.store != nil {
-		if prevAgCtxID, err = e.store.GetSession(a2aSessionPrefix + contextKey); err != nil {
-			slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
-		}
-	}
-	eventStream, getNextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt)
-
-	sink := &artifactSink{
-		execCtx:         execCtx,
-		outputMediaType: outputMediaType,
-		yield:           emit,
-	}
-
-	runErr, stopped := consumeEventStream(runCtx, cancelStream, eventStream, sink, &inputReq)
-	if runCtx.Err() != nil || stopped {
-		return
-	}
-
-	finish := func(ev a2a.Event) {
-		finished = true
-		emit(ev, nil)
-	}
-
-	if runErr != nil {
-		slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", runErr)
-		clientMsg := genericFailureMessage
-		if _, ok := errors.AsType[clientVisibleError](runErr); ok {
-			clientMsg = runErr.Error()
-		}
-		if !sink.finish(true) {
+		if !sink.finish(false) {
 			return
 		}
-		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
-		finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
-		return
+		finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
 	}
-
-	if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" && e.store != nil {
-		if err := e.store.SaveSession(a2aSessionPrefix+contextKey, nextAgCtxID); err != nil {
-			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
-		}
-	}
-
-	if runCtx.Err() != nil {
-		return
-	}
-	if req := inputReq.Load(); req != nil {
-		// Avoid duplicating the clarification question as a separate "response"
-		// artifact if nothing has been streamed out yet; if an artifact was
-		// already started, finalize it cleanly with LastChunk=true.
-		if sink.artifactID != "" && !sink.finish(false) {
-			return
-		}
-		finish(buildInputRequiredEvent(execCtx, outputMediaType, req))
-		return
-	}
-	if !sink.finish(false) {
-		return
-	}
-	finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
 }
 
 func consumeEventStream(
@@ -488,22 +480,21 @@ type requestInputInput struct {
 	Metadata map[string]any `json:"metadata,omitempty" jsonschema:"Optional structured metadata to include with the input-required status update."`
 }
 
-type requestInputOutput struct {
-	Message string `json:"message"`
-}
-
 type inputRequestKey struct{}
 
 // requestInputTool returns the built-in A2A server tool that lets the agent
 // explicitly transition the active A2A task into TASK_STATE_INPUT_REQUIRED
 // when additional user input or clarification is needed to continue.
 func requestInputTool() *tool.Tool {
+	type output struct {
+		Message string `json:"message"`
+	}
 	return tool.NewJSONTool(
 		requestInputToolName,
 		"Request follow-up input from the A2A client and pause the current task in TASK_STATE_INPUT_REQUIRED state. "+
 			"Use this when you cannot complete the request without clarification, confirmation, or missing information from the caller. "+
 			"After calling this tool, stop calling additional tools and present the question clearly.",
-		func(ctx context.Context, in *requestInputInput) (*requestInputOutput, error) {
+		func(ctx context.Context, in *requestInputInput) (*output, error) {
 			prompt := strings.TrimSpace(in.Prompt)
 			if prompt == "" {
 				return nil, errors.New("prompt is required")
@@ -513,7 +504,7 @@ func requestInputTool() *tool.Tool {
 				return nil, errors.New("not running inside an A2A task execution")
 			}
 			req.Store(&requestInputInput{Prompt: prompt, Metadata: in.Metadata})
-			return &requestInputOutput{
+			return &output{
 				Message: "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
 			}, nil
 		},

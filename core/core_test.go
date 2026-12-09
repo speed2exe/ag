@@ -202,17 +202,16 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
 			},
-			events:              events,
-			messages:            history,
-			compactRequested:    true,
-			step:                1,
-			nextAutoCompactStep: 5,
+			events:           events,
+			messages:         history,
+			compactRequested: true,
+			step:             1,
 		}
 		if ok := runner.maybeCompactMessages(t.Context()); !ok {
 			t.Fatal("maybeCompactMessages returned false")
 		}
-		if runner.step != 0 || runner.nextAutoCompactStep != 5 {
-			t.Fatalf("post-compact step=%d nextAutoCompactStep=%d, want 0, 5", runner.step, runner.nextAutoCompactStep)
+		if runner.step != 0 {
+			t.Fatalf("post-compact step=%d, want 0", runner.step)
 		}
 		if len(runner.messages) != 2 {
 			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
@@ -235,16 +234,15 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
 			},
-			events:              events,
-			messages:            history,
-			step:                5,
-			nextAutoCompactStep: 5,
+			events:   events,
+			messages: history,
+			step:     5,
 		}
 		if ok := runner.maybeCompactMessages(t.Context()); !ok {
 			t.Fatal("maybeCompactMessages returned false")
 		}
-		if runner.step != 0 || runner.nextAutoCompactStep != 5 {
-			t.Fatalf("post-checkpoint step=%d nextAutoCompactStep=%d, want 0, 5", runner.step, runner.nextAutoCompactStep)
+		if runner.step != 0 {
+			t.Fatalf("post-checkpoint step=%d, want 0", runner.step)
 		}
 		if len(runner.messages) != 2 {
 			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
@@ -561,21 +559,20 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 					Model:                   &fakeModel{events: []models.Event{&models.OutputErr{Err: "compact failed"}}},
 					MaxStepsAfterUserPrompt: 5,
 				},
-				events:              make(chan models.Event, 16),
-				messages:            []models.Message{&models.UserPrompt{Text: "task"}},
-				compactRequested:    true,
-				step:                step,
-				nextAutoCompactStep: 5,
+				events:           make(chan models.Event, 16),
+				messages:         []models.Message{&models.UserPrompt{Text: "task"}},
+				compactRequested: true,
+				step:             step,
 			}
 		}
 
 		atThreshold := makeRunner(4)
-		if !atThreshold.maybeCompactMessages(t.Context()) || atThreshold.nextAutoCompactStep != 9 {
-			t.Fatalf("at threshold: nextAutoCompactStep=%d, want 9", atThreshold.nextAutoCompactStep)
+		if !atThreshold.maybeCompactMessages(t.Context()) || atThreshold.step != 0 {
+			t.Fatalf("at threshold: step=%d, want 0", atThreshold.step)
 		}
 		beforeThreshold := makeRunner(2)
-		if !beforeThreshold.maybeCompactMessages(t.Context()) || beforeThreshold.nextAutoCompactStep != 5 {
-			t.Fatalf("before threshold: nextAutoCompactStep=%d, want 5", beforeThreshold.nextAutoCompactStep)
+		if !beforeThreshold.maybeCompactMessages(t.Context()) || beforeThreshold.step != 2 {
+			t.Fatalf("before threshold: step=%d, want 2", beforeThreshold.step)
 		}
 	})
 

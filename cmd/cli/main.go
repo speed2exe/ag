@@ -55,12 +55,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
 
-		eventStream, getCtxId := agent.Run(turnCtx, ctxId, userPrompt)
-		for ev := range eventStream {
-			subObs.printRoot(ev)
-		}
-		nextCtxId := getCtxId()
-		subObs.finishRoot(nextCtxId)
+		nextCtxId := subObs.drainRoot(agent.Run(turnCtx, ctxId, userPrompt))
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
 		}
@@ -100,9 +95,9 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		}
 		if settings.HistoryMaxCount != 0 {
 			readline.AddHistory(userPrompt)
-		}
-		if err := rt.Store.AddHistory(userPrompt, settings.HistoryMaxCount); err != nil {
-			slog.Error("failed to save prompt history", "err", err)
+			if err := rt.Store.AddHistory(userPrompt, settings.HistoryMaxCount); err != nil {
+				slog.Error("failed to save prompt history", "err", err)
+			}
 		}
 		processPrompt(userPrompt, settings.BellOnDone)
 	}
@@ -160,12 +155,6 @@ func newSubagentObserver(p *printer.Printer) *subagentObserver {
 	return &subagentObserver{p: p, root: root, active: root}
 }
 
-func (o *subagentObserver) printRoot(ev models.Event) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.root.Print(ev)
-}
-
 func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
 	ep.FinishCurrentOutput()
 	if ctxID != "" {
@@ -173,10 +162,17 @@ func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
 	}
 }
 
-func (o *subagentObserver) finishRoot(ctxID string) {
+func (o *subagentObserver) drainRoot(eventStream <-chan models.Event, getCtxId func() string) string {
+	for ev := range eventStream {
+		o.mu.Lock()
+		o.root.Print(ev)
+		o.mu.Unlock()
+	}
+	nextCtxId := getCtxId()
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.finishLocked(o.root, ctxID)
+	o.finishLocked(o.root, nextCtxId)
+	o.mu.Unlock()
+	return nextCtxId
 }
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {

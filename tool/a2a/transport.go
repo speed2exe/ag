@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,21 +107,16 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 		return fmt.Errorf("invalid configured agent URL %q", rawURL)
 	}
 	isFileCard, baseHost, requireTLS := baseURL.Scheme == "file", baseURL.Hostname(), baseURL.Scheme == "https"
-	valid := make([]*a2acore.AgentInterface, 0, len(card.SupportedInterfaces))
-	for _, iface := range card.SupportedInterfaces {
+	card.SupportedInterfaces = slices.DeleteFunc(card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
 		if iface == nil || iface.URL == "" {
-			continue
+			return true
 		}
 		host, _, useTLS, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
-		if !ok || (requireTLS && !useTLS) || (!isFileCard && !strings.EqualFold(host, baseHost)) {
-			continue
-		}
-		valid = append(valid, iface)
-	}
-	if len(valid) == 0 {
+		return !ok || (requireTLS && !useTLS) || (!isFileCard && !strings.EqualFold(host, baseHost))
+	})
+	if len(card.SupportedInterfaces) == 0 {
 		return fmt.Errorf("no supported interfaces match configured host %q", baseHost)
 	}
-	card.SupportedInterfaces = valid
 	return nil
 }
 

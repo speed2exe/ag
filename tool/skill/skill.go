@@ -54,7 +54,7 @@ type SkillMetadata struct {
 // Metadata extracts typed frontmatter fields from s, ignoring missing or
 // non-matching field types.
 func (s *Skill) Metadata() SkillMetadata {
-	if s == nil || len(s.Frontmatter) == 0 {
+	if s == nil {
 		return SkillMetadata{}
 	}
 	return SkillMetadata{

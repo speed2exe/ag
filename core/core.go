@@ -65,11 +65,10 @@ func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 // ContextStore, and mu guards concurrent access to ctxScope and on-demand
 // compaction requests.
 type turnRunner struct {
-	agent               *Agent
-	events              chan<- models.Event
-	messages            []models.Message
-	step                int
-	nextAutoCompactStep int
+	agent    *Agent
+	events   chan<- models.Event
+	messages []models.Message
+	step     int
 
 	mu               sync.Mutex
 	ctxScope         map[string]struct{}
@@ -209,8 +208,6 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			toolsByName[t.Name] = t
 		}
 	}
-	r.step = 0
-	r.nextAutoCompactStep = r.agent.MaxStepsAfterUserPrompt
 	for {
 		if ctx.Err() != nil {
 			return

@@ -48,10 +48,7 @@ const (
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
 type Server struct {
-	cardName    string
-	httpBaseURL string
-	compatV0    bool
-	authEnabled bool
+	startupSummary string
 
 	httpListener net.Listener
 	httpServer   *http.Server
@@ -187,17 +184,33 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		}
 	}
 
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "A2A server %q listening on %s\n", publicCard.Name, httpLn.Addr())
+	fmt.Fprintf(&summary, "  Agent Card: %s%s\n", httpBaseURL, a2asrv.WellKnownAgentCardPath)
+	fmt.Fprintf(&summary, "  JSON-RPC:   %s%s\n", httpBaseURL, pathJSONRPC)
+	fmt.Fprintf(&summary, "  HTTP+JSON:  %s\n", httpBaseURL)
+	if s.A2aServerCompatV0 {
+		fmt.Fprintf(&summary, "  v0.3 Card:  %s%s\n", httpBaseURL, a2acompat.LegacyAgentCardPath)
+		fmt.Fprintf(&summary, "  v0.3 RPC:   %s%s\n", httpBaseURL, pathV0JSONRPC)
+		fmt.Fprintf(&summary, "  v0.3 REST:  %s%s...\n", httpBaseURL, pathV1RESTPrefix)
+	}
+	if grpcLn != nil {
+		fmt.Fprintf(&summary, "  gRPC:       %s\n", grpcLn.Addr())
+	}
+	authStatus := "disabled"
+	if authCfg.enabled() {
+		authStatus = "enabled"
+	}
+	fmt.Fprintf(&summary, "  Auth:       %s\n", authStatus)
+
 	return &Server{
-		cardName:     publicCard.Name,
-		httpBaseURL:  httpBaseURL,
-		compatV0:     s.A2aServerCompatV0,
-		authEnabled:  authCfg.enabled(),
-		httpListener: httpLn,
-		httpServer:   httpSrv,
-		grpcListener: grpcLn,
-		grpcServer:   grpcSrv,
-		executor:     executor,
-		closed:       make(chan struct{}),
+		startupSummary: summary.String(),
+		httpListener:   httpLn,
+		httpServer:     httpSrv,
+		grpcListener:   grpcLn,
+		grpcServer:     grpcSrv,
+		executor:       executor,
+		closed:         make(chan struct{}),
 	}, nil
 }
 
@@ -247,33 +260,9 @@ func buildHTTPMux(
 
 // LogStartup writes the server startup summary (endpoints, auth) to logFn.
 func (s *Server) LogStartup(logFn func(string)) {
-	if logFn == nil {
-		return
+	if logFn != nil && s.startupSummary != "" {
+		logFn(s.startupSummary)
 	}
-	logf := func(format string, args ...any) {
-		logFn(fmt.Sprintf(format, args...))
-	}
-	httpAddr := ""
-	if s.httpListener != nil {
-		httpAddr = s.httpListener.Addr().String()
-	}
-	logf("A2A server %q listening on %s\n", s.cardName, httpAddr)
-	logf("  Agent Card: %s%s\n", s.httpBaseURL, a2asrv.WellKnownAgentCardPath)
-	logf("  JSON-RPC:   %s%s\n", s.httpBaseURL, pathJSONRPC)
-	logf("  HTTP+JSON:  %s\n", s.httpBaseURL)
-	if s.compatV0 {
-		logf("  v0.3 Card:  %s%s\n", s.httpBaseURL, a2acompat.LegacyAgentCardPath)
-		logf("  v0.3 RPC:   %s%s\n", s.httpBaseURL, pathV0JSONRPC)
-		logf("  v0.3 REST:  %s%s...\n", s.httpBaseURL, pathV1RESTPrefix)
-	}
-	if s.grpcListener != nil {
-		logf("  gRPC:       %s\n", s.grpcListener.Addr().String())
-	}
-	authStatus := "disabled"
-	if s.authEnabled {
-		authStatus = "enabled"
-	}
-	logf("  Auth:       %s\n", authStatus)
 }
 
 // Serve runs the HTTP (and optional gRPC) servers until ctx is canceled or a

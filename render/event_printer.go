@@ -49,9 +49,7 @@ type EventPrinter struct {
 	toolCallName    string
 
 	totalTokens models.TokenUsage
-
-	stopSpin chan struct{}
-	spinWG   sync.WaitGroup
+	stopSpin    func()
 }
 
 // NewEventPrinter returns an EventPrinter writing to p.
@@ -63,12 +61,10 @@ func (ep *EventPrinter) spin() {
 	if !ep.printer.IsTTY() || ep.stopSpin != nil {
 		return
 	}
-
-	stop := make(chan struct{})
-	ep.stopSpin = stop
-
+	stop, done := make(chan struct{}), make(chan struct{})
 	start := time.Now()
-	ep.spinWG.Go(func() {
+	go func() {
+		defer close(done)
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
 		printElapsed := func(suffix string) {
@@ -85,18 +81,18 @@ func (ep *EventPrinter) spin() {
 				printElapsed("")
 			}
 		}
-	})
+	}()
+	ep.stopSpin = func() {
+		close(stop)
+		<-done
+	}
 }
 
-// stopSpinner signals the spinner goroutine to stop and waits for it to
-// finish. Safe to call multiple times; only the first call has any effect.
 func (ep *EventPrinter) stopSpinner() {
-	if ep.stopSpin == nil {
-		return
+	if ep.stopSpin != nil {
+		ep.stopSpin()
+		ep.stopSpin = nil
 	}
-	close(ep.stopSpin)
-	ep.spinWG.Wait()
-	ep.stopSpin = nil
 }
 
 func badge(bgColor string) string {
@@ -126,10 +122,25 @@ func (ep *EventPrinter) enterOutput(next outputKind) bool {
 	prev := ep.currentOutput
 	isNew := prev != next || next == outputFnCall
 	ep.currentOutput = next
-	if isNew {
-		ep.finishOutput(prev, next)
+	if !isNew {
+		return false
 	}
-	return isNew
+	switch prev {
+	case outputFnCall:
+		if next != outputFnArgs {
+			ep.toolCallName = ""
+			ep.printer.Print(printer.Reset, "\n")
+		}
+	case outputText:
+		if text, ok := ep.takeRewrite(); !ok || !ep.rewriteTTY(text, text, 0, false, "markdown", badge(printer.BgWhite)) {
+			ep.printer.Print("\n")
+		}
+	case outputFnArgs:
+		ep.finishFnArgs()
+	case outputReasoning, outputErr:
+		ep.printer.Print(printer.Reset, "\n")
+	}
+	return true
 }
 
 // Print renders a single streaming event to the underlying printer.
@@ -207,25 +218,6 @@ func (ep *EventPrinter) FinishCurrentOutput() {
 
 	ep.stopSpinner()
 	ep.enterOutput(outputNone)
-}
-
-func (ep *EventPrinter) finishOutput(prev, next outputKind) {
-	switch prev {
-	case outputFnCall:
-		if next != outputFnArgs {
-			ep.toolCallName = ""
-			ep.printer.Print(printer.Reset, "\n")
-		}
-	case outputText:
-		if text, ok := ep.takeRewrite(); ok && ep.rewriteTTY(text, text, 0, false, "markdown", badge(printer.BgWhite)) {
-			return
-		}
-		ep.printer.Print("\n")
-	case outputFnArgs:
-		ep.finishFnArgs()
-	case outputReasoning, outputErr:
-		ep.printer.Print(printer.Reset, "\n")
-	}
 }
 
 func (ep *EventPrinter) rewriteTTY(rawText, markdown string, extraCols int, trimLeft bool, errLabel, prefix string) bool {
@@ -321,7 +313,7 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 			formatted, ok = formatCommandOutput(0, out.Stderr, out.Stdout, out.Result), true
 		}
 	case models.BashToolName:
-		if out, parsed := unmarshalJSON[models.BashOutput](toolCall.Result, "bash_command output"); parsed {
+		if out, parsed := unmarshalJSON[models.BashOutput](toolCall.Result, toolCall.Name+" output"); parsed {
 			formatted, ok = formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil), true
 		}
 	case models.AgentToolName:
@@ -347,7 +339,7 @@ func (ep *EventPrinter) finishFnArgs() {
 		var code, header string
 		switch toolName {
 		case models.BashToolName:
-			if input, parsed := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); parsed {
+			if input, parsed := unmarshalJSON[models.BashInput](rawArgs, toolName+" input"); parsed {
 				code, header = input.Command, printer.ColorBlue+"$ "+printer.Reset
 			}
 		case models.LuaToolName:

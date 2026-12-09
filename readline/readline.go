@@ -14,21 +14,14 @@ package readline
 #include <signal.h>
 #include <stdatomic.h>
 
-static atomic_int got_sig = 0; // 0 = none, 1 = SIGINT, 2 = SIGTERM/SIGHUP
-static atomic_int got_sigwinch = 0;
+static atomic_int got_sigs = 0; // bitmask: 1 = SIGINT, 2 = SIGTERM/SIGHUP, 4 = SIGWINCH
 
 static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
 #define HANDLED_SIGNAL_COUNT (sizeof(handled_signals) / sizeof(handled_signals[0]))
 
 static void native_signal_handler(int signo) {
-	if (signo == SIGWINCH) {
-		got_sigwinch = 1;
-	} else if (signo == SIGINT) {
-		int expected = 0;
-		atomic_compare_exchange_strong(&got_sig, &expected, 1);
-	} else {
-		got_sig = 2;
-	}
+	int bit = signo == SIGWINCH ? 4 : signo == SIGINT ? 1 : 2;
+	atomic_fetch_or(&got_sigs, bit);
 }
 
 // Ctrl+C while readline owns the terminal should abort the current input
@@ -37,10 +30,10 @@ static void native_signal_handler(int signo) {
 // terminal is restored and the caller exits. Redraw/termination/resize happen
 // in readline's event hook, outside of signal context.
 static int signal_event_hook(void) {
-	if (atomic_exchange(&got_sigwinch, 0)) {
+	if (atomic_fetch_and(&got_sigs, ~4) & 4) {
 		rl_resize_terminal();
 	}
-	if (rl_done || !got_sig) {
+	if (rl_done || !(got_sigs & 3)) {
 		return 0;
 	}
 	// Setting rl_done causes rl_read_key to return '\n', which normally
@@ -53,13 +46,14 @@ static int signal_event_hook(void) {
 
 // Runs readline with custom signal handlers installed and restores previous
 // handlers before reading sticky signal flags so signals arriving while
-// unwinding are observed. Sets *sig_out to 2 (SIGTERM/SIGHUP), 1 (SIGINT), or 0.
+// unwinding are observed. Sets *sig_out to a bitmask of SIGINT (1) and SIGTERM/SIGHUP (2).
 static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	struct sigaction action = {0};
 	struct sigaction old_actions[HANDLED_SIGNAL_COUNT];
 
-	got_sig = 0;
-	got_sigwinch = 0;
+	rl_catch_signals = 0;
+	rl_catch_sigwinch = 0;
+	got_sigs = 0;
 	rl_last_func = NULL;
 	action.sa_handler = native_signal_handler;
 	action.sa_flags = SA_ONSTACK;
@@ -76,7 +70,7 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	int sig = got_sig;
+	int sig = got_sigs & 3;
 	if (sig != 0 && line != NULL && rl_last_func != rl_newline) {
 		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
 		// '\n' from rl_read_key without running rl_newline; advance one line.
@@ -101,14 +95,6 @@ var ErrInterrupt = errors.New("interrupted")
 
 var mu sync.Mutex
 
-// ReadLine is only ever called in interactive mode, where stdin and stdout are
-// already the terminal. Stop readline from installing its own signal handlers;
-// SIGINT/SIGTERM/SIGHUP are handled by read_line_with_signals instead.
-func init() {
-	C.rl_catch_signals = 0  /* don't install handlers for SIGINT/SIGTERM/SIGQUIT etc. */
-	C.rl_catch_sigwinch = 0 /* don't install readline's SIGWINCH handler */
-}
-
 // ReadLine calls GNU readline with the given prompt string. ANSI escape codes
 // in the prompt should be wrapped in \001...\002 so readline calculates visible
 // prompt width accurately.
@@ -123,11 +109,11 @@ func ReadLine(prompt string) (string, error) {
 	var sig C.int
 	line := C.read_line_with_signals(promptCStr, &sig)
 	defer C.free(unsafe.Pointer(line))
-	if sig == 1 {
-		return "", ErrInterrupt
-	}
-	if sig == 2 || line == nil {
+	if sig&2 != 0 || line == nil {
 		return "", io.EOF
+	}
+	if sig&1 != 0 {
+		return "", ErrInterrupt
 	}
 
 	return C.GoString(line), nil

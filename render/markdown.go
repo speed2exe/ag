@@ -67,9 +67,12 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 
 	// Trim trailing spaces from each line and drop empty boundary lines in one pass.
 	lines := strings.Split(rendered, "\n")
-	start, end := -1, 0
+	start, end := 0, 0
+	if trimLeft {
+		start = -1
+	}
 	for i, line := range lines {
-		lines[i] = trimANSISpace(line, trimLeft && start == -1)
+		lines[i] = trimANSISpace(line, start == -1)
 		if lines[i] != "" {
 			if start == -1 {
 				start = i
@@ -80,9 +83,6 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	if end == 0 {
 		return "", nil
 	}
-	if !trimLeft {
-		start = 0
-	}
 	return strings.Join(lines[start:end], "\n"), nil
 }
 
@@ -90,11 +90,14 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 // keeping surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, trimLeft bool) string {
 	var leadingANSI, trailingANSI strings.Builder
-	firstStart, lastEnd := -1, -1
+	start, lastEnd := 0, -1
+	if trimLeft {
+		start = -1
+	}
 	for i := 0; i < len(s); {
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
 			end, _ := scanCSI(s, i+2)
-			if firstStart == -1 {
+			if lastEnd == -1 {
 				if trimLeft {
 					leadingANSI.WriteString(s[i:end])
 				}
@@ -106,20 +109,16 @@ func trimANSISpace(s string, trimLeft bool) string {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if !unicode.IsSpace(r) {
-			if firstStart == -1 {
-				firstStart = i
+			if start == -1 {
+				start = i
 			}
 			lastEnd = i + size
 			trailingANSI.Reset()
 		}
 		i += size
 	}
-	if firstStart == -1 {
+	if lastEnd == -1 {
 		return ""
-	}
-	start := 0
-	if trimLeft {
-		start = firstStart
 	}
 	if start == 0 && lastEnd == len(s) {
 		return s

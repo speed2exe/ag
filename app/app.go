@@ -166,12 +166,11 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	}
 
 	subagentAllowed := maps.Clone(toolsByName)
-	agentTool := r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
-	toolsByName[models.AgentToolName] = agentTool
-	subagentAllowed[models.AgentToolName] = agentTool
+	subagentAllowed[models.AgentToolName] = nil // sentinel; re-scoped inside newAgentTool
 	for _, name := range opts.SubagentExcludedTools {
 		delete(subagentAllowed, name)
 	}
+	toolsByName[models.AgentToolName] = r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
 
 	instructions := slices.Concat(r.Instructions, opts.ExtraInstructions)
 

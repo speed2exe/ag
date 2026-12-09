@@ -153,7 +153,11 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 		case a2a.URL:
 			chunks = append(chunks, formatAnnotatedBlock("URL", p.Filename, p.MediaType, string(content)))
 		case a2a.Raw:
-			chunks = append(chunks, formatRawPart(p.Filename, p.MediaType, []byte(content)))
+			if isTextualMediaType(p.MediaType) && len(content) <= maxInlineRawBytes && utf8.Valid(content) {
+				chunks = append(chunks, formatAnnotatedBlock("File", p.Filename, p.MediaType, string(content)))
+			} else {
+				chunks = append(chunks, formatAnnotatedBlock("Binary", p.Filename, p.MediaType, fmt.Sprintf("binary payload (%d bytes)", len(content))))
+			}
 		default:
 			return "", fmt.Errorf("parts[%d]: unsupported content type %T: %w", i, p.Content, a2a.ErrInvalidParams)
 		}
@@ -173,13 +177,6 @@ func formatAnnotatedBlock(kind, filename, mediaType, body string) string {
 		return fmt.Sprintf("[%s (%s)]\n%s", kind, strings.Join(attrs, ", "), body)
 	}
 	return "[" + kind + "]\n" + body
-}
-
-func formatRawPart(filename, mediaType string, raw []byte) string {
-	if isTextualMediaType(mediaType) && len(raw) <= maxInlineRawBytes && utf8.Valid(raw) {
-		return formatAnnotatedBlock("File", filename, mediaType, string(raw))
-	}
-	return formatAnnotatedBlock("Binary", filename, mediaType, fmt.Sprintf("binary payload (%d bytes)", len(raw)))
 }
 
 func isTextualMediaType(mediaType string) bool {

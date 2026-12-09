@@ -61,29 +61,6 @@ func (p *Printer) Width() int {
 	return 0
 }
 
-func (p *Printer) writeStringLocked(s string) {
-	for len(s) > 0 {
-		idx := strings.IndexAny(s, "\r\n")
-		chunk := s
-		if idx >= 0 {
-			chunk = s[:idx]
-		}
-		if len(chunk) > 0 {
-			if p.atLineStart && p.indentStr != "" {
-				p.buf.WriteString(p.indentStr)
-			}
-			p.atLineStart = false
-			p.buf.WriteString(chunk)
-		}
-		if idx == -1 {
-			return
-		}
-		p.buf.WriteByte(s[idx])
-		p.atLineStart = true
-		s = s[idx+1:]
-	}
-}
-
 // Indent increases the left indentation level by one (2 spaces).
 func (p *Printer) Indent() {
 	p.mu.Lock()
@@ -122,7 +99,26 @@ func (p *Printer) Print(strs ...string) {
 	defer p.mu.Unlock()
 	p.buf.Reset()
 	for _, s := range strs {
-		p.writeStringLocked(s)
+		for len(s) > 0 {
+			idx := strings.IndexAny(s, "\r\n")
+			chunk := s
+			if idx >= 0 {
+				chunk = s[:idx]
+			}
+			if len(chunk) > 0 {
+				if p.atLineStart {
+					p.buf.WriteString(p.indentStr)
+				}
+				p.atLineStart = false
+				p.buf.WriteString(chunk)
+			}
+			if idx == -1 {
+				break
+			}
+			p.buf.WriteByte(s[idx])
+			p.atLineStart = true
+			s = s[idx+1:]
+		}
 	}
 	if p.buf.Len() > 0 {
 		if _, err := p.output.Write(p.buf.Bytes()); err != nil {
