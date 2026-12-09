@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,9 +28,8 @@ func openTestStore(t *testing.T, dbPath string) *Store {
 	return s
 }
 
-func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
-	s := openTestStore(t, dbPath)
+func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
 
 	if err := s.SaveContext("ctx1", []models.Message{
 		&models.Summary{Text: "prev summary"},
@@ -42,25 +41,19 @@ func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveContext ctx1: %v", err)
 	}
-	if err := s.SaveContext("ctx2", []models.Message{
-		&models.ContextId{Id: "ctx1"},
-		&models.UserPrompt{Text: "follow-up"},
-	}); err != nil {
-		t.Fatalf("SaveContext ctx2: %v", err)
-	}
 
-	msgs, err := s.LoadContext("ctx2")
+	msgs, err := s.LoadContext("ctx1")
 	if err != nil {
-		t.Fatalf("LoadContext ctx2: %v", err)
+		t.Fatalf("LoadContext ctx1: %v", err)
 	}
-	if len(msgs) != 7 {
-		t.Fatalf("len(msgs) = %d, want 7", len(msgs))
+	if len(msgs) != 6 {
+		t.Fatalf("len(msgs) = %d, want 6", len(msgs))
 	}
 	if got, ok := msgs[0].(*models.Summary); !ok || got.Text != "prev summary" {
 		t.Fatalf("msgs[0] = %#v, want Summary(prev summary)", msgs[0])
 	}
-	if got, ok := msgs[6].(*models.UserPrompt); !ok || got.Text != "follow-up" {
-		t.Fatalf("msgs[6] = %#v, want UserPrompt(follow-up)", msgs[6])
+	if got, ok := msgs[5].(*models.OutputErr); !ok || got.Err != "warn" {
+		t.Fatalf("msgs[5] = %#v, want OutputErr(warn)", msgs[5])
 	}
 
 	// Empty context is valid and loads as empty slice.
@@ -90,16 +83,44 @@ func TestStoreContextSaveLoadChainAndAtomicFailure(t *testing.T) {
 	if _, err := s.LoadContext("ctx-bad"); !errors.Is(err, ErrContextNotFound) {
 		t.Fatalf("expected ctx-bad not to exist after failed SaveContext, got err=%v", err)
 	}
+}
 
-	// Cyclic reference should return an error.
-	if err := s.SaveContext("cyc-a", []models.Message{&models.ContextId{Id: "cyc-b"}}); err != nil {
-		t.Fatalf("SaveContext cyc-a: %v", err)
+func TestStoreSessionsSaveGetAndConcurrent(t *testing.T) {
+	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+
+	got, err := s.GetSession("missing")
+	if err != nil || got != "" {
+		t.Fatalf("GetSession(missing) = (%q, %v), want (\"\", nil)", got, err)
 	}
-	if err := s.SaveContext("cyc-b", []models.Message{&models.ContextId{Id: "cyc-a"}}); err != nil {
-		t.Fatalf("SaveContext cyc-b: %v", err)
+
+	if err := s.SaveSession("work", "ctx-1"); err != nil {
+		t.Fatalf("SaveSession: %v", err)
 	}
-	if _, err := s.LoadContext("cyc-a"); err == nil || !strings.Contains(err.Error(), "cyclic") {
-		t.Fatalf("expected cyclic error, got %v", err)
+	if err := s.SaveSession("work", "ctx-2"); err != nil {
+		t.Fatalf("SaveSession overwrite: %v", err)
+	}
+	if got, err := s.GetSession("work"); err != nil || got != "ctx-2" {
+		t.Fatalf("GetSession(work) = (%q, %v), want (\"ctx-2\", nil)", got, err)
+	}
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Go(func() {
+			errs[i] = s.SaveSession(fmt.Sprintf("key-%d", i), fmt.Sprintf("ctx-%d", i))
+		})
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d SaveSession error: %v", i, err)
+		}
+		got, err := s.GetSession(fmt.Sprintf("key-%d", i))
+		want := fmt.Sprintf("ctx-%d", i)
+		if err != nil || got != want {
+			t.Fatalf("GetSession(key-%d) = (%q, %v), want (%q, nil)", i, got, err, want)
+		}
 	}
 }
 
@@ -213,6 +234,9 @@ func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
 	if err := s1.SaveContext("ctx1", []models.Message{&models.UserPrompt{Text: "persisted"}}); err != nil {
 		t.Fatalf("SaveContext: %v", err)
 	}
+	if err := s1.SaveSession("sess1", "ctx1"); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
 	if err := s1.AddHistory("hello world", 10); err != nil {
 		t.Fatalf("AddHistory: %v", err)
 	}
@@ -228,159 +252,16 @@ func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].(*models.UserPrompt).Text != "persisted" {
 		t.Fatalf("msgs after reopen = %#v", msgs)
 	}
+	sessCtx, err := s2.GetSession("sess1")
+	if err != nil || sessCtx != "ctx1" {
+		t.Fatalf("GetSession after reopen = (%q, %v), want (\"ctx1\", nil)", sessCtx, err)
+	}
 	hist, err := s2.LoadHistory(10)
 	if err != nil {
 		t.Fatalf("LoadHistory after reopen: %v", err)
 	}
 	if !slices.Equal(hist, []string{"hello world"}) {
 		t.Fatalf("hist after reopen = %v, want [hello world]", hist)
-	}
-}
-
-func TestStoreRemoveOldContextsPreservesChainedAncestors(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
-	s := openTestStore(t, dbPath)
-
-	if err := s.SaveContext("ctx-old-parent", []models.Message{
-		&models.UserPrompt{Text: "parent msg"},
-	}); err != nil {
-		t.Fatalf("SaveContext parent: %v", err)
-	}
-	if err := s.SaveContext("ctx-old-orphan", []models.Message{
-		&models.UserPrompt{Text: "orphan msg"},
-	}); err != nil {
-		t.Fatalf("SaveContext orphan: %v", err)
-	}
-	if err := s.SaveContext("ctx-new-child", []models.Message{
-		&models.ContextId{Id: "ctx-old-parent"},
-		&models.UserPrompt{Text: "child msg"},
-	}); err != nil {
-		t.Fatalf("SaveContext child: %v", err)
-	}
-
-	oldTime := time.Now().Add(-2 * time.Hour).UnixNano()
-	if _, err := s.db.Exec(
-		`UPDATE contexts SET created_at = ? WHERE id IN ('ctx-old-parent', 'ctx-old-orphan')`,
-		oldTime,
-	); err != nil {
-		t.Fatalf("backdate contexts: %v", err)
-	}
-
-	removed, err := s.RemoveOldContexts(time.Hour)
-	if err != nil {
-		t.Fatalf("RemoveOldContexts: %v", err)
-	}
-	if removed != 1 {
-		t.Fatalf("removed = %d, want 1 (only orphan)", removed)
-	}
-
-	msgs, err := s.LoadContext("ctx-new-child")
-	if err != nil {
-		t.Fatalf("LoadContext child: %v", err)
-	}
-	if len(msgs) != 2 || msgs[0].(*models.UserPrompt).Text != "parent msg" || msgs[1].(*models.UserPrompt).Text != "child msg" {
-		t.Fatalf("LoadContext child = %#v, want parent+child messages", msgs)
-	}
-	if _, err := s.LoadContext("ctx-old-orphan"); !errors.Is(err, ErrContextNotFound) {
-		t.Fatalf("LoadContext orphan = %v, want ErrContextNotFound", err)
-	}
-}
-
-func TestLoadContextAllowsDAGDiamond(t *testing.T) {
-	st := openTestStore(t, ":memory:")
-
-	if err := st.SaveContext("base", []models.Message{&models.UserPrompt{Text: "root"}}); err != nil {
-		t.Fatalf("save base: %v", err)
-	}
-	if err := st.SaveContext("left", []models.Message{&models.ContextId{Id: "base"}, &models.UserPrompt{Text: "L"}}); err != nil {
-		t.Fatalf("save left: %v", err)
-	}
-	if err := st.SaveContext("right", []models.Message{&models.ContextId{Id: "base"}, &models.UserPrompt{Text: "R"}}); err != nil {
-		t.Fatalf("save right: %v", err)
-	}
-	if err := st.SaveContext("top", []models.Message{&models.ContextId{Id: "left"}, &models.ContextId{Id: "right"}}); err != nil {
-		t.Fatalf("save top: %v", err)
-	}
-
-	msgs, err := st.LoadContext("top")
-	if err != nil {
-		t.Fatalf("LoadContext on DAG diamond failed: %v", err)
-	}
-	if len(msgs) != 4 {
-		t.Fatalf("len(msgs) = %d, want 4", len(msgs))
-	}
-}
-
-func TestLoadContextDiamondDAGMemoizationAndCaps(t *testing.T) {
-	st := openTestStore(t, ":memory:")
-
-	saveDiamond := func(prefix string, from, to int) {
-		t.Helper()
-		for i := from; i <= to; i++ {
-			prev := fmt.Sprintf("%s%d", prefix, i-1)
-			curr := fmt.Sprintf("%s%d", prefix, i)
-			if err := st.SaveContext(curr, []models.Message{
-				&models.ContextId{Id: prev},
-				&models.ContextId{Id: prev},
-			}); err != nil {
-				t.Fatalf("save %s: %v", curr, err)
-			}
-		}
-	}
-
-	// 10-level binary diamond: 2^10 = 1024 expanded messages, memoized in O(levels) queries.
-	if err := st.SaveContext("d0", []models.Message{&models.UserPrompt{Text: "leaf"}}); err != nil {
-		t.Fatalf("save d0: %v", err)
-	}
-	saveDiamond("d", 1, 10)
-	msgs, err := st.LoadContext("d10")
-	if err != nil {
-		t.Fatalf("LoadContext(d10): %v", err)
-	}
-	if len(msgs) != 1024 {
-		t.Fatalf("len(msgs) = %d, want 1024", len(msgs))
-	}
-
-	// 25-level diamond with an empty base must load cleanly and fast via memoization (26 queries, not 2^25).
-	if err := st.SaveContext("e0", nil); err != nil {
-		t.Fatalf("save e0: %v", err)
-	}
-	saveDiamond("e", 1, 25)
-	start := time.Now()
-	emptyDiamond, err := st.LoadContext("e25")
-	if err != nil {
-		t.Fatalf("LoadContext(e25): %v", err)
-	}
-	if len(emptyDiamond) != 0 {
-		t.Fatalf("len(emptyDiamond) = %d, want 0", len(emptyDiamond))
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("25-level memoized diamond took too long: %v", elapsed)
-	}
-
-	// Extending d10..d25 produces 2^25 expanded messages; must fail fast on maxLoadedMessages cap.
-	saveDiamond("d", 11, 25)
-	start = time.Now()
-	if _, err := st.LoadContext("d25"); err == nil || !strings.Contains(err.Error(), "maximum message limit") {
-		t.Fatalf("LoadContext(d25) err = %v, want maximum message limit error", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("capped 25-level diamond took too long: %v", elapsed)
-	}
-
-	// Chain exceeding maxContextDepth must fail cleanly with depth limit error.
-	if err := st.SaveContext("chain0", []models.Message{&models.UserPrompt{Text: "root"}}); err != nil {
-		t.Fatalf("save chain0: %v", err)
-	}
-	for i := 1; i <= maxContextDepth+2; i++ {
-		prev := fmt.Sprintf("chain%d", i-1)
-		curr := fmt.Sprintf("chain%d", i)
-		if err := st.SaveContext(curr, []models.Message{&models.ContextId{Id: prev}}); err != nil {
-			t.Fatalf("save %s: %v", curr, err)
-		}
-	}
-	if _, err := st.LoadContext(fmt.Sprintf("chain%d", maxContextDepth+2)); err == nil || !strings.Contains(err.Error(), "depth exceeds limit") {
-		t.Fatalf("expected depth limit error, got %v", err)
 	}
 }
 

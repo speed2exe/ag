@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -16,14 +17,9 @@ import (
 	"time"
 
 	"github.com/speed2exe/ag/llm"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
-
-// toolCancelGrace bounds how long executeToolCall waits for a cancelled tool
-// goroutine to unwind cleanly before detaching.
-const toolCancelGrace = 2 * time.Second
 
 // ContextStore persists and loads conversation histories keyed by context ID.
 type ContextStore interface {
@@ -65,14 +61,13 @@ func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 }
 
 // turnRunner holds all mutable state for a single Agent.Run invocation:
-// messages is the active context sent to the LLM, recorded is the delta (or
-// post-compaction snapshot) persisted to ContextStore, and mu guards concurrent
-// access to ctxScope and on-demand compaction requests.
+// messages is the active conversation history sent to the LLM and persisted to
+// ContextStore, and mu guards concurrent access to ctxScope and on-demand
+// compaction requests.
 type turnRunner struct {
 	agent               *Agent
 	events              chan<- models.Event
 	messages            []models.Message
-	recorded            []models.Message
 	step                int
 	nextAutoCompactStep int
 
@@ -114,7 +109,7 @@ func (r *turnRunner) emitBestEffort(ctx context.Context, ev models.Event) {
 
 func (r *turnRunner) warnf(ctx context.Context, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	log.Warnf("%s", msg)
+	slog.Warn(msg)
 	r.emit(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
 }
 
@@ -144,7 +139,6 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 		}
 	}
 	r.messages = dropLeadingNonUserMessages(messages)
-	r.recorded = []models.Message{&models.ContextId{Id: ctxId}}
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
@@ -176,18 +170,16 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan mo
 			return
 		}
 
-		userPrompt := &models.UserPrompt{Text: prompt}
-		runner.recorded = append(runner.recorded, userPrompt)
-		runner.messages = append(runner.messages, userPrompt)
+		runner.messages = append(runner.messages, &models.UserPrompt{Text: prompt})
 		if a.Store != nil {
 			defer func() {
-				if err := a.Store.SaveContext(newCtxId, runner.recorded); err != nil {
+				if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
 					msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
-					log.Errorf("%s", msg)
+					slog.Error(msg)
 					runner.emitBestEffort(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
 					return
 				}
-				log.Infof("saved context for id %s", newCtxId)
+				slog.Info("saved context", "id", newCtxId)
 				saved.Store(true)
 				if parent := turnFromContext(ctx); parent != nil {
 					parent.allowContext(newCtxId)
@@ -232,11 +224,10 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		if collector == nil {
 			return
 		}
-		r.recorded = append(r.recorded, collector.messages...)
+		r.messages = append(r.messages, collector.messages...)
 		if collector.hasErr || len(collector.toolCalls) == 0 {
 			return
 		}
-		r.messages = append(r.messages, collector.messages...)
 
 		for _, toolCall := range collector.toolCalls {
 			if ctx.Err() != nil {
@@ -249,7 +240,6 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		if !r.emit(ctx, toolCalls) {
 			return
 		}
-		r.recorded = append(r.recorded, toolCalls)
 		r.messages = append(r.messages, toolCalls)
 	}
 }
@@ -334,39 +324,19 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 	return &res
 }
 
-func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) string {
+func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) (result string) {
 	t, ok := toolsByName[tc.Name]
 	if !ok || t.Call == nil {
 		return fmt.Sprintf("tool %s not found", tc.Name)
 	}
-
-	var (
-		output []byte
-		err    error
-	)
-	done := make(chan struct{}, 1)
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				err = fmt.Errorf("panic: %v", rec)
-			}
-			done <- struct{}{}
-		}()
-		output, err = t.Call(ctx, []byte(tc.Args))
+	defer func() {
+		if rec := recover(); rec != nil {
+			result = fmt.Sprintf("failed to call tool %s: panic: %v", tc.Name, rec)
+		}
 	}()
-	select {
-	case <-ctx.Done():
-		// Give cooperative tools (e.g. bash, subagents) a short window to finish
-		// unwinding before detaching so shared resources stay consistent.
-		select {
-		case <-done:
-		case <-time.After(toolCancelGrace):
-		}
-		return fmt.Sprintf("failed to call tool %s: tool call cancelled: %v", tc.Name, ctx.Err())
-	case <-done:
-		if err != nil {
-			return fmt.Sprintf("failed to call tool %s: %v", tc.Name, err)
-		}
-		return string(output)
+	output, err := t.Call(ctx, []byte(tc.Args))
+	if err != nil {
+		return fmt.Sprintf("failed to call tool %s: %v", tc.Name, err)
 	}
+	return string(output)
 }

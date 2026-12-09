@@ -16,6 +16,11 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
+var (
+	defaultInputModes  = []string{"text/plain", "text/markdown", "application/json", "application/octet-stream"}
+	defaultOutputModes = []string{"text/plain", "text/markdown", "application/json"}
+)
+
 // buildAgentCards constructs the public and optional authenticated extended
 // AgentCard from server settings, loaded SKILL.md definitions, tools, active
 // transport endpoints, and optional JSON override files.
@@ -38,14 +43,6 @@ func buildAgentCards(
 		}}
 	}
 
-	var provider *a2a.AgentProvider
-	if s.A2aServerProviderOrg != "" || s.A2aServerProviderURL != "" {
-		provider = &a2a.AgentProvider{
-			Org: s.A2aServerProviderOrg,
-			URL: s.A2aServerProviderURL,
-		}
-	}
-
 	hasExtended := auth.enabled() || s.A2aServerExtendedCardPath != ""
 	secSchemes, secReqs := auth.security()
 
@@ -53,12 +50,9 @@ func buildAgentCards(
 		Name:                 s.A2aServerName,
 		Description:          s.A2aServerDescription,
 		Version:              s.A2aServerVersion,
-		Provider:             provider,
-		IconURL:              s.A2aServerIconURL,
-		DocumentationURL:     s.A2aServerDocURL,
 		SupportedInterfaces:  interfaces,
-		DefaultInputModes:    slices.Clone(s.A2aServerInputModes),
-		DefaultOutputModes:   slices.Clone(s.A2aServerOutputModes),
+		DefaultInputModes:    slices.Clone(defaultInputModes),
+		DefaultOutputModes:   slices.Clone(defaultOutputModes),
 		Skills:               cardSkills,
 		SecuritySchemes:      secSchemes,
 		SecurityRequirements: secReqs,
@@ -74,10 +68,9 @@ func buildAgentCards(
 	}
 
 	if hasExtended {
-		extendedCard, err = deepCopyA2A(publicCard)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to clone public agent card: %w", err)
-		}
+		cp := *publicCard
+		cp.Skills = slices.Clone(publicCard.Skills)
+		extendedCard = &cp
 		if s.A2aServerExtendedCardPath != "" {
 			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err

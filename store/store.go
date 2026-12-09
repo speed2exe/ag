@@ -1,16 +1,11 @@
 //go:build cgo
 
-// Package store persists conversation contexts and interactive prompt history
-// in a single SQLite database (default: ~/.ag/sqlite3.db) via mattn/go-sqlite3
-// (requires CGo).
-//
-// Each context stores its messages in chronological sequence order. Contexts
-// can chain to earlier contexts via a *models.ContextId message, which
-// LoadContext expands recursively.
+// Package store persists conversation contexts, named session mappings, and
+// interactive prompt history in a single SQLite database (default:
+// ~/.ag/sqlite3.db) via mattn/go-sqlite3 (requires CGo).
 package store
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -19,8 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -42,6 +35,11 @@ CREATE TABLE IF NOT EXISTS context_messages (
 	PRIMARY KEY (context_id, seq)
 );
 
+CREATE TABLE IF NOT EXISTS sessions (
+	key TEXT PRIMARY KEY,
+	context_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS history (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	prompt TEXT NOT NULL,
@@ -49,8 +47,8 @@ CREATE TABLE IF NOT EXISTS history (
 );
 `
 
-// Store persists conversation contexts and interactive prompt history in a
-// single SQLite database.
+// Store persists conversation contexts, session mappings, and interactive
+// prompt history in a single SQLite database.
 type Store struct {
 	db *sql.DB
 }
@@ -62,40 +60,17 @@ var (
 	errEmptyContextID = errors.New(`invalid context ID: ""`)
 )
 
-const (
-	maxContextDepth   = 256
-	maxLoadedMessages = 100000
-)
-
 // Open opens (or creates) the SQLite database at dbPath, initializes the
 // schema, and returns a ready Store.
 func Open(dbPath string) (_ *Store, retErr error) {
 	if dbPath == "" {
 		return nil, errors.New("sqlite database path must not be empty")
 	}
-	if dbPath == ":memory:" {
-		dbPath = "file::memory:"
-	}
 
-	var (
-		u       *url.URL
-		absPath string
-		err     error
-	)
-	if strings.HasPrefix(dbPath, "file:") {
-		u, err = url.Parse(dbPath)
-		if err != nil {
-			return nil, fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
-		}
-		q := u.Query()
-		if !q.Has("_foreign_keys") {
-			q.Set("_foreign_keys", "on")
-		}
-		if !q.Has("_busy_timeout") {
-			q.Set("_busy_timeout", "5000")
-		}
-		u.RawQuery = q.Encode()
-	} else {
+	dsn := "file::memory:?_busy_timeout=5000&_foreign_keys=on"
+	var absPath string
+	if dbPath != ":memory:" {
+		var err error
 		absPath, err = filepath.Abs(dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
@@ -112,14 +87,14 @@ func Open(dbPath string) (_ *Store, retErr error) {
 		if err := errors.Join(f.Chmod(0o600), f.Close()); err != nil {
 			return nil, fmt.Errorf("failed to initialize sqlite database %q: %w", absPath, err)
 		}
-		u = &url.URL{
+		dsn = (&url.URL{
 			Scheme:   "file",
 			Path:     filepath.ToSlash(absPath),
 			RawQuery: "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL",
-		}
+		}).String()
 	}
 
-	db, err := sql.Open("sqlite3", u.String())
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database %q: %w", dbPath, err)
 	}
@@ -204,135 +179,60 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 	})
 }
 
-// LoadContext reads all messages stored for contextId in chronological order,
-// recursively expanding any parent *models.ContextId reference within a single
-// read-only transaction snapshot.
+// LoadContext reads all messages stored for contextId in chronological order.
 func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	if contextId == "" {
 		return nil, errEmptyContextID
 	}
-	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin read transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// cache stores nil while visiting id (cycle detection) and a non-nil slice once resolved.
-	cache := make(map[string][]models.Message)
-	var load func(id string, depth int) ([]models.Message, error)
-	load = func(id string, depth int) ([]models.Message, error) {
-		if id == "" {
-			return nil, errEmptyContextID
-		}
-		if cached, ok := cache[id]; ok {
-			if cached == nil {
-				return nil, fmt.Errorf("cyclic context reference detected: %q", id)
-			}
-			return cached, nil
-		}
-		if depth > maxContextDepth {
-			return nil, fmt.Errorf("context reference depth exceeds limit (%d)", maxContextDepth)
-		}
-		cache[id] = nil
-
-		// Materialize all rows and close the cursor before recursing into parent
-		// contexts so we never hold an open *sql.Rows across nested queries.
-		rawMsgs, found, err := readContextMessages(tx, id)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			if depth > 0 {
-				return nil, fmt.Errorf("failed to load previous context %q: parent context not found", id)
-			}
-			return nil, fmt.Errorf("context %q: %w", id, ErrContextNotFound)
-		}
-
-		messages := make([]models.Message, 0, len(rawMsgs))
-		for _, msg := range rawMsgs {
-			if ctxMsg, ok := msg.(*models.ContextId); ok {
-				parent, err := load(ctxMsg.Id, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				if len(messages)+len(parent) > maxLoadedMessages {
-					return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
-				}
-				messages = append(messages, parent...)
-				continue
-			}
-			if len(messages) >= maxLoadedMessages {
-				return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
-			}
-			messages = append(messages, msg)
-		}
-		cache[id] = messages
-		return messages, nil
-	}
-	return load(contextId, 0)
-}
-
-func readContextMessages(tx *sql.Tx, contextId string) ([]models.Message, bool, error) {
-	rows, err := tx.Query(
+	rows, err := s.db.Query(
 		`SELECT cm.kind, cm.payload
 		 FROM contexts c
 		 LEFT JOIN context_messages cm ON cm.context_id = c.id
 		 WHERE c.id = ?
-		 ORDER BY cm.seq ASC
-		 LIMIT ?`,
-		contextId, maxLoadedMessages+1,
+		 ORDER BY cm.seq ASC`,
+		contextId,
 	)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to query messages for context %q: %w", contextId, err)
+		return nil, fmt.Errorf("failed to query messages for context %q: %w", contextId, err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	var result []models.Message
+	var messages []models.Message
 	found := false
 	for rows.Next() {
 		found = true
 		var kind, payload sql.NullString
 		if err := rows.Scan(&kind, &payload); err != nil {
-			return nil, false, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
+			return nil, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
 		}
 		if !kind.Valid {
 			continue
 		}
 		msg, err := newMessageForKind(kind.String)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if err := json.Unmarshal([]byte(payload.String), msg); err != nil {
-			return nil, false, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
+			return nil, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
 		}
-		result = append(result, msg)
+		messages = append(messages, msg)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("failed iterating messages for context %q: %w", contextId, err)
+		return nil, fmt.Errorf("failed iterating messages for context %q: %w", contextId, err)
 	}
-	return result, found, nil
+	if !found {
+		return nil, fmt.Errorf("context %q: %w", contextId, ErrContextNotFound)
+	}
+	return messages, nil
 }
 
 // RemoveOldContexts deletes contexts (and their messages via ON DELETE CASCADE)
-// created earlier than now - ttl that are not referenced as ancestors by any
-// retained context. Returns the number of deleted contexts.
+// created earlier than now - ttl. Returns the number of deleted contexts.
 func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 	if ttl <= 0 {
 		return 0, nil
 	}
-	cutoff := time.Now().Add(-ttl).UnixNano()
-	res, err := s.db.Exec(`
-		WITH RECURSIVE reachable(id) AS (
-			SELECT id FROM contexts WHERE created_at >= ?
-			UNION
-			SELECT json_extract(cm.payload, '$.Id')
-			FROM context_messages cm
-			JOIN reachable r ON cm.context_id = r.id
-			WHERE cm.kind = ? AND json_extract(cm.payload, '$.Id') IS NOT NULL
-		)
-		DELETE FROM contexts
-		WHERE created_at < ? AND id NOT IN (SELECT id FROM reachable)
-	`, cutoff, kindContext, cutoff)
+	res, err := s.db.Exec(`DELETE FROM contexts WHERE created_at < ?`, time.Now().Add(-ttl).UnixNano())
 	if err != nil {
 		return 0, fmt.Errorf("failed to remove old contexts: %w", err)
 	}
@@ -343,6 +243,34 @@ func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 	return removed, nil
 }
 
+// GetSession returns the stored context ID for key, or "" if no session exists.
+func (s *Store) GetSession(key string) (string, error) {
+	var contextId string
+	err := s.db.QueryRow(`SELECT context_id FROM sessions WHERE key = ?`, key).Scan(&contextId)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to query session %q: %w", key, err)
+	}
+	return contextId, nil
+}
+
+// SaveSession upserts the context ID mapped to key.
+func (s *Store) SaveSession(key, contextId string) error {
+	if key == "" {
+		return errors.New("session key must not be empty")
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO sessions (key, context_id) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET context_id = excluded.context_id`,
+		key, contextId,
+	); err != nil {
+		return fmt.Errorf("failed to save session %q: %w", key, err)
+	}
+	return nil
+}
+
 // LoadHistory returns persisted interactive prompts in chronological order
 // (oldest first). If maxCount > 0, at most the most recent maxCount entries
 // are returned; if maxCount == 0, nil is returned; if maxCount < 0, all
@@ -351,10 +279,9 @@ func (s *Store) LoadHistory(maxCount int) ([]string, error) {
 	if maxCount == 0 {
 		return nil, nil
 	}
-	limit := max(maxCount, -1)
 	rows, err := s.db.Query(
 		`SELECT prompt FROM (SELECT id, prompt FROM history ORDER BY id DESC LIMIT ?) ORDER BY id ASC`,
-		limit,
+		max(maxCount, -1),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query prompt history: %w", err)
@@ -385,14 +312,12 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 		return nil
 	}
 	return s.withTx(func(tx *sql.Tx) error {
-
 		if _, err := tx.Exec(
 			`INSERT INTO history (prompt, created_at) VALUES (?, ?)`,
 			prompt, time.Now().UnixNano(),
 		); err != nil {
 			return fmt.Errorf("failed to insert history prompt: %w", err)
 		}
-
 		if maxCount > 0 {
 			if _, err := tx.Exec(
 				`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
@@ -405,36 +330,40 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 	})
 }
 
-const kindContext = "context"
-
-var messageTypes = []struct {
-	kind string
-	typ  reflect.Type
-}{
-	{"summary", reflect.TypeFor[*models.Summary]()},
-	{kindContext, reflect.TypeFor[*models.ContextId]()},
-	{"user", reflect.TypeFor[*models.UserPrompt]()},
-	{"agent_reasoning", reflect.TypeFor[*models.AgentReasoning]()},
-	{"agent_response", reflect.TypeFor[*models.AgentResponse]()},
-	{"tools", reflect.TypeFor[*models.ToolCalls]()},
-	{"error", reflect.TypeFor[*models.OutputErr]()},
-}
-
 func messageKind(msg models.Message) (string, error) {
-	typ := reflect.TypeOf(msg)
-	for _, mt := range messageTypes {
-		if mt.typ == typ {
-			return mt.kind, nil
-		}
+	switch msg.(type) {
+	case *models.Summary:
+		return "summary", nil
+	case *models.UserPrompt:
+		return "user", nil
+	case *models.AgentReasoning:
+		return "agent_reasoning", nil
+	case *models.AgentResponse:
+		return "agent_response", nil
+	case *models.ToolCalls:
+		return "tools", nil
+	case *models.OutputErr:
+		return "error", nil
+	default:
+		return "", fmt.Errorf("unsupported message type: %T", msg)
 	}
-	return "", fmt.Errorf("unsupported message type: %T", msg)
 }
 
 func newMessageForKind(kind string) (models.Message, error) {
-	for _, mt := range messageTypes {
-		if mt.kind == kind {
-			return reflect.New(mt.typ.Elem()).Interface().(models.Message), nil
-		}
+	switch kind {
+	case "summary":
+		return new(models.Summary), nil
+	case "user":
+		return new(models.UserPrompt), nil
+	case "agent_reasoning":
+		return new(models.AgentReasoning), nil
+	case "agent_response":
+		return new(models.AgentResponse), nil
+	case "tools":
+		return new(models.ToolCalls), nil
+	case "error":
+		return new(models.OutputErr), nil
+	default:
+		return nil, fmt.Errorf("unsupported message kind: %q", kind)
 	}
-	return nil, fmt.Errorf("unsupported message kind: %q", kind)
 }

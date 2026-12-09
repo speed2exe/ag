@@ -20,11 +20,7 @@ import (
 // available tools, and conversation history, returning a channel of streaming
 // models.Event values. The returned channel is closed when the turn finishes
 // or ctx is cancelled. Provider and transport errors are emitted on the channel
-// as *models.OutputErr events.
-//
-// Callers must expand any *models.ContextId entries (via store.Store.LoadContext)
-// before calling GenerateStream; providers panic on *models.ContextId or
-// unknown models.Message types.
+// as *models.OutputErr events. Providers panic on unknown models.Message types.
 type Model interface {
 	GenerateStream(
 		ctx context.Context,

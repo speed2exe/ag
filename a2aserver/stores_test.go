@@ -3,31 +3,33 @@ package a2aserver
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-func TestContextMapStoreNullFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "contexts.json")
-	if err := os.WriteFile(path, []byte("null"), 0o644); err != nil {
-		t.Fatalf("write null file: %v", err)
-	}
-	store, err := newContextMapStore(path)
+func TestContextStoreGetSet(t *testing.T) {
+	st, err := store.Open(":memory:")
 	if err != nil {
-		t.Fatalf("newContextMapStore: %v", err)
+		t.Fatalf("store.Open: %v", err)
 	}
-	if err := store.set("ctx1", "ag1"); err != nil {
-		t.Fatalf("set after null file: %v", err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	cs := &contextStore{store: st}
+	if got := cs.get("ctx1"); got != "" {
+		t.Fatalf("get missing = %q, want empty", got)
 	}
-	if got := store.get("ctx1"); got != "ag1" {
+	if err := cs.set("ctx1", "ag1"); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	if got := cs.get("ctx1"); got != "ag1" {
 		t.Fatalf("get = %q, want ag1", got)
 	}
 }
@@ -55,46 +57,45 @@ func TestKeyedLockCancelAndEviction(t *testing.T) {
 	}
 }
 
-func TestFileTaskStoreRequireAuthAndPagination(t *testing.T) {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	store, err := newFileTaskStore(t.TempDir(), true)
-	if err != nil {
-		t.Fatalf("newFileTaskStore: %v", err)
-	}
-	store.timeProvider = func() time.Time {
-		now = now.Add(time.Second)
-		return now
-	}
+func TestTaskStoreAuthenticatorAndPagination(t *testing.T) {
+	ts := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
+		Authenticator: taskStoreAuthenticator(true),
+	})
 
 	unauthCtx := t.Context()
-	if _, err := store.Create(unauthCtx, &a2a.Task{ID: "t1", ContextID: "c1"}); !errors.Is(err, a2a.ErrUnauthenticated) {
+	if _, err := ts.Create(unauthCtx, &a2a.Task{ID: "t1", ContextID: "c1"}); !errors.Is(err, a2a.ErrUnauthenticated) {
 		t.Fatalf("Create unauth = %v, want ErrUnauthenticated", err)
-	}
-	if _, err := store.Get(unauthCtx, "missing"); !errors.Is(err, a2a.ErrUnauthenticated) {
-		t.Fatalf("Get unauth = %v, want ErrUnauthenticated", err)
 	}
 
 	authCtx, authCall := a2asrv.NewCallContext(t.Context(), nil)
 	authCall.User = &a2asrv.User{Name: "alice", Authenticated: true}
 	for _, id := range []a2a.TaskID{"t1", "t2", "t3"} {
-		if _, err := store.Create(authCtx, &a2a.Task{ID: id, ContextID: "c1"}); err != nil {
+		if _, err := ts.Create(authCtx, &a2a.Task{ID: id, ContextID: "c1"}); err != nil {
 			t.Fatalf("Create %s: %v", id, err)
 		}
 	}
+	if _, err := ts.Get(unauthCtx, "t1"); !errors.Is(err, a2a.ErrUnauthenticated) {
+		t.Fatalf("Get unauth = %v, want ErrUnauthenticated", err)
+	}
+	bobCtx, bobCall := a2asrv.NewCallContext(t.Context(), nil)
+	bobCall.User = &a2asrv.User{Name: "bob", Authenticated: true}
+	if _, err := ts.Get(bobCtx, "t1"); !errors.Is(err, a2a.ErrTaskNotFound) {
+		t.Fatalf("Get other user = %v, want ErrTaskNotFound", err)
+	}
 
-	resp1, err := store.List(authCtx, &a2a.ListTasksRequest{PageSize: 2})
+	resp1, err := ts.List(authCtx, &a2a.ListTasksRequest{PageSize: 2})
 	if err != nil {
 		t.Fatalf("List page 1: %v", err)
 	}
-	if len(resp1.Tasks) != 2 || resp1.Tasks[0].ID != "t3" || resp1.Tasks[1].ID != "t2" || resp1.NextPageToken == "" {
+	if len(resp1.Tasks) != 2 || resp1.NextPageToken == "" {
 		t.Fatalf("unexpected page 1: %+v", resp1)
 	}
 
-	resp2, err := store.List(authCtx, &a2a.ListTasksRequest{PageSize: 2, PageToken: resp1.NextPageToken})
+	resp2, err := ts.List(authCtx, &a2a.ListTasksRequest{PageSize: 2, PageToken: resp1.NextPageToken})
 	if err != nil {
 		t.Fatalf("List page 2: %v", err)
 	}
-	if len(resp2.Tasks) != 1 || resp2.Tasks[0].ID != "t1" || resp2.NextPageToken != "" {
+	if len(resp2.Tasks) != 1 || resp2.NextPageToken != "" {
 		t.Fatalf("unexpected page 2: %+v", resp2)
 	}
 }

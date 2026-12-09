@@ -42,8 +42,7 @@ go build ./... && go vet ./... && go test -race ./...
 ## Repository Layout
 
 - `cmd/cli/` — Interactive/piped CLI entrypoint, REPL loop, session persistence,
-  and subagent render coordination (`main.go`), plus session file locking
-  (`session_lock*.go`).
+  and subagent render coordination (`main.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
 - `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
@@ -51,13 +50,13 @@ go build ./... && go vet ./... && go test -race ./...
   `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
-    limits, send validation, and capped referenced-task loading
+    limits, send validation, and referenced-task loading
   - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
-    `core.Agent.Run` (with per-context locking, coalesced artifact streaming,
-    and the `a2a_request_input` tool), plus A2A message formatting
-  - `task_store.go`, `stores.go` — disk-backed stores (`fileTaskStore`,
-    `filePushConfigStore`, `contextMapStore`), per-key locking, and task
-    filtering/pagination/projection
+    `core.Agent.Run` (with per-context locking, artifact streaming, and the
+    `a2a_request_input` tool), plus A2A message formatting
+  - `stores.go` — in-memory task and push-config stores (with caller
+    authentication and SSRF validation), SQLite-backed A2A context-key store,
+    and per-key locking
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
   automatic/on-demand compaction (`compact.go`), and embedded compaction prompts
@@ -84,19 +83,15 @@ go build ./... && go vet ./... && go test -race ./...
     conversion (`tools.go`)
   - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader, typed metadata
     accessor, and instruction builder (`skill.go`)
-- `internal/` — Internal helpers shared across packages:
-  - `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
-    card path constant used by `tool/a2a` and `a2aserver`
-  - `internal/fileutil/` — Atomic file writes and JSON string-map persistence
-    (`fileutil.go`)
+- `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
+  card path constant used by `tool/a2a` and `a2aserver`.
 - `setting/` — Settings struct, defaults, and CLI/env parsing (`setting.go`),
   plus stdlib `flag.FlagSet` registration (`flags.go`).
 - `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
-  CGo required) for conversation contexts (linked via `ContextId`) and
+  CGo required) for snapshot conversation contexts, session key mappings, and
   interactive prompt history, with `ErrContextNotFound` sentinel.
 - `printer/` — Thread-safe ANSI terminal writer with indentation support.
 - `readline/` — GNU readline bindings via CGo (`readline.go`).
-- `log/` — Optional file logger enabled via `--logging-enabled` (`Close()` on shutdown).
 
 ## Architecture & Conventions
 
@@ -121,7 +116,7 @@ go build ./... && go vet ./... && go test -race ./...
   helpers live in `llm/internal/provider`.
 - **Adding `models.Message` or `models.Event` types**:
   - New `models.Message` types must be registered in `store/store.go`
-    (`messageTypes`) and handled in all three providers (`llm/anthropic`,
+    (`messageKind` and `newMessageForKind`) and handled in all three providers (`llm/anthropic`,
     `llm/openai`, `llm/gemini`) — providers panic and `SaveContext` returns an
     error on unknown message types.
   - New `models.Event` types should be checked against `core/core.go`

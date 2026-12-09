@@ -5,12 +5,12 @@ package printer
 import (
 	"bytes"
 	"io"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/speed2exe/ag/log"
 	"golang.org/x/term"
 )
 
@@ -126,7 +126,7 @@ func (p *Printer) Print(strs ...string) {
 	}
 	if p.buf.Len() > 0 {
 		if _, err := p.output.Write(p.buf.Bytes()); err != nil {
-			log.Errorf("failed to write output stream: %v", err)
+			slog.Error("failed to write output stream", "err", err)
 		}
 	}
 }

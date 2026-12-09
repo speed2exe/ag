@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/llm"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/store"
@@ -25,6 +25,10 @@ import (
 	"github.com/speed2exe/ag/tool/mcp"
 	"github.com/speed2exe/ag/tool/skill"
 )
+
+func init() {
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+}
 
 // AgentOptions customizes a core.Agent constructed from a Runtime.
 type AgentOptions struct {
@@ -56,7 +60,7 @@ type Runtime struct {
 	Instructions []string
 
 	logFn   func(string)
-	ownsLog bool
+	logFile *os.File
 }
 
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
@@ -90,10 +94,15 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	}()
 
 	if settings.LoggingEnabled {
-		if err := log.Init(settings.LogFilePath); err != nil {
-			return nil, fmt.Errorf("failed to initialize log: %w", err)
+		if err := os.MkdirAll(filepath.Dir(settings.LogFilePath), 0o700); err != nil {
+			return nil, fmt.Errorf("failed to create log directory: %w", err)
 		}
-		rt.ownsLog = true
+		f, err := os.OpenFile(settings.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open log file: %w", err)
+		}
+		rt.logFile = f
+		slog.SetDefault(slog.New(slog.NewTextHandler(f, nil)))
 	}
 
 	var err error
@@ -115,9 +124,9 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 		initWg.Go(func() {
 			removed, err := rt.Store.RemoveOldContexts(settings.ContextTtl)
 			if err != nil {
-				log.Warnf("failed to remove old contexts: %v", err)
+				slog.Warn("failed to remove old contexts", "err", err)
 			} else if removed > 0 {
-				log.Infof("removed %d old context(s)", removed)
+				slog.Info("removed old contexts", "count", removed)
 			}
 		})
 	}
@@ -196,7 +205,7 @@ func (r *Runtime) logf(format string, args ...any) {
 }
 
 // Close releases resources held by the runtime, including outbound A2A/MCP
-// clients, background cleanup tasks, and any open debug log file.
+// clients, SQLite store, and any open debug log file.
 func (r *Runtime) Close() {
 	if r == nil {
 		return
@@ -204,10 +213,12 @@ func (r *Runtime) Close() {
 	r.A2aClients.Close()
 	r.McpClients.Close()
 	if err := r.Store.Close(); err != nil {
-		log.Warnf("failed to close sqlite store: %v", err)
+		slog.Warn("failed to close sqlite store", "err", err)
 	}
-	if r.ownsLog {
-		_ = log.Close()
+	if r.logFile != nil {
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+		_ = r.logFile.Close()
+		r.logFile = nil
 	}
 }
 
@@ -235,7 +246,7 @@ func (r *Runtime) loadInstructionFile(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			log.Warnf("load instructions from %s error: %v", path, err)
+			slog.Warn("load instructions error", "path", path, "err", err)
 		}
 		return ""
 	}

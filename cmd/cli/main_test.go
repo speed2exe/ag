@@ -2,19 +2,13 @@ package main
 
 import (
 	"bytes"
-	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/speed2exe/ag/internal/fileutil"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/setting"
+	"github.com/speed2exe/ag/store"
 )
 
 func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
@@ -70,120 +64,44 @@ func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
 	}
 }
 
-func TestSaveSessionConcurrentAndLockSessionFile(t *testing.T) {
-	sessionPath := filepath.Join(t.TempDir(), "sessions.json")
-
-	unlock, err := lockSessionFile(sessionPath)
-	if err != nil {
-		t.Fatalf("lockSessionFile: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(sessionPath + ".lock")
-		if err != nil {
-			t.Fatalf("stat lock file: %v", err)
-		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("lock file perm = %04o, want 0600", perm)
-		}
-	}
-	// Unlock should be safe to call more than once.
-	unlock()
-	unlock()
-
-	const workers = 16
-	var wg sync.WaitGroup
-	errs := make([]error, workers)
-	for i := range workers {
-		wg.Go(func() {
-			errs[i] = saveSession(sessionPath, fmt.Sprintf("key-%d", i), fmt.Sprintf("ctx-%d", i))
-		})
-	}
-	wg.Wait()
-
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("worker %d saveSession error: %v", i, err)
-		}
-	}
-
-	sessions, err := fileutil.LoadStringMap(sessionPath)
-	if err != nil {
-		t.Fatalf("LoadStringMap: %v", err)
-	}
-	if len(sessions) != workers {
-		t.Fatalf("len(sessions) = %d, want %d (sessions=%v)", len(sessions), workers, sessions)
-	}
-	for i := range workers {
-		k := fmt.Sprintf("key-%d", i)
-		want := fmt.Sprintf("ctx-%d", i)
-		if sessions[k] != want {
-			t.Fatalf("sessions[%q] = %q, want %q", k, sessions[k], want)
-		}
-	}
-}
-
-func TestSaveSessionRejectsEmptyPath(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-
-	for _, badPath := range []string{"", "   ", "\t\n"} {
-		if err := saveSession(badPath, "k", "v"); err == nil {
-			t.Fatalf("saveSession(%q, ...) = nil, want error", badPath)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".lock")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected no .lock file in CWD, stat err = %v", err)
-	}
-}
-
 func TestResolveInitialContextId(t *testing.T) {
-	dir := t.TempDir()
-	sessionPath := filepath.Join(dir, "sessions.json")
-	if err := saveSession(sessionPath, "work", "ctx-work"); err != nil {
-		t.Fatalf("saveSession: %v", err)
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.SaveSession("work", "ctx-work"); err != nil {
+		t.Fatalf("SaveSession: %v", err)
 	}
 
 	// No SessionKey returns explicit ContextId.
-	if got := resolveInitialContextId(&setting.Settings{
-		ContextId:   "ctx-explicit",
-		SessionPath: sessionPath,
+	if got := resolveInitialContextId(st, &setting.Settings{
+		ContextId: "ctx-explicit",
 	}); got != "ctx-explicit" {
 		t.Fatalf("got %q, want ctx-explicit", got)
 	}
 
 	// Matching SessionKey returns stored context ID.
-	if got := resolveInitialContextId(&setting.Settings{
-		SessionKey:  "work",
-		SessionPath: sessionPath,
+	if got := resolveInitialContextId(st, &setting.Settings{
+		SessionKey: "work",
 	}); got != "ctx-work" {
 		t.Fatalf("got %q, want ctx-work", got)
 	}
 
 	// Missing SessionKey falls back to empty ContextId.
-	if got := resolveInitialContextId(&setting.Settings{
-		SessionKey:  "missing",
-		SessionPath: sessionPath,
+	if got := resolveInitialContextId(st, &setting.Settings{
+		SessionKey: "missing",
 	}); got != "" {
 		t.Fatalf("got %q, want empty string", got)
 	}
 
-	// Missing session file falls back cleanly.
-	if got := resolveInitialContextId(&setting.Settings{
-		SessionKey:  "work",
-		SessionPath: filepath.Join(dir, "nonexistent.json"),
-	}); got != "" {
-		t.Fatalf("got %q, want empty string", got)
-	}
-
-	// Corrupt session file falls back cleanly without panicking.
-	corruptPath := filepath.Join(dir, "corrupt.json")
-	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
-		t.Fatalf("write corrupt file: %v", err)
-	}
-	if got := resolveInitialContextId(&setting.Settings{
-		SessionKey:  "work",
-		SessionPath: corruptPath,
-	}); got != "" {
-		t.Fatalf("got %q, want empty string", got)
+	// Store error falls back cleanly to explicit ContextId.
+	_ = st.Close()
+	if got := resolveInitialContextId(st, &setting.Settings{
+		SessionKey: "work",
+		ContextId:  "ctx-fallback",
+	}); got != "ctx-fallback" {
+		t.Fatalf("got %q, want ctx-fallback", got)
 	}
 }

@@ -59,7 +59,6 @@ type Settings struct {
 	McpConfPaths                []string
 	A2aUrls                     []string
 	InstructionPath             string
-	SessionPath                 string
 	SessionKey                  string
 	DBPath                      string
 	ContextId                   string
@@ -88,18 +87,11 @@ type Settings struct {
 	A2aServerGrpcAddr          string
 	A2aServerPublicURL         string
 	A2aServerGrpcURL           string
-	A2aServerDataDir           string
 	A2aServerName              string
 	A2aServerDescription       string
 	A2aServerVersion           string
-	A2aServerProviderOrg       string
-	A2aServerProviderURL       string
-	A2aServerIconURL           string
-	A2aServerDocURL            string
 	A2aServerCardPath          string
 	A2aServerExtendedCardPath  string
-	A2aServerInputModes        []string
-	A2aServerOutputModes       []string
 	A2aServerBearerToken       string
 	A2aServerApiKey            string
 	A2aServerApiKeyHeader      string
@@ -123,8 +115,6 @@ func defaultSettings() Settings {
 		A2aServerName:         "ag",
 		A2aServerDescription:  "Autonomous coding and task execution agent powered by ag",
 		A2aServerVersion:      "1.0.0",
-		A2aServerInputModes:   []string{"text/plain", "text/markdown", "application/json", "application/octet-stream"},
-		A2aServerOutputModes:  []string{"text/plain", "text/markdown", "application/json"},
 		A2aServerApiKeyHeader: "X-API-Key",
 		A2aServerCompatV0:     true,
 		A2aServerKeepAlive:    15 * time.Second,
@@ -134,9 +124,7 @@ func defaultSettings() Settings {
 	} else if homeDir != "" {
 		agDir := filepath.Join(homeDir, ".ag")
 		s.InstructionPath = filepath.Join(agDir, "instruction.md")
-		s.SessionPath = filepath.Join(agDir, "sessions.json")
 		s.DBPath = filepath.Join(agDir, "sqlite3.db")
-		s.A2aServerDataDir = filepath.Join(agDir, "a2a")
 	}
 	return s
 }
@@ -165,10 +153,6 @@ func initWithMode(m mode) (*Settings, error) {
 	return &p, nil
 }
 
-func (p *Settings) parse(m mode, progName string, argv []string, lookupEnv func(string) (string, bool)) error {
-	return p.parseWith(p.flagSet(progName, m), m, argv, lookupEnv)
-}
-
 func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv func(string) (string, bool)) error {
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(argv); err != nil {
@@ -191,7 +175,7 @@ func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv 
 		if !ok {
 			return
 		}
-		if cv, isCSV := f.Value.(*csvValue); isCSV && !cv.replace {
+		if cv, isCSV := f.Value.(*csvValue); isCSV {
 			*cv.dst = append(parseCSV(value), *cv.dst...)
 			return
 		}
@@ -210,18 +194,8 @@ func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv 
 		return errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
-	switch m {
-	case modeCLI:
-		if p.SessionKey != "" && p.ContextId != "" {
-			return errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
-		}
-		if p.SessionKey != "" && strings.TrimSpace(p.SessionPath) == "" {
-			return errors.New("--session-path (AG_SESSION_PATH) must be set when --session-key is specified and home directory cannot be determined")
-		}
-	case modeA2AServer:
-		if strings.TrimSpace(p.A2aServerDataDir) == "" {
-			return errors.New("--a2a-data-dir (AG_A2A_DATA_DIR) must be set when home directory cannot be determined")
-		}
+	if m == modeCLI && p.SessionKey != "" && p.ContextId != "" {
+		return errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 	}
 
 	return nil

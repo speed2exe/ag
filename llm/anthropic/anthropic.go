@@ -63,8 +63,8 @@ func (u *usageAccumulator) update(input, cacheCreate, cacheRead, output, reasoni
 	u.outputTokensReasoning = cmp.Or(int(max(reasoning, 0)), u.outputTokensReasoning)
 }
 
-func (u *usageAccumulator) toModel() *models.TokenUsage {
-	return &models.TokenUsage{
+func (u *usageAccumulator) toModel() models.TokenUsage {
+	return models.TokenUsage{
 		InputTokens:           u.inputTokens + u.cacheCreationTokens + u.cacheReadTokens,
 		InputTokensCached:     u.cacheReadTokens,
 		OutputTokens:          u.outputTokens,
@@ -191,19 +191,15 @@ func (c *Client) GenerateStream(
 	if err != nil {
 		return provider.ErrorStream(err)
 	}
-	systemBlocks := make([]anthropic.TextBlockParam, 0, len(instructions))
-	for _, instruction := range instructions {
-		if instruction != "" {
-			systemBlocks = append(systemBlocks, anthropic.TextBlockParam{Text: instruction})
-		}
-	}
 	params := anthropic.MessageNewParams{
-		System:       systemBlocks,
 		Messages:     anthropicMsgs,
 		Model:        c.model,
 		Tools:        anthropicTools,
 		MaxTokens:    defaultMaxTokens,
 		CacheControl: anthropic.NewCacheControlEphemeralParam(),
+	}
+	if joined := provider.JoinInstructions(instructions); joined != "" {
+		params.System = []anthropic.TextBlockParam{{Text: joined}}
 	}
 	if canEnableThinking(anthropicMsgs) {
 		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
@@ -282,7 +278,7 @@ func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allo
 		}
 		res = append(res, anthropic.MessageParam{Role: role, Content: blocks})
 	}
-	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
+	provider.WalkMessages(messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
 			appendRole(anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))

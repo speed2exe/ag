@@ -1,10 +1,6 @@
 // Package a2aserver exposes an ag app.Runtime as an A2A (Agent2Agent) protocol
 // server supporting JSON-RPC, HTTP+JSON REST, optional gRPC, and optional v0.3
 // compatibility endpoints.
-//
-// JSON encoding note: a2a-go types implement encoding/json v1 custom marshalers
-// and must be serialized with stdlib encoding/json (aliased as stdjson), while
-// internal ag maps/structs use encoding/json/v2.
 package a2aserver
 
 import (
@@ -12,9 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -30,7 +26,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/internal/a2acompat"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/tool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -48,14 +43,12 @@ const (
 	httpIdleTimeout         = 120 * time.Second
 	shutdownTimeout         = 10 * time.Second
 	maxHTTPRequestBodyBytes = 16 << 20 // 16 MiB pre-auth body limit
-	maxReferenceTasks       = 16
 )
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
 type Server struct {
 	cardName    string
 	httpBaseURL string
-	dataDir     string
 	compatV0    bool
 	authEnabled bool
 
@@ -69,8 +62,8 @@ type Server struct {
 	closed    chan struct{}
 }
 
-// New initializes persistent stores, binds network listeners, constructs the
-// AgentCard(s), and wires all A2A v1.0 (and optional v0.3 compat / gRPC) handlers.
+// New initializes stores, binds network listeners, constructs the AgentCard(s),
+// and wires all A2A v1.0 (and optional v0.3 compat / gRPC) handlers.
 func New(rt *app.Runtime) (srv *Server, err error) {
 	if rt == nil || rt.Settings == nil {
 		return nil, errors.New("runtime and settings are required")
@@ -83,18 +76,11 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		apiKeyHeader: cmp.Or(strings.TrimSpace(s.A2aServerApiKeyHeader), defaultAPIKeyHeader),
 	}
 
-	taskStore, err := newFileTaskStore(filepath.Join(s.A2aServerDataDir, "tasks"), authCfg.enabled())
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize A2A task store: %w", err)
-	}
-	pushStore, err := newFilePushConfigStore(filepath.Join(s.A2aServerDataDir, "push_configs"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize A2A push config store: %w", err)
-	}
-	contextMap, err := newContextMapStore(filepath.Join(s.A2aServerDataDir, "contexts.json"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize A2A context store: %w", err)
-	}
+	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
+		Authenticator: taskStoreAuthenticator(authCfg.enabled()),
+	})
+	pushStore := newPushConfigStore()
+	contextMap := &contextStore{store: rt.Store}
 
 	var httpLn, grpcLn net.Listener
 	defer func() {
@@ -157,7 +143,7 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	handlerOpts := []a2asrv.RequestHandlerOption{
 		a2asrv.WithTaskStore(taskStore),
 		a2asrv.WithPushNotifications(pushStore, pushSender),
-		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{store: taskStore}),
+		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
 		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
 	}
@@ -204,9 +190,8 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	return &Server{
 		cardName:     publicCard.Name,
 		httpBaseURL:  httpBaseURL,
-		dataDir:      s.A2aServerDataDir,
 		compatV0:     s.A2aServerCompatV0,
-		authEnabled:  len(publicCard.SecuritySchemes) > 0,
+		authEnabled:  authCfg.enabled(),
 		httpListener: httpLn,
 		httpServer:   httpSrv,
 		grpcListener: grpcLn,
@@ -260,7 +245,7 @@ func buildHTTPMux(
 	return mux
 }
 
-// LogStartup writes the server startup summary (endpoints, data dir, auth) to logFn.
+// LogStartup writes the server startup summary (endpoints, auth) to logFn.
 func (s *Server) LogStartup(logFn func(string)) {
 	if logFn == nil {
 		return
@@ -284,7 +269,6 @@ func (s *Server) LogStartup(logFn func(string)) {
 	if s.grpcListener != nil {
 		logf("  gRPC:       %s\n", s.grpcListener.Addr().String())
 	}
-	logf("  Data dir:   %s\n", s.dataDir)
 	authStatus := "disabled"
 	if s.authEnabled {
 		authStatus = "enabled"
@@ -371,7 +355,7 @@ func (s *Server) Close() error {
 }
 
 func recoverPanic(r any) error {
-	log.Errorf("a2aserver: recovered panic: %v\n%s", r, debug.Stack())
+	slog.Error("a2aserver: recovered panic", "panic", r, "stack", string(debug.Stack()))
 	return a2a.ErrInternalError
 }
 
@@ -390,36 +374,4 @@ func grpcUnaryPanicRecovery(ctx context.Context, req any, _ *grpc.UnaryServerInf
 func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 	defer recoverGRPCPanic(&err)
 	return handler(srv, ss)
-}
-
-// cappedReferencedTasksLoader implements a2asrv.ExecutorContextInterceptor to
-// deduplicate and load up to maxReferenceTasks referenced tasks into
-// execCtx.RelatedTasks without mutating execCtx.Message.ReferenceTasks.
-type cappedReferencedTasksLoader struct {
-	store taskstore.Store
-}
-
-func (c *cappedReferencedTasksLoader) Intercept(ctx context.Context, execCtx *a2asrv.ExecutorContext) (context.Context, error) {
-	if execCtx == nil || execCtx.Message == nil || len(execCtx.Message.ReferenceTasks) == 0 || c.store == nil {
-		return ctx, nil
-	}
-	capHint := min(len(execCtx.Message.ReferenceTasks), maxReferenceTasks)
-	seen := make(map[a2a.TaskID]bool, capHint)
-	tasks := make([]*a2a.Task, 0, capHint)
-	for _, id := range execCtx.Message.ReferenceTasks {
-		if id == "" || seen[id] {
-			continue
-		}
-		if len(seen) >= maxReferenceTasks {
-			break
-		}
-		seen[id] = true
-		if stored, err := c.store.Get(ctx, id); err == nil && stored != nil && stored.Task != nil {
-			tasks = append(tasks, stored.Task)
-		}
-	}
-	if len(tasks) > 0 {
-		execCtx.RelatedTasks = tasks
-	}
-	return ctx, nil
 }

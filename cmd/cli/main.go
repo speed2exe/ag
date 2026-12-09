@@ -6,22 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
 
 	"github.com/speed2exe/ag/app"
-	"github.com/speed2exe/ag/internal/fileutil"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/readline"
 	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
+	"github.com/speed2exe/ag/store"
 	"golang.org/x/term"
 )
 
@@ -49,7 +47,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 
 	subObs := newSubagentObserver(p)
 	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: subObs.Observe})
-	ctxId := resolveInitialContextId(settings)
+	ctxId := resolveInitialContextId(rt.Store, settings)
 
 	processPrompt := func(userPrompt string, bellOnDone bool) {
 		// Cancel only the active turn on Ctrl+C without exiting the REPL.
@@ -68,8 +66,8 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		if nextCtxId != "" {
 			ctxId = nextCtxId
 			if settings.SessionKey != "" {
-				if err := saveSession(settings.SessionPath, settings.SessionKey, nextCtxId); err != nil {
-					log.Errorf("failed to save session file %s: %v", settings.SessionPath, err)
+				if err := rt.Store.SaveSession(settings.SessionKey, nextCtxId); err != nil {
+					slog.Error("failed to save session", "key", settings.SessionKey, "err", err)
 				}
 			}
 		}
@@ -87,7 +85,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	// Restore interactive prompt history from SQLite.
 	readline.StifleHistory(settings.HistoryMaxCount)
 	if historyPrompts, err := rt.Store.LoadHistory(settings.HistoryMaxCount); err != nil {
-		log.Warnf("failed to load prompt history: %v", err)
+		slog.Warn("failed to load prompt history", "err", err)
 	} else {
 		for _, prompt := range historyPrompts {
 			readline.AddHistory(prompt)
@@ -103,7 +101,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 			readline.AddHistory(userPrompt)
 		}
 		if err := rt.Store.AddHistory(userPrompt, settings.HistoryMaxCount); err != nil {
-			log.Errorf("failed to save prompt history: %v", err)
+			slog.Error("failed to save prompt history", "err", err)
 		}
 		processPrompt(userPrompt, settings.BellOnDone)
 	}
@@ -136,64 +134,39 @@ func getUserPrompt(ctx context.Context) (string, bool) {
 	}
 }
 
-func resolveInitialContextId(settings *setting.Settings) string {
+func resolveInitialContextId(st *store.Store, settings *setting.Settings) string {
 	if settings.SessionKey == "" {
 		return settings.ContextId
 	}
-	sessions, err := fileutil.LoadStringMap(settings.SessionPath)
+	sessCtxId, err := st.GetSession(settings.SessionKey)
 	if err != nil {
-		log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
+		slog.Warn("failed to load session", "key", settings.SessionKey, "err", err)
 		return settings.ContextId
 	}
-	if sessCtxId, exists := sessions[settings.SessionKey]; exists {
+	if sessCtxId != "" {
 		return sessCtxId
-	}
-	if len(sessions) > 0 {
-		log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
 	}
 	return settings.ContextId
 }
 
-func saveSession(path, key, ctxId string) error {
-	if strings.TrimSpace(path) == "" {
-		return errors.New("session file path must not be empty")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create directory: %w", err)
-	}
-	unlock, err := lockSessionFile(path)
-	if err != nil {
-		return fmt.Errorf("lock session file: %w", err)
-	}
-	defer unlock()
-
-	sessions, err := fileutil.LoadStringMap(path)
-	if err != nil {
-		return fmt.Errorf("load existing sessions: %w", err)
-	}
-	sessions[key] = ctxId
-	return fileutil.SaveStringMap(path, sessions)
-}
-
 // subagentObserver coordinates terminal rendering and indentation between the
-// root agent (stack[0]) and any nested subagents running during a turn.
+// root agent and any nested subagents running during a turn.
 type subagentObserver struct {
-	p     *printer.Printer
-	mu    sync.Mutex
-	stack []*render.EventPrinter
+	p      *printer.Printer
+	mu     sync.Mutex
+	root   *render.EventPrinter
+	active *render.EventPrinter
 }
 
 func newSubagentObserver(p *printer.Printer) *subagentObserver {
-	return &subagentObserver{
-		p:     p,
-		stack: []*render.EventPrinter{render.NewEventPrinter(p)},
-	}
+	root := render.NewEventPrinter(p)
+	return &subagentObserver{p: p, root: root, active: root}
 }
 
 func (o *subagentObserver) printRoot(ev models.Event) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.stack[0].Print(ev)
+	o.root.Print(ev)
 }
 
 func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
@@ -206,17 +179,19 @@ func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
 func (o *subagentObserver) finishRoot(ctxID string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.finishLocked(o.stack[0], ctxID)
+	o.finishLocked(o.root, ctxID)
 }
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.mu.Lock()
-	o.stack[len(o.stack)-1].FinishCurrentOutput()
+	prev := o.active
+	prev.FinishCurrentOutput()
 	o.p.Indent()
 	ep := render.NewEventPrinter(o.p)
-	o.stack = append(o.stack, ep)
+	o.active = ep
 	o.mu.Unlock()
 
+	var done bool
 	onEvent := func(ev models.Event) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -225,13 +200,13 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		idx := slices.Index(o.stack[1:], ep)
-		if idx < 0 {
+		if done {
 			return
 		}
-		o.stack = slices.Delete(o.stack, idx+1, idx+2)
+		done = true
 		o.finishLocked(ep, ctxID)
 		o.p.UnIndent()
+		o.active = prev
 	}
 	return onEvent, onDone
 }

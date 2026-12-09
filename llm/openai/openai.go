@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -39,56 +37,11 @@ func New(s *setting.Settings) *Client {
 	}
 }
 
-type pendingFnCall struct {
-	itemID      string
-	outputIndex int64
-	callID      string
-	name        string
-	addedArgs   string
-	deltaArgs   strings.Builder
-	emitted     bool
-}
-
-func (c *pendingFnCall) emit(emit func(models.Event)) {
-	if c.emitted || c.callID == "" || c.name == "" {
-		return
-	}
-	c.emitted = true
-	emit(&models.OutputFnCall{CallId: c.callID, Name: c.name})
-	if args := cmp.Or(c.deltaArgs.String(), c.addedArgs); args != "" {
-		emit(&models.OutputFnArgs{Args: args})
-	}
-}
-
-// streamState tracks streaming refusal text, completion state, usage, and
-// in-flight function calls reconciled across both item ID and output index.
 type streamState struct {
 	emit      func(models.Event)
-	refusal   strings.Builder
+	refusal   string
 	completed bool
 	usage     responses.ResponseUsage
-	order     []*pendingFnCall
-}
-
-func (s *streamState) getOrCreate(itemID string, outputIndex int64) *pendingFnCall {
-	if itemID != "" {
-		if i := slices.IndexFunc(s.order, func(c *pendingFnCall) bool { return c.itemID == itemID }); i >= 0 {
-			return s.order[i]
-		}
-	}
-	for _, call := range slices.Backward(s.order) {
-		if call.outputIndex != outputIndex {
-			continue
-		}
-		if itemID == "" || call.itemID == "" {
-			call.itemID = cmp.Or(call.itemID, itemID)
-			return call
-		}
-		break
-	}
-	call := &pendingFnCall{itemID: itemID, outputIndex: outputIndex}
-	s.order = append(s.order, call)
-	return call
 }
 
 func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion) error {
@@ -97,44 +50,24 @@ func (s *streamState) handleEvent(ev responses.ResponseStreamEventUnion) error {
 		if ev.Delta.OfString != "" {
 			s.emit(&models.OutputText{Text: ev.Delta.OfString})
 		}
-	case "response.refusal.delta":
-		s.refusal.WriteString(ev.Delta.OfString)
 	case "response.refusal.done":
-		if s.refusal.Len() == 0 {
-			s.refusal.WriteString(ev.Refusal)
-		}
+		s.refusal = ev.Refusal
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		if ev.Delta.OfString != "" {
 			s.emit(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
 		}
-	case "response.output_item.added", "response.output_item.done":
-		if ev.Item.Type == "function_call" {
-			call := s.getOrCreate(ev.Item.ID, ev.OutputIndex)
-			call.callID = cmp.Or(call.callID, ev.Item.CallID)
-			call.name = cmp.Or(call.name, ev.Item.Name)
-			if ev.Type == "response.output_item.done" {
-				call.addedArgs = cmp.Or(ev.Item.Arguments, call.addedArgs)
-				call.emit(s.emit)
-			} else {
-				call.addedArgs = cmp.Or(call.addedArgs, ev.Item.Arguments)
+	case "response.output_item.done":
+		if ev.Item.Type == "function_call" && ev.Item.CallID != "" && ev.Item.Name != "" {
+			s.emit(&models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name})
+			if ev.Item.Arguments != "" {
+				s.emit(&models.OutputFnArgs{Args: ev.Item.Arguments})
 			}
 		}
-	case "response.function_call_arguments.delta":
-		if ev.Delta.OfString != "" {
-			s.getOrCreate(ev.ItemID, ev.OutputIndex).deltaArgs.WriteString(ev.Delta.OfString)
-		}
-	case "response.function_call_arguments.done":
-		call := s.getOrCreate(ev.ItemID, ev.OutputIndex)
-		call.addedArgs = cmp.Or(ev.Arguments, call.addedArgs)
-		call.emit(s.emit)
 	case "response.completed":
 		s.completed = true
 		s.usage = ev.Response.Usage
-		if s.refusal.Len() > 0 {
-			return fmt.Errorf("response refused: %s", s.refusal.String())
-		}
-		for _, call := range s.order {
-			call.emit(s.emit)
+		if s.refusal != "" {
+			return fmt.Errorf("response refused: %s", s.refusal)
 		}
 	case "response.incomplete":
 		s.usage = ev.Response.Usage
@@ -190,7 +123,7 @@ func (c *Client) GenerateStream(
 
 		state := streamState{emit: emit}
 		defer func() {
-			provider.EmitUsage(emit, &models.TokenUsage{
+			provider.EmitUsage(emit, models.TokenUsage{
 				InputTokens:           int(state.usage.InputTokens),
 				InputTokensCached:     int(state.usage.InputTokensDetails.CachedTokens),
 				OutputTokens:          int(state.usage.OutputTokens),
@@ -215,7 +148,7 @@ func (c *Client) GenerateStream(
 
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 	var input responses.ResponseInputParam
-	provider.WalkMessages("OpenAI", messages, provider.MessageHandler{
+	provider.WalkMessages(messages, provider.MessageHandler{
 		User: func(text string) {
 			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleUser))
 		},

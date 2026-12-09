@@ -70,15 +70,6 @@ func (s *streamState) addThoughtSignature(sig *string) {
 	}
 }
 
-func (s *streamState) totalUsage() *models.TokenUsage {
-	tot := s.committedUsage
-	tot.Add(s.hopUsage)
-	if tot.IsZero() {
-		return nil
-	}
-	return &tot
-}
-
 func (s *streamState) emitFnCall(c *pendingFnCall) {
 	s.emit(&models.OutputFnCall{CallId: c.callID, Name: c.name})
 	if args := cmp.Or(c.deltaArgs.String(), c.startArgs); args != "" {
@@ -180,7 +171,11 @@ func (c *Client) GenerateStream(
 		defer stream.Close()
 
 		state := streamState{thoughts: &c.thoughts, emit: emit}
-		defer func() { provider.EmitUsage(emit, state.totalUsage()) }()
+		defer func() {
+			tot := state.committedUsage
+			tot.Add(state.hopUsage)
+			provider.EmitUsage(emit, tot)
+		}()
 		for ctx.Err() == nil && stream.Next() {
 			if err := state.handleSSEEvent(stream.Value()); err != nil {
 				return err
@@ -304,7 +299,7 @@ func textContent(text string) []interactions.Content {
 
 func (c *Client) toSteps(messages []models.Message) []interactions.Step {
 	steps := make([]interactions.Step, 0, len(messages))
-	provider.WalkMessages("Gemini", messages, provider.MessageHandler{
+	provider.WalkMessages(messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(text)}))

@@ -67,19 +67,16 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		} else {
 			r.messages = nil
 		}
-		r.recorded = slices.Clone(r.messages)
 		return true
 	}
 
-	// Keep the last message after the summary for the model only when it is an
-	// assistant response so a pending assistant question is not lost, while
-	// recorded history starts from summary.
+	// Keep the last message after the summary when it is an assistant response
+	// so a pending assistant question is not lost.
 	if last, ok := r.messages[len(r.messages)-1].(*models.AgentResponse); ok {
 		r.messages = []models.Message{summary, last}
 	} else {
 		r.messages = []models.Message{summary}
 	}
-	r.recorded = []models.Message{summary}
 	return true
 }
 
@@ -111,16 +108,7 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 		}
 	}
 
-	var (
-		summary *models.Summary
-		err     error
-	)
-	if !requested && lastUserIdx == -1 {
-		err = errors.New("no user prompt found in messages")
-	} else {
-		summary, err = r.summarizeMessagesWithPrompt(ctx, prompt, verb, startLog)
-	}
-
+	summary, err := r.summarizeMessagesWithPrompt(ctx, prompt, verb, startLog)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false
@@ -134,14 +122,11 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 		return true
 	}
 
-	if !requested {
-		r.messages = append(slices.Clip(r.messages[:lastUserIdx+1]), summary)
-	} else if lastUserIdx != -1 {
+	if requested {
 		r.messages = []models.Message{r.messages[lastUserIdx], summary}
 	} else {
-		r.messages = []models.Message{summary}
+		r.messages = append(slices.Clip(r.messages[:lastUserIdx+1]), summary)
 	}
-	r.recorded = slices.Clone(r.messages)
 	r.step = 0
 	r.nextAutoCompactStep = r.agent.MaxStepsAfterUserPrompt
 	return r.emit(ctx, &models.Spin{})
@@ -199,14 +184,11 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 	// Pass the active instructions and tools alongside the cloned history so
 	// provider prompt caches remain warm instead of re-prefilling from scratch.
 	request := append(slices.Clip(r.messages), &models.UserPrompt{Text: summaryPrompt})
-	sumCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	var (
 		sb     strings.Builder
 		sumErr error
 	)
-	for e := range r.agent.Model.GenerateStream(sumCtx, r.agent.Instructions, r.agent.Tools, request) {
+	for e := range r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request) {
 		if sumErr != nil || ctx.Err() != nil {
 			continue
 		}
@@ -219,7 +201,6 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 			r.emit(ctx, ev)
 		case *models.OutputErr:
 			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
-			cancel()
 		}
 	}
 	if err := ctx.Err(); err != nil {

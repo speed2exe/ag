@@ -369,16 +369,10 @@ func TestSubagentSaveFailureOmitsContextId(t *testing.T) {
 	}
 }
 
-func TestSubagentBrokenContextChainFailsFast(t *testing.T) {
+func TestSubagentLoadContextErrorFailsFast(t *testing.T) {
 	st := openTestStore(t)
-
-	// Save a child context pointing to a missing parent context.
-	if err := st.SaveContext("broken-child", []models.Message{
-		&models.ContextId{Id: "missing-parent"},
-		&models.UserPrompt{Text: "hello"},
-	}); err != nil {
-		t.Fatalf("SaveContext: %v", err)
-	}
+	// Close store so LoadContext fails with a non-not-found error.
+	_ = st.Close()
 
 	rt := &Runtime{
 		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 5},

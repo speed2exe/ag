@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"reflect"
 	"slices"
 	"strings"
@@ -18,14 +17,6 @@ import (
 // ToolPrefix is prepended to every outbound A2A client tool name.
 const ToolPrefix = "a2a_"
 
-type streamEventsOutput struct {
-	Events []a2acore.StreamResponse `json:"events"`
-}
-
-type deleteOutput struct {
-	Deleted bool `json:"deleted"`
-}
-
 // Tools returns all A2A client protocol methods as tools when at least one agent is configured.
 func (c *Clients) Tools() []*tool.Tool {
 	if c == nil {
@@ -36,19 +27,18 @@ func (c *Clients) Tools() []*tool.Tool {
 
 func (c *Clients) buildTools() []*tool.Tool {
 	return []*tool.Tool{
-		newSendTool(c, "send_message",
-			"Send a message to an A2A agent (non-streaming). Creates a new task, continues an existing task when taskId is set, or returns a direct message response.",
-			func(client *a2aclient.Client, ctx context.Context, req *a2acore.SendMessageRequest) (*a2acore.StreamResponse, error) {
+		newTool(c, "send_message",
+			"Send a message to an A2A agent. Creates a new task, continues an existing task when taskId is set, or returns a direct message response.",
+			func(client *a2aclient.Client, ctx context.Context, in *sendMessageInput) (*a2acore.StreamResponse, error) {
+				req, err := in.toRequest()
+				if err != nil {
+					return nil, err
+				}
 				res, err := client.SendMessage(ctx, req)
 				if err != nil {
 					return nil, err
 				}
 				return &a2acore.StreamResponse{Event: res}, nil
-			}),
-		newSendTool(c, "send_streaming_message",
-			"Send a message to an A2A agent using streaming and collect all streamed events until the stream completes. Automatically falls back to non-streaming if the agent does not support streaming.",
-			func(client *a2aclient.Client, ctx context.Context, req *a2acore.SendMessageRequest) (*streamEventsOutput, error) {
-				return collectStream(client.SendStreamingMessage(ctx, req))
 			}),
 		newTool(c, "get_task",
 			"Get the current state, status, artifacts, and optional history of a task from an A2A agent.",
@@ -59,52 +49,7 @@ func (c *Clients) buildTools() []*tool.Tool {
 		newTool(c, "cancel_task",
 			"Request cancellation of an ongoing task on an A2A agent.",
 			(*a2aclient.Client).CancelTask),
-		newTool(c, "subscribe_to_task",
-			"Subscribe to streaming updates for an existing task on an A2A agent and collect events until the stream finishes.",
-			func(client *a2aclient.Client, ctx context.Context, in *a2acore.SubscribeToTaskRequest) (*streamEventsOutput, error) {
-				return collectStream(client.SubscribeToTask(ctx, in))
-			}),
-		newTool(c, "get_task_push_config",
-			"Get a specific push notification configuration for a task on an A2A agent.",
-			(*a2aclient.Client).GetTaskPushConfig),
-		newTool(c, "list_task_push_configs",
-			"List push notification configurations for a task on an A2A agent.",
-			func(client *a2aclient.Client, ctx context.Context, in *a2acore.ListTaskPushConfigRequest) (*a2acore.ListTaskPushConfigResponse, error) {
-				configs, err := client.ListTaskPushConfigs(ctx, in)
-				if err != nil {
-					return nil, err
-				}
-				return &a2acore.ListTaskPushConfigResponse{Configs: configs}, nil
-			}),
-		newTool(c, "create_task_push_config",
-			"Create a push notification configuration for a task on an A2A agent.",
-			(*a2aclient.Client).CreateTaskPushConfig),
-		newTool(c, "delete_task_push_config",
-			"Delete a push notification configuration for a task on an A2A agent.",
-			func(client *a2aclient.Client, ctx context.Context, in *a2acore.DeleteTaskPushConfigRequest) (*deleteOutput, error) {
-				if err := client.DeleteTaskPushConfig(ctx, in); err != nil {
-					return nil, err
-				}
-				return &deleteOutput{Deleted: true}, nil
-			}),
-		newTool(c, "get_extended_agent_card",
-			"Fetch the authenticated extended agent card from an A2A agent (when supported by the agent).",
-			(*a2aclient.Client).GetExtendedAgentCard),
 	}
-}
-
-func newSendTool[Out any](
-	c *Clients,
-	name, desc string,
-	fn func(*a2aclient.Client, context.Context, *a2acore.SendMessageRequest) (*Out, error),
-) *tool.Tool {
-	return newTool(c, name, desc, func(client *a2aclient.Client, ctx context.Context, in *sendMessageInput) (*Out, error) {
-		req, err := in.toRequest()
-		if err != nil {
-			return nil, err
-		}
-		return fn(client, ctx, req)
-	})
 }
 
 type a2aInput[Req any] struct {
@@ -152,25 +97,6 @@ func newTool[Req, Out any](
 		}
 		return fn(client, ctx, &in.Req)
 	})
-}
-
-const maxStreamEvents = 10000
-
-func collectStream(seq iter.Seq2[a2acore.Event, error]) (*streamEventsOutput, error) {
-	events := []a2acore.StreamResponse{}
-	for ev, err := range seq {
-		if err != nil {
-			if len(events) > 0 {
-				return nil, fmt.Errorf("stream interrupted after %d events: %w", len(events), err)
-			}
-			return nil, err
-		}
-		if len(events) >= maxStreamEvents {
-			return nil, fmt.Errorf("stream exceeded maximum event limit (%d)", maxStreamEvents)
-		}
-		events = append(events, a2acore.StreamResponse{Event: ev})
-	}
-	return &streamEventsOutput{Events: events}, nil
 }
 
 type partInput struct {

@@ -57,14 +57,6 @@ type ToolCalls struct {
 func (*ToolCalls) isMessage() {}
 func (*ToolCalls) isEvent()   {}
 
-// ContextId links a persisted context to its parent context ID in SQLite.
-// It is expanded by store.Store.LoadContext and never sent to LLM providers.
-type ContextId struct {
-	Id string `json:"Id"`
-}
-
-func (*ContextId) isMessage() {}
-
 // Summary is a condensed handoff summary replacing older conversation history.
 type Summary struct {
 	Text string `json:"Text"`

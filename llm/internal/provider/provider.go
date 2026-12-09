@@ -81,10 +81,10 @@ func MapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, sche
 	return res, nil
 }
 
-// EmitUsage emits u when it is non-nil and contains at least one non-zero count.
-func EmitUsage(emit func(models.Event), u *models.TokenUsage) {
-	if u != nil && !u.IsZero() {
-		emit(u)
+// EmitUsage emits u when it contains at least one non-zero count.
+func EmitUsage(emit func(models.Event), u models.TokenUsage) {
+	if !u.IsZero() {
+		emit(&u)
 	}
 }
 
@@ -120,12 +120,12 @@ type MessageHandler struct {
 
 // WalkMessages translates canonical conversation history messages for an LLM
 // provider, enforcing shared invariants:
-//   - panics on unexpanded *models.ContextId or unknown message types,
+//   - panics on unknown message types,
 //   - omits *models.AgentReasoning (providers lack persisted signatures/IDs),
 //   - skips nil/empty text messages and ToolCall entries with empty CallId or Name,
 //   - deduplicates repeated ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
-func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
+func WalkMessages(messages []models.Message, h MessageHandler) {
 	seenCallIds := make(map[string]bool)
 	allowAssistant := !h.RequireLeadingUser
 	emitUser := func(text string) {
@@ -144,10 +144,6 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 		switch m := msg.(type) {
 		case nil, *models.AgentReasoning:
 			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
-		case *models.ContextId:
-			if m != nil {
-				panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
-			}
 		case *models.Summary:
 			if m != nil {
 				emitUser(m.Text)
@@ -189,17 +185,15 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 // memory by ThoughtCache so long-running processes do not leak memory.
 const maxCachedThoughts = 4096
 
-// ThoughtCache stores a bounded FIFO cache of provider-specific thought items
+// ThoughtCache stores a bounded cache of provider-specific thought items
 // keyed by tool call ID. Stored slices are cloned on Put and treated as
 // immutable by callers.
 type ThoughtCache[T any] struct {
 	mu      sync.Mutex
 	entries map[string][]T
-	ring    []string
-	next    int
 }
 
-// Put stores a clone of items under callID, evicting the oldest entry once
+// Put stores a clone of items under callID, clearing the cache once
 // maxCachedThoughts is reached.
 func (c *ThoughtCache[T]) Put(callID string, items []T) {
 	if c == nil || callID == "" || len(items) == 0 {
@@ -210,15 +204,8 @@ func (c *ThoughtCache[T]) Put(callID string, items []T) {
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[string][]T)
-	}
-	if _, exists := c.entries[callID]; !exists {
-		if len(c.ring) < maxCachedThoughts {
-			c.ring = append(c.ring, callID)
-		} else {
-			delete(c.entries, c.ring[c.next])
-			c.ring[c.next] = callID
-			c.next = (c.next + 1) % maxCachedThoughts
-		}
+	} else if _, exists := c.entries[callID]; !exists && len(c.entries) >= maxCachedThoughts {
+		clear(c.entries)
 	}
 	c.entries[callID] = cloned
 }

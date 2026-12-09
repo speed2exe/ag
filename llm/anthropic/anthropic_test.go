@@ -172,18 +172,6 @@ func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 	}
 }
 
-func TestGenerateStreamPanicsSynchronouslyOnInvalidMessages(t *testing.T) {
-	c := &Client{model: "claude-sonnet-4-5"}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected synchronous panic for ContextId")
-		}
-	}()
-	_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{
-		&models.ContextId{Id: "ctx-1"},
-	})
-}
-
 func TestGenerateStreamSSE(t *testing.T) {
 	srv, hits := serveSSE(t, []sseFrame{
 		{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":25,"output_tokens":1}}}`},

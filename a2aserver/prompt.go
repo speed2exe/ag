@@ -2,7 +2,6 @@ package a2aserver
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -17,26 +16,32 @@ import (
 
 const (
 	defaultOutputMimeType = "text/plain"
-	maxInlineRawBytes     = 1 << 20 // 1 MiB max inline UTF-8 raw part
-	maxRawPreviewBase64   = 2048
+	maxInlineRawBytes     = 1 << 20   // 1 MiB max inline UTF-8 raw part
 	maxRelatedTasksBytes  = 256 << 10 // 256 KiB cap across all referenced tasks
 )
 
-func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (outputMediaType, msgText string, err error) {
-	outputMediaType, err = negotiateOutputMode(supportedOutputModes, acceptedOutputModes)
+type preparedSend struct {
+	outputMediaType string
+	msgText         string
+}
+
+type preparedSendKey struct{}
+
+func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (preparedSend, error) {
+	outputMediaType, err := negotiateOutputMode(supportedOutputModes, acceptedOutputModes)
 	if err != nil {
-		return "", "", err
+		return preparedSend{}, err
 	}
-	msgText, err = formatMessageParts(parts)
+	msgText, err := formatMessageParts(parts)
 	if err != nil {
-		return "", "", err
+		return preparedSend{}, err
 	}
-	return outputMediaType, msgText, nil
+	return preparedSend{outputMediaType: outputMediaType, msgText: msgText}, nil
 }
 
 // sendValidationInterceptor validates SendMessage / SendStreamingMessage
 // parameters (output modes, message parts, non-empty content) before a2asrv
-// mutates any stored task.
+// mutates any stored task and caches the result in ctx for Execute.
 type sendValidationInterceptor struct {
 	a2asrv.PassthroughCallInterceptor
 	outputModes []string
@@ -57,15 +62,15 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	_, msgText, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
+	prep, err := prepareSend(v.outputModes, accepted, sendReq.Message.Parts)
 	if err != nil {
 		return ctx, nil, err
 	}
 	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
-	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
+	if prep.msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
 	}
-	return ctx, nil, nil
+	return context.WithValue(ctx, preparedSendKey{}, prep), nil, nil
 }
 
 func parseOutputModes(outputModes []string) []string {
@@ -183,12 +188,7 @@ func formatRawPart(filename, mediaType string, raw []byte) string {
 	if isTextualMediaType(mediaType) && len(raw) <= maxInlineRawBytes && utf8.Valid(raw) {
 		return formatAnnotatedBlock("File", filename, mediaType, string(raw))
 	}
-	const maxPreviewRawBytes = (maxRawPreviewBase64 / 4) * 3
-	encoded := base64.StdEncoding.EncodeToString(raw[:min(len(raw), maxPreviewRawBytes)])
-	if len(raw) > maxPreviewRawBytes {
-		encoded += "...(truncated)"
-	}
-	return formatAnnotatedBlock("Binary", filename, mediaType, fmt.Sprintf("binary payload (%d bytes, base64): %s", len(raw), encoded))
+	return formatAnnotatedBlock("Binary", filename, mediaType, fmt.Sprintf("binary payload (%d bytes)", len(raw)))
 }
 
 func isTextualMediaType(mediaType string) bool {

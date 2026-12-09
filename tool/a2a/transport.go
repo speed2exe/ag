@@ -26,8 +26,7 @@ import (
 
 func newHTTPClient() *http.Client {
 	// Use ResponseHeaderTimeout instead of http.Client.Timeout so long-lived
-	// streaming responses (SendStreamingMessage / SubscribeToTask) are bounded
-	// by context cancellation rather than cut off after a fixed wall-clock duration.
+	// requests are bounded by context cancellation rather than a fixed timeout.
 	httpClient := &http.Client{
 		CheckRedirect: safeRedirectPolicy,
 	}
@@ -63,17 +62,13 @@ func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if req == nil || req.URL == nil {
-		return errors.New("disallowed redirect with nil URL")
-	}
 	scheme := strings.ToLower(req.URL.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
 	}
-	if len(via) > 0 && via[0].URL != nil {
-		orig := via[0].URL
-		prev := via[len(via)-1].URL
-		if prev != nil && strings.EqualFold(prev.Scheme, "https") && scheme != "https" {
+	if len(via) > 0 {
+		orig, prev := via[0].URL, via[len(via)-1].URL
+		if strings.EqualFold(prev.Scheme, "https") && scheme != "https" {
 			return fmt.Errorf("disallowed redirect scheme downgrade to %q", req.URL.Scheme)
 		}
 		if !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {

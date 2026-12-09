@@ -67,33 +67,6 @@ func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
 	}
 }
 
-func TestEmitPendingFnCallOrderAndFallback(t *testing.T) {
-	c1 := &pendingFnCall{callID: "call_1", name: "bash"}
-	c2 := &pendingFnCall{callID: "call_2", name: "lua", addedArgs: `{"script":"return 1"}`}
-	c1.deltaArgs.WriteString(`{"command":"ls"}`)
-
-	var events []models.Event
-	emit := func(ev models.Event) {
-		events = append(events, ev)
-	}
-	c1.emit(emit)
-	c1.emit(emit) // idempotent
-	c2.emit(emit)
-
-	if len(events) != 4 {
-		t.Fatalf("got %d events, want 4", len(events))
-	}
-	if fc := events[0].(*models.OutputFnCall); fc.CallId != "call_1" {
-		t.Fatalf("event[0] = %+v", fc)
-	}
-	if args := events[1].(*models.OutputFnArgs); args.Args != `{"command":"ls"}` {
-		t.Fatalf("event[1] = %+v", args)
-	}
-	if args := events[3].(*models.OutputFnArgs); args.Args != `{"script":"return 1"}` {
-		t.Fatalf("event[3] = %+v", args)
-	}
-}
-
 func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
 	srv, hits := serveSSE(t, nil)
 	c := newTestClient(srv.URL)
@@ -111,15 +84,6 @@ func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
 	if _, ok := evs[0].(*models.OutputErr); !ok {
 		t.Fatalf("evs[0] = %T, want *models.OutputErr", evs[0])
 	}
-
-	t.Run("panic on ContextId", func(t *testing.T) {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected synchronous panic for ContextId")
-			}
-		}()
-		_ = c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.ContextId{Id: "ctx-1"}})
-	})
 
 }
 
@@ -144,16 +108,16 @@ func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
 	if len(evs) != 5 {
 		t.Fatalf("got %d events (%#v), want 5", len(evs), evs)
 	}
-	if fc := evs[0].(*models.OutputFnCall); fc.CallId != "call_2" || fc.Name != "lua" {
+	if fc := evs[0].(*models.OutputFnCall); fc.CallId != "call_1" || fc.Name != "bash" {
 		t.Fatalf("evs[0] = %+v", fc)
 	}
-	if args := evs[1].(*models.OutputFnArgs); args.Args != `{"code":"1+1"}` {
+	if args := evs[1].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
 		t.Fatalf("evs[1] = %+v", args)
 	}
-	if fc := evs[2].(*models.OutputFnCall); fc.CallId != "call_1" || fc.Name != "bash" {
+	if fc := evs[2].(*models.OutputFnCall); fc.CallId != "call_2" || fc.Name != "lua" {
 		t.Fatalf("evs[2] = %+v", fc)
 	}
-	if args := evs[3].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
+	if args := evs[3].(*models.OutputFnArgs); args.Args != `{"code":"1+1"}` {
 		t.Fatalf("evs[3] = %+v", args)
 	}
 	if u := evs[4].(*models.TokenUsage); u.InputTokens != 100 || u.InputTokensCached != 20 || u.OutputTokens != 40 || u.OutputTokensReasoning != 5 {
@@ -299,42 +263,12 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 	})
 }
 
-func TestOpenAISkipsEmptyMessagesAndIncompleteFnCalls(t *testing.T) {
+func TestOpenAISkipsEmptyMessages(t *testing.T) {
 	if items := toResponsesInput([]models.Message{
 		&models.UserPrompt{Text: ""},
 		&models.AgentResponse{Text: ""},
 		&models.OutputErr{Err: ""},
 	}); len(items) != 0 {
 		t.Fatalf("expected 0 input items for empty messages, got %d", len(items))
-	}
-
-	var emitted []models.Event
-	call := &pendingFnCall{callID: "call_only", addedArgs: `{}`}
-	call.emit(func(ev models.Event) { emitted = append(emitted, ev) })
-	if len(emitted) != 0 || call.emitted {
-		t.Fatalf("expected incomplete call to be skipped, got emitted=%v flag=%v", emitted, call.emitted)
-	}
-}
-
-func TestGenerateStreamArgumentsDoneOverridesStaleAddedArgs(t *testing.T) {
-	srv, _ := serveSSE(t, []string{
-		`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"","name":"","arguments":"{}"}}`,
-		`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"cmd\":\"ls\"}"}`,
-		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
-		`{"type":"response.completed","response":{"id":"resp_1"}}`,
-	})
-	c := newTestClient(srv.URL)
-
-	evs := collectEvents(c.GenerateStream(t.Context(), nil, nil, []models.Message{
-		&models.UserPrompt{Text: "list files"},
-	}))
-	if len(evs) != 2 {
-		t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
-	}
-	if fc, ok := evs[0].(*models.OutputFnCall); !ok || fc.CallId != "call_1" || fc.Name != "bash" {
-		t.Fatalf("evs[0] = %#v, want call_1/bash", evs[0])
-	}
-	if args, ok := evs[1].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("evs[1] = %#v, want final arguments from arguments.done", evs[1])
 	}
 }

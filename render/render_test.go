@@ -210,7 +210,7 @@ func TestSanitizeRenderedANSI(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeRenderedANSI(tc.in); got != tc.want {
+			if got := sanitizeANSI(tc.in, true); got != tc.want {
 				t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
@@ -303,7 +303,7 @@ func TestSanitizeUTF8Continuation0x9CInStringEscape(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeRenderedANSI(tc.in); got != tc.want {
+			if got := sanitizeANSI(tc.in, true); got != tc.want {
 				t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 			if got := sanitizeTerminal(tc.in); got != tc.want {

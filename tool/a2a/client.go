@@ -56,17 +56,8 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	const a2aDiscoveryTimeout = 30 * time.Second
 	httpClient := newHTTPClient()
 	resolver := &agentcard.Resolver{
-		Client: httpClient,
-		CardParser: func(body []byte) (*a2acore.AgentCard, error) {
-			card, err := a2acompat.ParseAgentCard(body)
-			if err != nil {
-				return nil, err
-			}
-			if len(card.SupportedInterfaces) == 0 {
-				return nil, errors.New("agent card has no supported interfaces")
-			}
-			return card, nil
-		},
+		Client:     httpClient,
+		CardParser: a2acompat.ParseAgentCard,
 	}
 	factory := newClientFactory(httpClient)
 

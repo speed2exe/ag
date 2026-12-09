@@ -371,9 +371,6 @@ func TestMaybeSummarizeBeforeUserPromptTrailingMessageRetention(t *testing.T) {
 		if got, ok := runner.messages[1].(*models.AgentResponse); !ok || got != trailing {
 			t.Fatalf("messages[1] = %#v, want trailing AgentResponse", runner.messages[1])
 		}
-		if len(runner.recorded) != 1 {
-			t.Fatalf("len(runner.recorded) = %d, want 1 (summary only)", len(runner.recorded))
-		}
 	})
 
 	t.Run("drops trailing non-AgentResponse such as ToolCalls", func(t *testing.T) {
@@ -401,9 +398,6 @@ func TestMaybeSummarizeBeforeUserPromptTrailingMessageRetention(t *testing.T) {
 		}
 		if sum, ok := runner.messages[0].(*models.Summary); !ok || sum.Text != "# Summary" {
 			t.Fatalf("messages[0] = %#v, want Summary", runner.messages[0])
-		}
-		if len(runner.recorded) != 1 {
-			t.Fatalf("len(runner.recorded) = %d, want 1 (summary only)", len(runner.recorded))
 		}
 	})
 }

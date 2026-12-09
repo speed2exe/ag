@@ -8,12 +8,9 @@ import (
 )
 
 // csvValue implements flag.Value for comma-separated string slices.
-// When replace is true, the first CLI or env assignment clears default items;
-// otherwise values are appended (with env values prepended before CLI values).
+// Values are appended (with env values prepended before CLI values).
 type csvValue struct {
-	dst     *[]string
-	replace bool
-	cleared bool
+	dst *[]string
 }
 
 func (v *csvValue) String() string {
@@ -24,10 +21,6 @@ func (v *csvValue) String() string {
 }
 
 func (v *csvValue) Set(raw string) error {
-	if v.replace && !v.cleared {
-		*v.dst = nil
-		v.cleared = true
-	}
 	*v.dst = append(*v.dst, parseCSV(raw)...)
 	return nil
 }
@@ -66,7 +59,7 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 		case *time.Duration:
 			fs.DurationVar(p, name, *p, usage)
 		case *[]string:
-			fs.Var(&csvValue{dst: p, replace: len(*p) > 0}, name, usage)
+			fs.Var(&csvValue{dst: p}, name, usage)
 		case flag.Value:
 			fs.Var(p, name, usage)
 		default:
@@ -81,7 +74,7 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 	bind(&s.LoggingEnabled, "logging-enabled",
 		"Enable logging to file. By default, logging is disabled. If enabled, logs will be written to the path specified by --log-path.")
 	bind(&s.DBPath, "db-path",
-		"Path to SQLite database file storing conversation contexts and prompt history.")
+		"Path to SQLite database file storing conversation contexts, sessions, and prompt history.")
 	bind(&s.ContextTtl, "context-ttl",
 		"Time-to-live for conversation contexts. Contexts older than this duration will be automatically deleted.")
 	bind(&s.SkillPaths, "skill-paths",
@@ -109,8 +102,6 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 
 	switch m {
 	case modeCLI:
-		bind(&s.SessionPath, "session-path",
-			"Path to a JSON file that stores mapping of session keys to context IDs")
 		bind(&s.SessionKey, "session-key",
 			"Specify a session key to use for this run or resume a previous session, session key is mapped to a context ID and would be updated on conversation turn.")
 		fs.Var(fs.Lookup("session-key").Value, "s", "Shorthand for --session-key")
@@ -131,27 +122,14 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 			"Public HTTP base URL advertised in the Agent Card (defaults to http://localhost:<port> from --a2a-addr)")
 		bind(&s.A2aServerGrpcURL, "a2a-grpc-url",
 			"Public gRPC endpoint advertised in the Agent Card (defaults to localhost:<port> from --a2a-grpc-addr)")
-		bind(&s.A2aServerDataDir, "a2a-data-dir",
-			"Directory to persist A2A tasks, push notification configs, context mappings, and uploaded files")
 		bind(&s.A2aServerName, "a2a-name", "Agent name advertised in the Agent Card")
 		bind(&s.A2aServerDescription, "a2a-description",
 			"Agent description advertised in the Agent Card")
 		bind(&s.A2aServerVersion, "a2a-version", "Agent version advertised in the Agent Card")
-		bind(&s.A2aServerProviderOrg, "a2a-provider-org",
-			"Optional organization name for AgentCard.provider.organization")
-		bind(&s.A2aServerProviderURL, "a2a-provider-url",
-			"Optional URL for AgentCard.provider.url")
-		bind(&s.A2aServerIconURL, "a2a-icon-url", "Optional icon URL advertised in the Agent Card")
-		bind(&s.A2aServerDocURL, "a2a-doc-url",
-			"Optional documentation URL advertised in the Agent Card")
 		bind(&s.A2aServerCardPath, "a2a-card-path",
 			"Optional path to a JSON Agent Card file to customize/override the public Agent Card")
 		bind(&s.A2aServerExtendedCardPath, "a2a-extended-card-path",
 			"Optional path to a JSON Agent Card file for the extended authenticated Agent Card")
-		bind(&s.A2aServerInputModes, "a2a-input-modes",
-			"Comma-separated list of supported input MIME types declared in the Agent Card")
-		bind(&s.A2aServerOutputModes, "a2a-output-modes",
-			"Comma-separated list of supported output MIME types declared in the Agent Card")
 		bind(&s.A2aServerBearerToken, "a2a-bearer-token",
 			"Optional Bearer token required to authenticate A2A requests (Authorization: Bearer <token>)")
 		bind(&s.A2aServerApiKey, "a2a-api-key",

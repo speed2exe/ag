@@ -1,9 +1,8 @@
-// Package render formats streaming agent events, Markdown, JSON, YAML,
-// and fenced code blocks for ANSI terminal output.
+// Package render formats streaming agent events, Markdown, and fenced code
+// blocks for ANSI terminal output.
 package render
 
 import (
-	"encoding/json/jsontext"
 	"fmt"
 	"strings"
 	"sync"
@@ -21,18 +20,11 @@ var (
 	cachedRenderer *glamour.TermRenderer
 )
 
-// renderText renders Markdown, JSON, or YAML text for an ANSI terminal wrapped
-// to termWidth columns.
+// renderText renders Markdown text for an ANSI terminal wrapped to termWidth columns.
 func renderText(termWidth int, s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", nil
-	}
-	switch {
-	case strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n"):
-		s = fencedCodeBlock("yaml", s)
-	case s[0] == '{' && jsontext.Value(s).IsValid():
-		s = fencedCodeBlock("json", s)
 	}
 	return renderMarkdown(termWidth, s, false)
 }
@@ -71,7 +63,7 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}
-	rendered = sanitizeRenderedANSI(rendered)
+	rendered = sanitizeANSI(rendered, true)
 
 	// Trim trailing spaces from each line and drop empty boundary lines in one pass.
 	lines := strings.Split(rendered, "\n")

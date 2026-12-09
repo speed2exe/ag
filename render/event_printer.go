@@ -3,13 +3,13 @@ package render
 import (
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	xansi "github.com/charmbracelet/x/ansi"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 )
@@ -71,16 +71,18 @@ func (ep *EventPrinter) spin() {
 	ep.spinWG.Go(func() {
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
-		elapsed := func() string {
-			return fmt.Sprintf("\r[Elapsed: %s]", time.Since(start).Truncate(time.Millisecond))
+		printElapsed := func(suffix string) {
+			ep.printer.Print(printer.ClearLine, printer.ColorYellow,
+				fmt.Sprintf("\r[Elapsed: %s]", time.Since(start).Truncate(time.Millisecond)),
+				printer.Reset, suffix)
 		}
 		for {
 			select {
 			case <-stop:
-				ep.printer.Print(printer.ClearLine, printer.ColorYellow, elapsed(), printer.Reset, "\n")
+				printElapsed("\n")
 				return
 			case <-ticker.C:
-				ep.printer.Print(printer.ClearLine, printer.ColorYellow, elapsed(), printer.Reset)
+				printElapsed("")
 			}
 		}
 	})
@@ -194,8 +196,6 @@ func (ep *EventPrinter) Print(event models.Event) {
 			ep.handleToolCallResult(toolCall)
 		}
 		ep.spin()
-	default:
-		ep.enterOutput(outputNone)
 	}
 }
 
@@ -211,7 +211,6 @@ func (ep *EventPrinter) FinishCurrentOutput() {
 
 func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 	switch prev {
-	case outputNone:
 	case outputFnCall:
 		if next != outputFnArgs {
 			ep.toolCallName = ""
@@ -243,7 +242,7 @@ func (ep *EventPrinter) rewriteTTY(
 	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
 	rendered, err := renderFn(termWidth - leftOffset)
 	if err != nil {
-		log.Errorf("failed to render %s: %v", errLabel, err)
+		slog.Error("failed to render output", "kind", errLabel, "err", err)
 		return false
 	}
 	lines := countTextLines(rawText, termWidth, leftOffset, badgeWidth+leftOffset+extraCols)
@@ -296,7 +295,7 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 func unmarshalJSON[T any](raw, label string) (T, bool) {
 	var v T
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
-		log.Errorf("invalid %s JSON: %v", label, err)
+		slog.Error("invalid JSON", "kind", label, "err", err)
 		return v, false
 	}
 	return v, true
@@ -316,7 +315,7 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 			sb.WriteByte('\n')
 		}
 		if encoded, err := json.Marshal(result, json.Deterministic(true)); err != nil {
-			log.Errorf("failed to marshal Lua result: %v", err)
+			slog.Error("failed to marshal Lua result", "err", err)
 		} else {
 			sb.WriteString(sanitizeTerminal(string(encoded)))
 		}

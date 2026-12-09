@@ -10,12 +10,6 @@ import (
 // tabs, and printable runes.
 func sanitizeTerminal(s string) string { return sanitizeANSI(s, false) }
 
-// sanitizeRenderedANSI strips non-SGR escape sequences (OSC, DCS, APC, PM, SOS,
-// non-SGR CSI, 2-byte/nF ESC sequences, bare ESC, and C1 escape sequences) and
-// C0/C1 control characters (except '\n' and '\t') from rendered ANSI output,
-// while preserving valid SGR CSI sequences (\x1b[[0-9;:]*m).
-func sanitizeRenderedANSI(s string) string { return sanitizeANSI(s, true) }
-
 // decodeByteOrRune decodes the UTF-8 rune at s[i:], preserving invalid raw
 // single bytes (0x80..0x9f) as their byte value so raw C1 controls are caught.
 func decodeByteOrRune(s string, i int) (rune, int) {

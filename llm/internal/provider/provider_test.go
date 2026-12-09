@@ -92,7 +92,7 @@ func TestWalkMessagesDedupAndRoles(t *testing.T) {
 	var users, assistants []string
 	var callBatches [][]*models.ToolCall
 
-	WalkMessages("Test", []models.Message{
+	WalkMessages([]models.Message{
 		&models.UserPrompt{Text: "u1"},
 		&models.Summary{Text: "s1"},
 		&models.AgentReasoning{Reasoning: "secret"},
@@ -174,7 +174,7 @@ func TestNormalizeToolArgsJSON(t *testing.T) {
 func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 	var users, assistants []string
 	var batches [][]*models.ToolCall
-	WalkMessages("Test", []models.Message{
+	WalkMessages([]models.Message{
 		nil,
 		(*models.UserPrompt)(nil),
 		&models.UserPrompt{Text: ""},
@@ -206,7 +206,6 @@ func TestWalkMessagesPanicsOnInvalidMessages(t *testing.T) {
 		name string
 		msg  models.Message
 	}{
-		{name: "unexpanded ContextId", msg: &models.ContextId{Id: "ctx-1"}},
 		{name: "unknown message type", msg: &unknownMessage{}},
 	}
 	for _, tc := range cases {
@@ -216,29 +215,24 @@ func TestWalkMessagesPanicsOnInvalidMessages(t *testing.T) {
 					t.Fatalf("expected panic for %s", tc.name)
 				}
 			}()
-			WalkMessages("Test", []models.Message{tc.msg}, MessageHandler{})
+			WalkMessages([]models.Message{tc.msg}, MessageHandler{})
 		})
 	}
 }
 
-func TestThoughtCacheRingBufferEviction(t *testing.T) {
+func TestThoughtCacheBoundsSize(t *testing.T) {
 	var c ThoughtCache[string]
 	items := []string{"sig"}
 
-	for i := range maxCachedThoughts + 5 {
+	for i := range maxCachedThoughts {
 		c.Put(fmt.Sprintf("call-%d", i), items)
 	}
-	// Updating an existing key must not evict another entry.
-	c.Put(fmt.Sprintf("call-%d", maxCachedThoughts+4), items)
-
-	for i := range 5 {
-		if len(c.Get(fmt.Sprintf("call-%d", i))) > 0 {
-			t.Fatalf("expected call-%d to be evicted", i)
-		}
+	// Adding one past the cap clears older entries and retains the newest.
+	c.Put("call-overflow", items)
+	if len(c.Get("call-0")) != 0 {
+		t.Fatal("expected old entries to be cleared past cap")
 	}
-	for i := 5; i < maxCachedThoughts+5; i++ {
-		if len(c.Get(fmt.Sprintf("call-%d", i))) == 0 {
-			t.Fatalf("expected call-%d to remain cached", i)
-		}
+	if len(c.Get("call-overflow")) != 1 {
+		t.Fatal("expected newest entry to remain cached")
 	}
 }

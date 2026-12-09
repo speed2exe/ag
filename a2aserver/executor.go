@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -16,7 +17,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/speed2exe/ag/core"
-	"github.com/speed2exe/ag/log"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
@@ -25,8 +25,6 @@ const (
 	defaultArtifactName   = "response"
 	jsonOutputMimeType    = "application/json"
 	maxJSONBufferBytes    = 16 << 20 // 16 MiB
-	artifactFlushBytes    = 4 << 10  // 4 KiB coalescing threshold
-	artifactFlushInterval = 150 * time.Millisecond
 	genericFailureMessage = "agent execution failed"
 )
 
@@ -47,7 +45,7 @@ type activeRun struct {
 type agentExecutor struct {
 	agent       *core.Agent
 	outputModes []string
-	contextMap  *contextMapStore
+	contextMap  *contextStore
 	ctxLocks    keyedLock
 
 	mu           sync.Mutex
@@ -59,7 +57,7 @@ var _ a2asrv.AgentExecutor = (*agentExecutor)(nil)
 
 func newAgentExecutor(
 	agent *core.Agent,
-	contextMap *contextMapStore,
+	contextMap *contextStore,
 	outputModes []string,
 ) *agentExecutor {
 	return &agentExecutor{
@@ -78,17 +76,20 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
 			return
 		}
-		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts)
+		prep, ok := ctx.Value(preparedSendKey{}).(preparedSend)
+		if !ok {
+			var err error
+			if prep, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts); err != nil {
+				yield(nil, err)
+				return
+			}
+		}
+		prompt, err := assemblePrompt(execCtx, prep.msgText)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		prompt, err := assemblePrompt(execCtx, msgText)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		e.executeTurn(ctx, execCtx, outputMediaType, prompt, yield)
+		e.executeTurn(ctx, execCtx, prep.outputMediaType, prompt, yield)
 	}
 }
 
@@ -185,7 +186,7 @@ func (e *agentExecutor) executeTurn(
 	}
 
 	if runErr != nil {
-		log.Errorf("a2aserver: task %s execution failed: %v", execCtx.TaskID, runErr)
+		slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", runErr)
 		clientMsg := genericFailureMessage
 		if _, ok := errors.AsType[clientVisibleError](runErr); ok {
 			clientMsg = runErr.Error()
@@ -197,7 +198,7 @@ func (e *agentExecutor) executeTurn(
 
 	if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" {
 		if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
-			log.Warnf("a2aserver: failed to persist context mapping %s -> %s: %v", execCtx.ContextID, nextAgCtxID, err)
+			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 		}
 	}
 
@@ -342,17 +343,17 @@ func scopedContextKey(ctx context.Context, contextID string) string {
 	return contextID
 }
 
-// artifactSink coalesces streamed text chunks to avoid per-token disk fsync
-// amplification and keeps final chunk lookahead so LastChunk=true is set
-// cleanly, or collects the final step's text for a single JSON artifact.
+// artifactSink streams text chunks with 1-chunk lookahead so LastChunk=true is
+// set cleanly on the final chunk, or collects the final step's text for a
+// single JSON artifact.
 type artifactSink struct {
 	execCtx         *a2asrv.ExecutorContext
 	outputMediaType string
 	yield           func(a2a.Event, error) bool
 
+	pending      string
 	buf          strings.Builder
 	fallbackText string
-	lastFlush    time.Time
 	artifactID   a2a.ArtifactID
 }
 
@@ -375,15 +376,10 @@ func (a *artifactSink) writeText(chunk string) (bool, error) {
 		a.buf.WriteString(chunk)
 		return true, nil
 	}
-	if a.buf.Len() == 0 {
-		a.lastFlush = time.Now()
-	} else if a.buf.Len()+len(chunk) >= artifactFlushBytes || time.Since(a.lastFlush) >= artifactFlushInterval {
-		a.lastFlush = time.Now()
-		if !a.flushText(false) {
-			return false, nil
-		}
+	if a.pending != "" && !a.emitArtifactPart(&a2a.Part{Content: a2a.Text(a.pending), MediaType: a.outputMediaType}, false) {
+		return false, nil
 	}
-	a.buf.WriteString(chunk)
+	a.pending = chunk
 	return true, nil
 }
 
@@ -402,16 +398,12 @@ func (a *artifactSink) finish(failed bool) bool {
 		}
 		return a.emitArtifactPart(&a2a.Part{Content: a2a.Data{Value: payload}, MediaType: jsonOutputMimeType}, true)
 	}
-	if a.buf.Len() == 0 {
+	if a.pending == "" {
 		return true
 	}
-	return a.flushText(true)
-}
-
-func (a *artifactSink) flushText(last bool) bool {
-	chunk := a.buf.String()
-	a.buf.Reset()
-	return a.emitArtifactPart(&a2a.Part{Content: a2a.Text(chunk), MediaType: a.outputMediaType}, last)
+	chunk := a.pending
+	a.pending = ""
+	return a.emitArtifactPart(&a2a.Part{Content: a2a.Text(chunk), MediaType: a.outputMediaType}, true)
 }
 
 func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {

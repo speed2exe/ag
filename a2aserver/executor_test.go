@@ -9,8 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -38,18 +37,16 @@ func (m *stubModel) GenerateStream(
 	return m.fn(ctx)
 }
 
-func newTestStores(t *testing.T) (*fileTaskStore, *contextMapStore) {
+func newTestStores(t *testing.T) (*taskstore.InMemory, *contextStore) {
 	t.Helper()
-	dir := t.TempDir()
-	taskStore, err := newFileTaskStore(filepath.Join(dir, "tasks"), false)
+	st, err := store.Open(":memory:")
 	if err != nil {
-		t.Fatalf("newFileTaskStore: %v", err)
+		t.Fatalf("store.Open: %v", err)
 	}
-	contextMap, err := newContextMapStore(filepath.Join(dir, "contexts.json"))
-	if err != nil {
-		t.Fatalf("newContextMapStore: %v", err)
-	}
-	return taskStore, contextMap
+	t.Cleanup(func() { _ = st.Close() })
+	return taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
+		Authenticator: taskStoreAuthenticator(false),
+	}), &contextStore{store: st}
 }
 
 func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
@@ -188,46 +185,6 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	}
 }
 
-func TestFileTaskStoreCreateAndUpdateWithCanceledContext(t *testing.T) {
-	store, err := newFileTaskStore(t.TempDir(), false)
-	if err != nil {
-		t.Fatalf("newFileTaskStore: %v", err)
-	}
-
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	task := &a2a.Task{
-		ID:        "task-canceled-ctx",
-		ContextID: "ctx-1",
-		Status:    a2a.TaskStatus{State: a2a.TaskStateWorking},
-	}
-	ver, err := store.Create(canceledCtx, task)
-	if err != nil {
-		t.Fatalf("Create with canceled ctx failed: %v", err)
-	}
-
-	updated := &a2a.Task{
-		ID:        task.ID,
-		ContextID: task.ContextID,
-		Status:    a2a.TaskStatus{State: a2a.TaskStateFailed},
-	}
-	if _, err := store.Update(canceledCtx, &taskstore.UpdateRequest{
-		Task:        updated,
-		PrevVersion: ver,
-	}); err != nil {
-		t.Fatalf("Update with canceled ctx failed: %v", err)
-	}
-
-	got, err := store.Get(t.Context(), task.ID)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if got.Task.Status.State != a2a.TaskStateFailed {
-		t.Fatalf("stored state = %s, want %s", got.Task.Status.State, a2a.TaskStateFailed)
-	}
-}
-
 func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 	model := &stubModel{
 		fn: func(ctx context.Context) <-chan models.Event {
@@ -291,31 +248,27 @@ func newRecordingArtifactSink(mediaType string) (*artifactSink, *[]*a2a.TaskArti
 	return sink, &emitted
 }
 
-func TestArtifactSinkCoalescesAfterLongTTFT(t *testing.T) {
+func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 	sink, emittedPtr := newRecordingArtifactSink(defaultOutputMimeType)
-
-	// Simulate long TTFT exceeding artifactFlushInterval before first token arrives.
-	time.Sleep(artifactFlushInterval + 25*time.Millisecond)
 
 	if ok, err := sink.writeText("hello "); !ok || err != nil {
 		t.Fatalf("writeText 1 = (%v, %v), want (true, nil)", ok, err)
 	}
+	if len(*emittedPtr) != 0 {
+		t.Fatalf("emitted %d chunks after first write, want 0 (1-chunk lookahead)", len(*emittedPtr))
+	}
 	if ok, err := sink.writeText("world"); !ok || err != nil {
 		t.Fatalf("writeText 2 = (%v, %v), want (true, nil)", ok, err)
-	}
-	if len(*emittedPtr) != 0 {
-		t.Fatalf("emitted %d chunks before flush window elapsed, want 0 (coalesced)", len(*emittedPtr))
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
 	}
 	emitted := *emittedPtr
-	if len(emitted) != 1 || !emitted[0].LastChunk {
-		t.Fatalf("emitted = %+v, want 1 final chunk", emitted)
+	if len(emitted) != 2 || emitted[0].LastChunk || !emitted[1].LastChunk || !emitted[1].Append {
+		t.Fatalf("emitted = %+v, want 2 chunks with Append+LastChunk on final", emitted)
 	}
-	gotText, ok := emitted[0].Artifact.Parts[0].Content.(a2a.Text)
-	if !ok || string(gotText) != "hello world" {
-		t.Fatalf("chunk text = %q, want %q", gotText, "hello world")
+	if got := string(emitted[0].Artifact.Parts[0].Content.(a2a.Text)) + string(emitted[1].Artifact.Parts[0].Content.(a2a.Text)); got != "hello world" {
+		t.Fatalf("combined text = %q, want %q", got, "hello world")
 	}
 }
 
@@ -358,46 +311,6 @@ func TestWriteCappedPreservesValidUTF8(t *testing.T) {
 		if limit >= len(input) && got != input {
 			t.Fatalf("limit=%d got %q, want %q", limit, got, input)
 		}
-	}
-}
-
-func TestCappedReferencedTasksLoaderDoesNotMutateMessage(t *testing.T) {
-	store, err := newFileTaskStore(t.TempDir(), false)
-	if err != nil {
-		t.Fatalf("newFileTaskStore: %v", err)
-	}
-
-	var refs []a2a.TaskID
-	for i := range maxReferenceTasks + 5 {
-		id := a2a.TaskID(fmt.Sprintf("ref-%02d", i))
-		if _, err := store.Create(t.Context(), &a2a.Task{
-			ID:        id,
-			ContextID: "c1",
-			Status:    a2a.TaskStatus{State: a2a.TaskStateCompleted},
-		}); err != nil {
-			t.Fatalf("Create %s: %v", id, err)
-		}
-		refs = append(refs, "", id, id)
-	}
-	origRefs := slices.Clone(refs)
-
-	loader := &cappedReferencedTasksLoader{store: store}
-	execCtx := &a2asrv.ExecutorContext{
-		Message: &a2a.Message{
-			Role:           a2a.MessageRoleUser,
-			Parts:          a2a.ContentParts{a2a.NewTextPart("hi")},
-			ReferenceTasks: refs,
-		},
-	}
-
-	if _, err := loader.Intercept(t.Context(), execCtx); err != nil {
-		t.Fatalf("Intercept: %v", err)
-	}
-	if !slices.Equal(execCtx.Message.ReferenceTasks, origRefs) {
-		t.Fatalf("ReferenceTasks mutated: got %v, want %v", execCtx.Message.ReferenceTasks, origRefs)
-	}
-	if len(execCtx.RelatedTasks) != maxReferenceTasks {
-		t.Fatalf("RelatedTasks len = %d, want %d", len(execCtx.RelatedTasks), maxReferenceTasks)
 	}
 }
 

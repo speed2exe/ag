@@ -17,7 +17,7 @@ func parseConfig(
 	lookupEnv func(string) (string, bool),
 ) (*Settings, error) {
 	p := defaultSettings()
-	if err := p.parse(m, "ag", argv, lookupEnv); err != nil {
+	if err := p.parseWith(p.flagSet("ag", m), m, argv, lookupEnv); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -73,12 +73,12 @@ func TestParseConfigHelpAndDashValue(t *testing.T) {
 }
 
 func TestParseConfigSliceMissingValueErrors(t *testing.T) {
-	_, err := parseConfig(modeA2AServer, []string{
+	_, err := parseConfig(modeCLI, []string{
 		"--llm-provider", "anthropic",
-		"--a2a-input-modes",
+		"--skill-paths",
 	}, emptyEnv)
 	if err == nil {
-		t.Fatal("expected error for missing value on --a2a-input-modes, got nil")
+		t.Fatal("expected error for missing value on --skill-paths, got nil")
 	}
 }
 
@@ -110,31 +110,6 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 	}
 	if s.SessionKey != "cli-session" {
 		t.Fatalf("SessionKey = %q, want cli-session", s.SessionKey)
-	}
-}
-
-func TestParseConfigReplaceSliceModes(t *testing.T) {
-	s, err := parseConfig(modeA2AServer, []string{
-		"--llm-provider=anthropic",
-		"--a2a-input-modes=text/plain,text/markdown",
-		"--a2a-input-modes=application/json",
-	}, func(k string) (string, bool) {
-		if k == "AG_A2A_INPUT_MODES" {
-			return "ignored/type", true
-		}
-		if k == "AG_A2A_OUTPUT_MODES" {
-			return "text/plain", true
-		}
-		return "", false
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !slices.Equal(s.A2aServerInputModes, []string{"text/plain", "text/markdown", "application/json"}) {
-		t.Fatalf("A2aServerInputModes = %v", s.A2aServerInputModes)
-	}
-	if !slices.Equal(s.A2aServerOutputModes, []string{"text/plain"}) {
-		t.Fatalf("A2aServerOutputModes = %v", s.A2aServerOutputModes)
 	}
 }
 
@@ -170,58 +145,6 @@ func TestParseConfigRejectsMalformedEarlierRepeatedFlag(t *testing.T) {
 		"--logging-enabled",
 	}, emptyEnv); err == nil {
 		t.Fatal("expected error for invalid earlier --logging-enabled value")
-	}
-}
-
-func TestParseConfigEmptySessionPathWithSessionKeyFails(t *testing.T) {
-	// Explicit empty/whitespace --session-path with --session-key must fail.
-	for _, sp := range []string{"", "   "} {
-		if _, err := parseConfig(modeCLI, []string{
-			"--llm-provider=openai",
-			"--session-key=my-session",
-			"--session-path=" + sp,
-		}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--session-path") {
-			t.Fatalf("SessionPath=%q: got err=%v, want error mentioning --session-path", sp, err)
-		}
-	}
-
-	// Simulate home directory unavailable (default SessionPath == "") with --session-key.
-	p := defaultSettings()
-	p.SessionPath = ""
-	if err := p.parse(modeCLI, "ag", []string{
-		"--llm-provider=openai",
-		"--session-key=my-session",
-	}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--session-path") {
-		t.Fatalf("missing default SessionPath with --session-key: got err=%v, want error mentioning --session-path", err)
-	}
-
-	// Without --session-key, empty SessionPath is allowed.
-	p2 := defaultSettings()
-	p2.SessionPath = ""
-	if err := p2.parse(modeCLI, "ag", []string{
-		"--llm-provider=openai",
-	}, emptyEnv); err != nil {
-		t.Fatalf("expected empty SessionPath without --session-key to succeed, got %v", err)
-	}
-}
-
-func TestParseConfigEmptyA2aDataDirFails(t *testing.T) {
-	for _, dir := range []string{"", "   "} {
-		if _, err := parseConfig(modeA2AServer, []string{
-			"--llm-provider=anthropic",
-			"--a2a-data-dir=" + dir,
-		}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
-			t.Fatalf("A2aServerDataDir=%q: got err=%v, want error mentioning --a2a-data-dir", dir, err)
-		}
-	}
-
-	// Simulate home directory unavailable (default A2aServerDataDir == "").
-	p := defaultSettings()
-	p.A2aServerDataDir = ""
-	if err := p.parse(modeA2AServer, "ag", []string{
-		"--llm-provider=anthropic",
-	}, emptyEnv); err == nil || !strings.Contains(err.Error(), "--a2a-data-dir") {
-		t.Fatalf("missing default A2aServerDataDir: got err=%v, want error mentioning --a2a-data-dir", err)
 	}
 }
 

@@ -216,11 +216,11 @@ Pass one or more A2A agent base URLs via `--a2a-urls` / `AG_A2A_URLS`:
 ./ag --a2a-urls http://localhost:8080,https://agent.example.com
 ```
 
-`ag` fetches each agent's Agent Card, includes it in the instructions, and exposes A2A protocol tools (`a2a_send_message`, `a2a_send_streaming_message`, `a2a_get_task`, `a2a_list_tasks`, `a2a_cancel_task`, `a2a_subscribe_to_task`, push-config tools, and `a2a_get_extended_agent_card`).
+`ag` fetches each agent's Agent Card, includes it in the instructions, and exposes A2A protocol tools (`a2a_send_message`, `a2a_get_task`, `a2a_list_tasks`, and `a2a_cancel_task`).
 
 ## Running as an A2A Server (`cmd/a2a`)
 
-`ag-a2a` exposes `ag` as an A2A v1.0 server with persistent task, push-notification, and context stores.
+`ag-a2a` exposes `ag` as an A2A v1.0 server with in-memory task and push-notification stores and SQLite-backed conversation contexts.
 
 ```sh
 ./ag-a2a \
@@ -265,7 +265,7 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | `--preload-skill-paths` | `AG_PRELOAD_SKILL_PATHS` | | Comma-separated paths/dirs for preloaded `SKILL.md` files |
 | `--mcp-conf-paths` | `AG_MCP_CONF_PATHS` | | Comma-separated paths to MCP JSON config files |
 | `--a2a-urls` | `AG_A2A_URLS` | | Comma-separated remote A2A agent URLs |
-| `--db-path` | `AG_DB_PATH` | `~/.ag/sqlite3.db` | SQLite database file storing conversation contexts and prompt history |
+| `--db-path` | `AG_DB_PATH` | `~/.ag/sqlite3.db` | SQLite database file storing conversation contexts, sessions, and prompt history |
 | `--context-ttl` | `AG_CONTEXT_TTL` | `168h0m0s` (7d) | Auto-delete contexts older than this duration |
 | `--max-messages-before-user-prompt` | `AG_MAX_MESSAGES_BEFORE_USER_PROMPT` | `32` | Summarize history before a new user turn once exceeded |
 | `--max-steps-after-user-prompt` | `AG_MAX_STEPS_AFTER_USER_PROMPT` | `32` | Maximum agent loop steps mid-turn before forcing a progress checkpoint summary (`<= 0` disables) |
@@ -278,8 +278,8 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | --- | --- | --- | --- |
 | `-s`, `--session-key` | `AG_SESSION_KEY` | | Named session key to create or resume (interactive mode) |
 | `-c`, `--context-id` | `AG_CONTEXT_ID` | | Context ID from a prior run to continue |
-| `--session-path` | `AG_SESSION_PATH` | `~/.ag/sessions.json` | JSON file mapping session keys to context IDs |
 | `--history-max-count` | `AG_HISTORY_MAX_COUNT` | `128` | Maximum number of history entries to keep |
+| `--bell-on-done` | `AG_BELL_ON_DONE` | `false` | Ring the terminal bell when an interactive response finishes |
 
 ### A2A server options (`ag-a2a`)
 
@@ -289,18 +289,11 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | `--a2a-grpc-addr` | `AG_A2A_GRPC_ADDR` | | Optional gRPC listen address (e.g. `:9090`) |
 | `--a2a-url` | `AG_A2A_URL` | `http://localhost:<port>` | Public HTTP base URL advertised in the Agent Card |
 | `--a2a-grpc-url` | `AG_A2A_GRPC_URL` | `localhost:<port>` | Public gRPC target advertised in the Agent Card |
-| `--a2a-data-dir` | `AG_A2A_DATA_DIR` | `~/.ag/a2a` | Directory for persisted tasks, push configs, contexts, and uploads |
 | `--a2a-name` | `AG_A2A_NAME` | `ag` | Agent name in the Agent Card |
 | `--a2a-description` | `AG_A2A_DESCRIPTION` | `Autonomous coding and task execution agent powered by ag` | Agent description in the Agent Card |
 | `--a2a-version` | `AG_A2A_VERSION` | `1.0.0` | Agent version in the Agent Card |
-| `--a2a-provider-org` | `AG_A2A_PROVIDER_ORG` | | Optional `provider.organization` in the Agent Card |
-| `--a2a-provider-url` | `AG_A2A_PROVIDER_URL` | | Optional `provider.url` in the Agent Card |
-| `--a2a-icon-url` | `AG_A2A_ICON_URL` | | Optional icon URL in the Agent Card |
-| `--a2a-doc-url` | `AG_A2A_DOC_URL` | | Optional documentation URL in the Agent Card |
 | `--a2a-card-path` | `AG_A2A_CARD_PATH` | | JSON file to customize/override the public Agent Card |
 | `--a2a-extended-card-path` | `AG_A2A_EXTENDED_CARD_PATH` | | JSON file for the authenticated extended Agent Card |
-| `--a2a-input-modes` | `AG_A2A_INPUT_MODES` | `text/plain,text/markdown,application/json,application/octet-stream` | Supported input MIME types |
-| `--a2a-output-modes` | `AG_A2A_OUTPUT_MODES` | `text/plain,text/markdown,application/json` | Supported output MIME types |
 | `--a2a-bearer-token` | `AG_A2A_BEARER_TOKEN` | | Optional Bearer token for authentication |
 | `--a2a-api-key` | `AG_A2A_API_KEY` | | Optional API key for authentication |
 | `--a2a-api-key-header` | `AG_A2A_API_KEY_HEADER` | `X-API-Key` | Header / gRPC metadata key for API key auth |
@@ -317,9 +310,7 @@ By default, `ag` stores local state under `~/.ag/`:
 ```text
 ~/.ag/
 ├── instruction.md   # Optional global system prompt instructions
-├── sessions.json    # Session key -> context ID mappings
-├── sqlite3.db       # SQLite database for conversation contexts (auto-pruned after --context-ttl) and prompt history
-└── a2a/             # A2A server tasks, push configs, context mappings, and uploads
+└── sqlite3.db       # SQLite database for conversation contexts (auto-pruned after --context-ttl), session mappings, and prompt history
 ```
 
 ## Development
