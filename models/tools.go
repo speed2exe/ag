@@ -48,14 +48,3 @@ type LuaOutput struct {
 	Stderr string `json:"stderr"`
 	Result any    `json:"result,omitempty"`
 }
-
-// CompactInput is the JSON input schema for the compact built-in tool.
-type CompactInput struct {
-	Instructions string `json:"instructions,omitempty" jsonschema:"Optional guidance on what to prioritize or preserve when compacting the conversation history."`
-}
-
-// CompactOutput is the JSON output returned by the compact built-in tool.
-type CompactOutput struct {
-	Compacted bool   `json:"compacted"`
-	Message   string `json:"message"`
-}

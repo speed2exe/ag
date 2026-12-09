@@ -179,23 +179,19 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 }
 
 func (r *Runtime) buildCoreAgent(tools []*tool.Tool, instructions []string) *core.Agent {
-	var maxMsgs, maxSteps int
+	agent := &core.Agent{
+		Model:        r.Model,
+		Tools:        tools,
+		Instructions: instructions,
+	}
 	if r.Settings != nil {
-		maxMsgs = r.Settings.MaxMessagesBeforeUserPrompt
-		maxSteps = r.Settings.MaxStepsAfterUserPrompt
+		agent.MaxMessagesBeforeUserPrompt = r.Settings.MaxMessagesBeforeUserPrompt
+		agent.MaxStepsAfterUserPrompt = r.Settings.MaxStepsAfterUserPrompt
 	}
-	var ctxStore core.ContextStore
 	if r.Store != nil {
-		ctxStore = r.Store
+		agent.Store = r.Store
 	}
-	return &core.Agent{
-		Model:                       r.Model,
-		Store:                       ctxStore,
-		Tools:                       tools,
-		Instructions:                instructions,
-		MaxMessagesBeforeUserPrompt: maxMsgs,
-		MaxStepsAfterUserPrompt:     maxSteps,
-	}
+	return agent
 }
 
 func (r *Runtime) logf(format string, args ...any) {
@@ -264,20 +260,18 @@ func (r *Runtime) loadInstructionFile(path string) string {
 func (r *Runtime) loadAgentsMD() string {
 	const filename = "AGENTS.md"
 	dirs := []string{"."}
-	if abs, err := filepath.Abs("."); err == nil {
-		dirs = []string{abs}
-		for cur, walked := abs, []string(nil); ; {
+	if cwd, err := os.Getwd(); err == nil {
+		dirs = []string{cwd}
+		for cur, walked := cwd, []string(nil); ; cur = filepath.Dir(cur) {
 			walked = append(walked, cur)
 			if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
 				slices.Reverse(walked)
 				dirs = walked
 				break
 			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
+			if filepath.Dir(cur) == cur {
 				break
 			}
-			cur = parent
 		}
 	}
 	var sections []string

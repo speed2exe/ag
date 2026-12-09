@@ -220,23 +220,23 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 
 		r.step++
-		collector := r.runModelStep(ctx, slices.Clip(r.messages))
-		if collector == nil {
+		msgs, calls, ok := r.runModelStep(ctx, slices.Clip(r.messages))
+		if !ok {
 			return
 		}
-		r.messages = append(r.messages, collector.messages...)
-		if collector.hasErr || len(collector.toolCalls) == 0 {
+		r.messages = append(r.messages, msgs...)
+		if len(calls) == 0 {
 			return
 		}
 
-		for _, toolCall := range collector.toolCalls {
+		for _, toolCall := range calls {
 			if ctx.Err() != nil {
 				return
 			}
 			toolCall.Result = executeToolCall(ctx, toolsByName, toolCall)
 		}
 
-		toolCalls := &models.ToolCalls{Items: collector.toolCalls}
+		toolCalls := &models.ToolCalls{Items: calls}
 		if !r.emit(ctx, toolCalls) {
 			return
 		}
@@ -244,17 +244,11 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 	}
 }
 
-type stepResult struct {
-	messages  []models.Message
-	toolCalls []*models.ToolCall
-	hasErr    bool
-}
-
-func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) *stepResult {
+func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) (messages []models.Message, toolCalls []*models.ToolCall, ok bool) {
 	var (
-		res         stepResult
 		buf         strings.Builder
 		isReasoning bool
+		hasErr      bool
 		currentTool *models.ToolCall
 		currentArgs strings.Builder
 	)
@@ -263,9 +257,9 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 			return
 		}
 		if isReasoning {
-			res.messages = append(res.messages, &models.AgentReasoning{Reasoning: buf.String()})
+			messages = append(messages, &models.AgentReasoning{Reasoning: buf.String()})
 		} else {
-			res.messages = append(res.messages, &models.AgentResponse{Text: buf.String()})
+			messages = append(messages, &models.AgentResponse{Text: buf.String()})
 		}
 		buf.Reset()
 	}
@@ -275,7 +269,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 			// take no parameters instead of "{}". Default to an empty JSON object so
 			// downstream JSON decoding does not fail and the call is not dropped.
 			currentTool.Args = cmp.Or(strings.TrimSpace(currentArgs.String()), "{}")
-			res.toolCalls = append(res.toolCalls, currentTool)
+			toolCalls = append(toolCalls, currentTool)
 		}
 		currentTool = nil
 		currentArgs.Reset()
@@ -312,16 +306,19 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 			flushBuf()
 			currentTool = nil
 			currentArgs.Reset()
-			res.messages = append(res.messages, e)
-			res.hasErr = true
+			messages = append(messages, e)
+			hasErr = true
 		}
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil, false
 	}
 	flushBuf()
+	if hasErr {
+		return messages, nil, true
+	}
 	flushTool()
-	return &res
+	return messages, toolCalls, true
 }
 
 func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) (result string) {

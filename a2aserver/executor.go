@@ -18,6 +18,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -26,6 +27,7 @@ const (
 	jsonOutputMimeType    = "application/json"
 	maxJSONBufferBytes    = 16 << 20 // 16 MiB
 	genericFailureMessage = "agent execution failed"
+	a2aSessionPrefix      = "a2a:"
 )
 
 const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent) protocol.
@@ -45,7 +47,7 @@ type activeRun struct {
 type agentExecutor struct {
 	agent       *core.Agent
 	outputModes []string
-	contextMap  *contextStore
+	store       *store.Store
 	ctxLocks    keyedLock
 
 	mu           sync.Mutex
@@ -57,13 +59,13 @@ var _ a2asrv.AgentExecutor = (*agentExecutor)(nil)
 
 func newAgentExecutor(
 	agent *core.Agent,
-	contextMap *contextStore,
+	st *store.Store,
 	outputModes []string,
 ) *agentExecutor {
 	return &agentExecutor{
 		agent:       agent,
 		outputModes: parseOutputModes(outputModes),
-		contextMap:  contextMap,
+		store:       st,
 		active:      make(map[a2a.TaskID]*activeRun),
 	}
 }
@@ -76,20 +78,17 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
 			return
 		}
-		prep, ok := ctx.Value(preparedSendKey{}).(preparedSend)
-		if !ok {
-			var err error
-			if prep, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts); err != nil {
-				yield(nil, err)
-				return
-			}
-		}
-		prompt, err := assemblePrompt(execCtx, prep.msgText)
+		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		e.executeTurn(ctx, execCtx, prep.outputMediaType, prompt, yield)
+		prompt, err := assemblePrompt(execCtx, msgText)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		e.executeTurn(ctx, execCtx, outputMediaType, prompt, yield)
 	}
 }
 
@@ -163,7 +162,12 @@ func (e *agentExecutor) executeTurn(
 	var inputReq atomic.Pointer[requestInputInput]
 	genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
 
-	prevAgCtxID := e.contextMap.get(contextKey)
+	var prevAgCtxID string
+	if e.store != nil {
+		if prevAgCtxID, err = e.store.GetSession(a2aSessionPrefix + contextKey); err != nil {
+			slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
+		}
+	}
 	eventStream, getNextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt)
 
 	sink := &artifactSink{
@@ -177,10 +181,7 @@ func (e *agentExecutor) executeTurn(
 		return
 	}
 
-	complete := func(flushFailed, flushOnlyIfStarted bool, ev a2a.Event) {
-		if (!flushOnlyIfStarted || sink.artifactID != "") && !sink.finish(flushFailed) {
-			return
-		}
+	finish := func(ev a2a.Event) {
 		finished = true
 		emit(ev, nil)
 	}
@@ -191,13 +192,16 @@ func (e *agentExecutor) executeTurn(
 		if _, ok := errors.AsType[clientVisibleError](runErr); ok {
 			clientMsg = runErr.Error()
 		}
+		if !sink.finish(true) {
+			return
+		}
 		errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
-		complete(true, false, a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
+		finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
 		return
 	}
 
-	if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" {
-		if err := e.contextMap.set(contextKey, nextAgCtxID); err != nil {
+	if nextAgCtxID := getNextAgCtxID(); nextAgCtxID != "" && e.store != nil {
+		if err := e.store.SaveSession(a2aSessionPrefix+contextKey, nextAgCtxID); err != nil {
 			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 		}
 	}
@@ -209,10 +213,16 @@ func (e *agentExecutor) executeTurn(
 		// Avoid duplicating the clarification question as a separate "response"
 		// artifact if nothing has been streamed out yet; if an artifact was
 		// already started, finalize it cleanly with LastChunk=true.
-		complete(false, true, buildInputRequiredEvent(execCtx, outputMediaType, req))
+		if sink.artifactID != "" && !sink.finish(false) {
+			return
+		}
+		finish(buildInputRequiredEvent(execCtx, outputMediaType, req))
 		return
 	}
-	complete(false, false, a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
+	if !sink.finish(false) {
+		return
+	}
+	finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
 }
 
 func consumeEventStream(
@@ -385,12 +395,15 @@ func (a *artifactSink) writeText(chunk string) (bool, error) {
 
 func (a *artifactSink) finish(failed bool) bool {
 	if a.outputMediaType == jsonOutputMimeType {
-		if failed || (a.buf.Len() == 0 && a.fallbackText == "") {
+		if failed {
 			return true
 		}
 		text := a.buf.String()
 		if strings.TrimSpace(text) == "" {
 			text = a.fallbackText
+		}
+		if text == "" {
+			return true
 		}
 		var payload any
 		if json.Unmarshal([]byte(text), &payload) != nil {

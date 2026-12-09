@@ -172,9 +172,8 @@ func (c *Client) GenerateStream(
 
 		state := streamState{thoughts: &c.thoughts, emit: emit}
 		defer func() {
-			tot := state.committedUsage
-			tot.Add(state.hopUsage)
-			provider.EmitUsage(emit, tot)
+			state.committedUsage.Add(state.hopUsage)
+			provider.EmitUsage(emit, state.committedUsage)
 		}()
 		for ctx.Err() == nil && stream.Next() {
 			if err := state.handleSSEEvent(stream.Value()); err != nil {

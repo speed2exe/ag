@@ -50,13 +50,12 @@ go build ./... && go vet ./... && go test -race ./...
   `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
-    limits, send validation, and referenced-task loading
+    limits, in-memory task/push stores (with caller authentication and URL
+    validation), and referenced-task loading
   - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
-    `core.Agent.Run` (with per-context locking, artifact streaming, and the
-    `a2a_request_input` tool), plus A2A message formatting
-  - `stores.go` — in-memory task and push-config stores (with caller
-    authentication and SSRF validation), SQLite-backed A2A context-key store,
-    and per-key locking
+    `core.Agent.Run` (with per-context locking, SQLite context-key persistence,
+    artifact streaming, and the `a2a_request_input` tool), plus send validation
+    and A2A message formatting
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
   automatic/on-demand compaction (`compact.go`), and embedded compaction prompts
@@ -75,7 +74,7 @@ go build ./... && go vet ./... && go test -race ./...
   (`tool.go`), and implementations:
   - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (C Lua bridge in
     `lua_bridge.h`/`lua_bridge.c`, runner and value decoder in `lua.go`),
-    `compact` (wired via `CompactRequester` callback; does not import `core`)
+    `compact` (wired via callback; does not import `core`)
   - `tool/mcp/` — MCP server config loader, transport/session client, and tool
     adapters (`client.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery (`client.go`), HTTP/gRPC transports &
@@ -109,14 +108,14 @@ go build ./... && go vet ./... && go test -race ./...
   struct fields (no runtime service-locator in `context.Context`). `core`,
   `app`, and `tool/builtin` are UI-agnostic and do not import `printer` or
   `render`; `tool/builtin` also does not import `core` (`builtin.Compact` accepts
-  a `CompactRequester` callback wired in `app/app.go`). CLI terminal rendering is
+  a request callback wired in `app/app.go`). CLI terminal rendering is
   injected via `app.AgentOptions.SubagentObserver`.
 - **Provider subpackage boundary**: `llm` imports `llm/anthropic`, `llm/openai`,
   and `llm/gemini`, so provider subpackages cannot import `llm`; shared provider
   helpers live in `llm/internal/provider`.
 - **Adding `models.Message` or `models.Event` types**:
   - New `models.Message` types must be registered in `store/store.go`
-    (`messageKind` and `newMessageForKind`) and handled in all three providers (`llm/anthropic`,
+    (`messageKind` and `messageFactories`) and handled in all three providers (`llm/anthropic`,
     `llm/openai`, `llm/gemini`) — providers panic and `SaveContext` returns an
     error on unknown message types.
   - New `models.Event` types should be checked against `core/core.go`

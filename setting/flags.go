@@ -9,19 +9,12 @@ import (
 
 // csvValue implements flag.Value for comma-separated string slices.
 // Values are appended (with env values prepended before CLI values).
-type csvValue struct {
-	dst *[]string
-}
+type csvValue []string
 
-func (v *csvValue) String() string {
-	if v.dst == nil {
-		return ""
-	}
-	return strings.Join(*v.dst, ",")
-}
+func (v *csvValue) String() string { return strings.Join(*v, ",") }
 
 func (v *csvValue) Set(raw string) error {
-	*v.dst = append(*v.dst, parseCSV(raw)...)
+	*v = append(*v, parseCSV(raw)...)
 	return nil
 }
 
@@ -59,7 +52,7 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 		case *time.Duration:
 			fs.DurationVar(p, name, *p, usage)
 		case *[]string:
-			fs.Var(&csvValue{dst: p}, name, usage)
+			fs.Var((*csvValue)(p), name, usage)
 		case flag.Value:
 			fs.Var(p, name, usage)
 		default:

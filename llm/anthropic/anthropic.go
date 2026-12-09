@@ -302,13 +302,11 @@ func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allo
 				if cached := thoughts.Get(tc.CallId); len(cached) > 0 {
 					// Anthropic requires initial thinking/redacted_thinking blocks at
 					// the beginning of the assistant turn ahead of any text/tool_use.
-					if i == 0 && len(res) > 0 {
-						if last := &res[len(res)-1]; last.Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(last.Content) {
-							last.Content = slices.Concat(cached, last.Content)
-							cached = nil
-						}
+					if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
+						res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
+					} else {
+						useBlocks = append(useBlocks, cached...)
 					}
-					useBlocks = append(useBlocks, cached...)
 				}
 				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
 				if tc.Result == "" {

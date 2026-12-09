@@ -37,7 +37,7 @@ func (m *stubModel) GenerateStream(
 	return m.fn(ctx)
 }
 
-func newTestStores(t *testing.T) (*taskstore.InMemory, *contextStore) {
+func newTestStores(t *testing.T) (*taskstore.InMemory, *store.Store) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -46,7 +46,7 @@ func newTestStores(t *testing.T) (*taskstore.InMemory, *contextStore) {
 	t.Cleanup(func() { _ = st.Close() })
 	return taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
 		Authenticator: taskStoreAuthenticator(false),
-	}), &contextStore{store: st}
+	}), st
 }
 
 func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {

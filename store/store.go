@@ -208,10 +208,11 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 		if !kind.Valid {
 			continue
 		}
-		msg, err := newMessageForKind(kind.String)
-		if err != nil {
-			return nil, err
+		newMsg, ok := messageFactories[kind.String]
+		if !ok {
+			return nil, fmt.Errorf("unsupported message kind: %q", kind.String)
 		}
+		msg := newMsg()
 		if err := json.Unmarshal([]byte(payload.String), msg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
 		}
@@ -349,21 +350,11 @@ func messageKind(msg models.Message) (string, error) {
 	}
 }
 
-func newMessageForKind(kind string) (models.Message, error) {
-	switch kind {
-	case "summary":
-		return new(models.Summary), nil
-	case "user":
-		return new(models.UserPrompt), nil
-	case "agent_reasoning":
-		return new(models.AgentReasoning), nil
-	case "agent_response":
-		return new(models.AgentResponse), nil
-	case "tools":
-		return new(models.ToolCalls), nil
-	case "error":
-		return new(models.OutputErr), nil
-	default:
-		return nil, fmt.Errorf("unsupported message kind: %q", kind)
-	}
+var messageFactories = map[string]func() models.Message{
+	"summary":         func() models.Message { return new(models.Summary) },
+	"user":            func() models.Message { return new(models.UserPrompt) },
+	"agent_reasoning": func() models.Message { return new(models.AgentReasoning) },
+	"agent_response":  func() models.Message { return new(models.AgentResponse) },
+	"tools":           func() models.Message { return new(models.ToolCalls) },
+	"error":           func() models.Message { return new(models.OutputErr) },
 }

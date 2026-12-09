@@ -49,7 +49,7 @@ func TestFencedCodeBlockEscapesBackticks(t *testing.T) {
 }
 
 func TestRenderTextBulletListNotWrappedAsYAML(t *testing.T) {
-	out, err := renderText(80, "- first item\n- second item")
+	out, err := renderMarkdown(80, "- first item\n- second item", false)
 	if err != nil {
 		t.Fatalf("RenderText error: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestSanitizeTerminalLeadingControlAndDecodedEscapes(t *testing.T) {
 		`"\u001b]52;c;Zm9v\u0007hello"`,
 		`<p>&#27;]52;c;Zm9v&#7;hello</p>`,
 	} {
-		out, _ := renderText(80, payload)
+		out, _ := renderMarkdown(80, payload, false)
 		if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x07") {
 			t.Fatalf("renderText(%q) leaked escape sequence: %q", payload, out)
 		}
@@ -241,7 +241,7 @@ func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
 	}
 	for _, tc := range payloads {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := renderText(80, tc.in)
+			out, err := renderMarkdown(80, tc.in, false)
 			if err != nil {
 				t.Fatalf("renderText(%q) error: %v", tc.in, err)
 			}
@@ -256,7 +256,7 @@ func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
 	}
 
 	t.Run("preserves normal Markdown SGR formatting", func(t *testing.T) {
-		out, err := renderText(80, "**bold** and `code`")
+		out, err := renderMarkdown(80, "**bold** and `code`", false)
 		if err != nil {
 			t.Fatalf("renderText error: %v", err)
 		}

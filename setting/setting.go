@@ -140,9 +140,8 @@ func InitA2AServer() (*Settings, error) {
 }
 
 func initWithMode(m mode) (*Settings, error) {
-	p := defaultSettings()
-	fs := p.flagSet(os.Args[0], m)
-	if err := p.parseWith(fs, m, os.Args[1:], os.LookupEnv); err != nil {
+	s, fs, err := parse(os.Args[0], m, os.Args[1:], os.LookupEnv)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.SetOutput(os.Stdout)
 			fs.Usage()
@@ -150,16 +149,18 @@ func initWithMode(m mode) (*Settings, error) {
 		}
 		return nil, fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
 	}
-	return &p, nil
+	return s, nil
 }
 
-func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv func(string) (string, bool)) error {
+func parse(progName string, m mode, argv []string, lookupEnv func(string) (string, bool)) (*Settings, *flag.FlagSet, error) {
+	p := defaultSettings()
+	fs := p.flagSet(progName, m)
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(argv); err != nil {
-		return fmt.Errorf("error parsing command-line arguments: %w", err)
+		return nil, fs, err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected positional argument: %s", fs.Arg(0))
+		return nil, fs, fmt.Errorf("unexpected positional argument: %s", fs.Arg(0))
 	}
 
 	cliSet := map[flag.Value]bool{}
@@ -176,7 +177,7 @@ func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv 
 			return
 		}
 		if cv, isCSV := f.Value.(*csvValue); isCSV {
-			*cv.dst = append(parseCSV(value), *cv.dst...)
+			*cv = append(parseCSV(value), *cv...)
 			return
 		}
 		if cliSet[f.Value] {
@@ -187,16 +188,16 @@ func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv 
 		}
 	})
 	if envErr != nil {
-		return envErr
+		return nil, fs, envErr
 	}
 
 	if p.LlmProvider == "" {
-		return errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
+		return nil, fs, errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
 	if m == modeCLI && p.SessionKey != "" && p.ContextId != "" {
-		return errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+		return nil, fs, errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 	}
 
-	return nil
+	return &p, fs, nil
 }

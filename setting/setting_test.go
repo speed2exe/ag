@@ -11,16 +11,9 @@ import (
 
 func emptyEnv(string) (string, bool) { return "", false }
 
-func parseConfig(
-	m mode,
-	argv []string,
-	lookupEnv func(string) (string, bool),
-) (*Settings, error) {
-	p := defaultSettings()
-	if err := p.parseWith(p.flagSet("ag", m), m, argv, lookupEnv); err != nil {
-		return nil, err
-	}
-	return &p, nil
+func parseConfig(m mode, argv []string, lookupEnv func(string) (string, bool)) (*Settings, error) {
+	s, _, err := parse("ag", m, argv, lookupEnv)
+	return s, err
 }
 
 func TestParseConfigFlagsAndValues(t *testing.T) {

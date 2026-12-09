@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -79,8 +80,7 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
 		Authenticator: taskStoreAuthenticator(authCfg.enabled()),
 	})
-	pushStore := newPushConfigStore()
-	contextMap := &contextStore{store: rt.Store}
+	pushStore := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
 
 	var httpLn, grpcLn net.Listener
 	defer func() {
@@ -105,10 +105,10 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		}
 	}
 
-	httpBaseURL := strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/")
-	if httpBaseURL == "" {
-		httpBaseURL = "http://" + normalizeListenAddr(httpLn.Addr().String())
-	}
+	httpBaseURL := cmp.Or(
+		strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/"),
+		"http://"+normalizeListenAddr(httpLn.Addr().String()),
+	)
 	grpcTarget := strings.TrimSpace(s.A2aServerGrpcURL)
 	if grpcTarget == "" && grpcLn != nil {
 		grpcTarget = normalizeListenAddr(grpcLn.Addr().String())
@@ -125,7 +125,7 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
 	effectiveCard := cmp.Or(extendedCard, publicCard)
-	executor := newAgentExecutor(agent, contextMap, effectiveCard.DefaultOutputModes)
+	executor := newAgentExecutor(agent, rt.Store, effectiveCard.DefaultOutputModes)
 
 	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(effectiveCard)
 	if err != nil {
@@ -374,4 +374,40 @@ func grpcUnaryPanicRecovery(ctx context.Context, req any, _ *grpc.UnaryServerInf
 func grpcStreamPanicRecovery(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 	defer recoverGRPCPanic(&err)
 	return handler(srv, ss)
+}
+
+func taskStoreAuthenticator(requireAuth bool) taskstore.Authenticator {
+	return func(ctx context.Context) (string, error) {
+		if user := authenticatedUser(ctx); user != "" {
+			return user, nil
+		}
+		if requireAuth {
+			return "", a2a.ErrUnauthenticated
+		}
+		return "anonymous", nil
+	}
+}
+
+// validatedPushConfigStore wraps push.InMemoryPushConfigStore with strict
+// http/https URL validation.
+type validatedPushConfigStore struct {
+	*push.InMemoryPushConfigStore
+}
+
+func (s *validatedPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, config *a2a.PushConfig) (*a2a.PushConfig, error) {
+	if err := validatePushConfig(config); err != nil {
+		return nil, fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
+	}
+	return s.InMemoryPushConfigStore.Save(ctx, taskID, config)
+}
+
+func validatePushConfig(cfg *a2a.PushConfig) error {
+	if cfg == nil {
+		return errors.New("push config cannot be nil")
+	}
+	u, err := url.Parse(cfg.URL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("invalid push config endpoint URL %q: must be an http or https URL with a host", cfg.URL)
+	}
+	return nil
 }

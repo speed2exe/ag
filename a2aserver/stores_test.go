@@ -11,28 +11,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool/skill"
 )
-
-func TestContextStoreGetSet(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
-	cs := &contextStore{store: st}
-	if got := cs.get("ctx1"); got != "" {
-		t.Fatalf("get missing = %q, want empty", got)
-	}
-	if err := cs.set("ctx1", "ag1"); err != nil {
-		t.Fatalf("set: %v", err)
-	}
-	if got := cs.get("ctx1"); got != "ag1" {
-		t.Fatalf("get = %q, want ag1", got)
-	}
-}
 
 func TestKeyedLockCancelAndEviction(t *testing.T) {
 	var locks keyedLock

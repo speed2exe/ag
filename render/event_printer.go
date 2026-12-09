@@ -217,11 +217,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 			ep.printer.Print(printer.Reset, "\n")
 		}
 	case outputText:
-		if text, ok := ep.takeRewrite(); ok && ep.rewriteTTY(
-			text, 0,
-			func(w int) (string, error) { return renderText(w, text) },
-			"markdown", badge(printer.BgWhite),
-		) {
+		if text, ok := ep.takeRewrite(); ok && ep.rewriteTTY(text, text, 0, false, "markdown", badge(printer.BgWhite)) {
 			return
 		}
 		ep.printer.Print("\n")
@@ -232,15 +228,9 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 	}
 }
 
-func (ep *EventPrinter) rewriteTTY(
-	rawText string,
-	extraCols int,
-	renderFn func(width int) (string, error),
-	errLabel string,
-	prefix string,
-) bool {
+func (ep *EventPrinter) rewriteTTY(rawText, markdown string, extraCols int, trimLeft bool, errLabel, prefix string) bool {
 	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
-	rendered, err := renderFn(termWidth - leftOffset)
+	rendered, err := renderMarkdown(termWidth-leftOffset, markdown, trimLeft)
 	if err != nil {
 		slog.Error("failed to render output", "kind", errLabel, "err", err)
 		return false
@@ -367,12 +357,8 @@ func (ep *EventPrinter) finishFnArgs() {
 		}
 		if header != "" && ep.rewriteTTY(
 			sanitizeTerminal(rawArgs),
-			len(toolName),
-			func(w int) (string, error) {
-				return renderMarkdown(w, fencedCodeBlock(toolName, sanitizeTerminal(code)), true)
-			},
-			toolName+" code block",
-			header,
+			fencedCodeBlock(toolName, sanitizeTerminal(code)),
+			len(toolName), true, toolName+" code block", header,
 		) {
 			return
 		}

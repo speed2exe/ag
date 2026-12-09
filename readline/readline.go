@@ -122,9 +122,7 @@ func ReadLine(prompt string) (string, error) {
 
 	var sig C.int
 	line := C.read_line_with_signals(promptCStr, &sig)
-	if line != nil {
-		defer C.free(unsafe.Pointer(line))
-	}
+	defer C.free(unsafe.Pointer(line))
 	if sig == 1 {
 		return "", ErrInterrupt
 	}

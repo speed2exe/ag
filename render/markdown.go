@@ -15,32 +15,7 @@ import (
 )
 
 var (
-	rendererMu     sync.Mutex
-	cachedWidth    = -1
-	cachedRenderer *glamour.TermRenderer
-)
-
-// renderText renders Markdown text for an ANSI terminal wrapped to termWidth columns.
-func renderText(termWidth int, s string) (string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", nil
-	}
-	return renderMarkdown(termWidth, s, false)
-}
-
-func fencedCodeBlock(lang, body string) string {
-	fence := "```"
-	for strings.Contains(body, fence) {
-		fence += "`"
-	}
-	return fence + lang + "\n" + body + "\n" + fence
-}
-
-func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	width := max(0, termWidth)
-	rendererMu.Lock()
-	if cachedRenderer == nil || cachedWidth != width {
+	markdownStyle = func() ansi.StyleConfig {
 		style := styles.DraculaStyleConfig
 		zero := new(uint)
 		style.Document.BlockPrefix, style.Document.BlockSuffix, style.Document.Margin = "", "", zero
@@ -51,15 +26,40 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 		for _, h := range []*ansi.StyleBlock{&style.H1, &style.H2, &style.H3, &style.H4, &style.H5, &style.H6} {
 			h.Prefix = ""
 		}
-		r, err := glamour.NewTermRenderer(glamour.WithStyles(style), glamour.WithWordWrap(width))
+		return style
+	}()
+
+	rendererMu     sync.Mutex
+	cachedWidth    = -1
+	cachedRenderer *glamour.TermRenderer
+)
+
+func fencedCodeBlock(lang, body string) string {
+	fence := "```"
+	for strings.Contains(body, fence) {
+		fence += "`"
+	}
+	return fence + lang + "\n" + body + "\n" + fence
+}
+
+func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
+	if !trimLeft {
+		s = strings.TrimSpace(s)
+	}
+	if s == "" {
+		return "", nil
+	}
+	width := max(0, termWidth)
+	rendererMu.Lock()
+	defer rendererMu.Unlock()
+	if cachedRenderer == nil || cachedWidth != width {
+		r, err := glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
 		if err != nil {
-			rendererMu.Unlock()
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
 		cachedWidth, cachedRenderer = width, r
 	}
 	rendered, err := cachedRenderer.Render(s)
-	rendererMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}

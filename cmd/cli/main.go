@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -141,12 +142,8 @@ func resolveInitialContextId(st *store.Store, settings *setting.Settings) string
 	sessCtxId, err := st.GetSession(settings.SessionKey)
 	if err != nil {
 		slog.Warn("failed to load session", "key", settings.SessionKey, "err", err)
-		return settings.ContextId
 	}
-	if sessCtxId != "" {
-		return sessCtxId
-	}
-	return settings.ContextId
+	return cmp.Or(sessCtxId, settings.ContextId)
 }
 
 // subagentObserver coordinates terminal rendering and indentation between the

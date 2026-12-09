@@ -140,6 +140,9 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	}
 
 	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return nil, fmt.Errorf("unknown A2A agent %q; available agents: %s", target, c.summary())
+	}
 	key := strings.TrimRight(trimmed, "/")
 	if idx := slices.IndexFunc(c.agents, func(a *agent) bool {
 		return strings.TrimRight(a.URL, "/") == key

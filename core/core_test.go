@@ -507,9 +507,8 @@ func TestRunModelStepCanceledStreamDiscardsPartial(t *testing.T) {
 		agent:  &Agent{Model: model},
 		events: events,
 	}
-	collector := runner.runModelStep(ctx, []models.Message{&models.UserPrompt{Text: "hi"}})
-	if collector != nil {
-		t.Fatalf("runModelStep returned non-nil collector after cancellation (messages=%+v)", collector.messages)
+	if msgs, _, ok := runner.runModelStep(ctx, []models.Message{&models.UserPrompt{Text: "hi"}}); ok {
+		t.Fatalf("runModelStep returned ok=true after cancellation (messages=%+v)", msgs)
 	}
 }
 
