@@ -153,21 +153,23 @@ func InitA2AServer() (*Settings, error) {
 
 func initWithMode(m mode) (*Settings, error) {
 	p := defaultSettings()
-	if err := p.parse(m, os.Args[0], os.Args[1:], os.LookupEnv); err != nil {
+	fs := p.flagSet(os.Args[0], m)
+	if err := p.parseWith(fs, m, os.Args[1:], os.LookupEnv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			defaults := defaultSettings()
-			fs := defaults.flagSet(os.Args[0], m)
 			fs.SetOutput(os.Stdout)
 			fs.Usage()
 			os.Exit(0)
 		}
-		return nil, err
+		return nil, fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
 	}
 	return &p, nil
 }
 
 func (p *Settings) parse(m mode, progName string, argv []string, lookupEnv func(string) (string, bool)) error {
-	fs := p.flagSet(progName, m)
+	return p.parseWith(p.flagSet(progName, m), m, argv, lookupEnv)
+}
+
+func (p *Settings) parseWith(fs *flag.FlagSet, m mode, argv []string, lookupEnv func(string) (string, bool)) error {
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(argv); err != nil {
 		return fmt.Errorf("error parsing command-line arguments: %w", err)
@@ -185,19 +187,19 @@ func (p *Settings) parse(m mode, progName string, argv []string, lookupEnv func(
 			return
 		}
 		envName := "AG_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
-		if cv, ok := f.Value.(*csvValue); ok && !cv.replace {
-			if value, ok := lookupEnv(envName); ok {
-				*cv.dst = append(parseCSV(value), *cv.dst...)
-			}
+		value, ok := lookupEnv(envName)
+		if !ok {
+			return
+		}
+		if cv, isCSV := f.Value.(*csvValue); isCSV && !cv.replace {
+			*cv.dst = append(parseCSV(value), *cv.dst...)
 			return
 		}
 		if cliSet[f.Value] {
 			return
 		}
-		if value, ok := lookupEnv(envName); ok {
-			if err := f.Value.Set(value); err != nil {
-				envErr = fmt.Errorf("error parsing environment variable %s: %w", envName, err)
-			}
+		if err := f.Value.Set(value); err != nil {
+			envErr = fmt.Errorf("error parsing environment variable %s: %w", envName, err)
 		}
 	})
 	if envErr != nil {

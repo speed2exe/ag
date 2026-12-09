@@ -70,12 +70,39 @@ const (
 // Open opens (or creates) the SQLite database at dbPath, initializes the
 // schema, and returns a ready Store.
 func Open(dbPath string) (_ *Store, retErr error) {
-	dsn, absPath, err := buildDSN(dbPath)
-	if err != nil {
-		return nil, err
+	if dbPath == "" {
+		return nil, errors.New("sqlite database path must not be empty")
+	}
+	if dbPath == ":memory:" {
+		dbPath = "file::memory:"
 	}
 
-	if absPath != "" {
+	var (
+		u       *url.URL
+		absPath string
+		err     error
+	)
+	if strings.HasPrefix(dbPath, "file:") {
+		u, err = url.Parse(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
+		}
+		q := u.Query()
+		if !q.Has("_foreign_keys") {
+			q.Set("_foreign_keys", "on")
+		}
+		if !q.Has("_busy_timeout") {
+			q.Set("_busy_timeout", "5000")
+		}
+		u.RawQuery = q.Encode()
+	} else {
+		absPath, err = filepath.Abs(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+			return nil, fmt.Errorf("failed to create database directory: %w", err)
+		}
 		// Pre-create with 0600 before sql.Open so SQLite inherits restrictive
 		// permissions when creating -wal and -shm sidecar files.
 		f, err := os.OpenFile(absPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -85,9 +112,14 @@ func Open(dbPath string) (_ *Store, retErr error) {
 		if err := errors.Join(f.Chmod(0o600), f.Close()); err != nil {
 			return nil, fmt.Errorf("failed to initialize sqlite database %q: %w", absPath, err)
 		}
+		u = &url.URL{
+			Scheme:   "file",
+			Path:     filepath.ToSlash(absPath),
+			RawQuery: "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL",
+		}
 	}
 
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := sql.Open("sqlite3", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database %q: %w", dbPath, err)
 	}
@@ -99,7 +131,6 @@ func Open(dbPath string) (_ *Store, retErr error) {
 	// SQLite allows one writer at a time; keeping a single pooled connection
 	// prevents intra-process SQLITE_BUSY contention and keeps :memory: DBs alive.
 	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
 
 	if _, err := db.Exec(schemaSQL); err != nil {
 		return nil, fmt.Errorf("failed to initialize sqlite schema: %w", err)
@@ -136,47 +167,6 @@ func (s *Store) withTx(fn func(*sql.Tx) error) error {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 	return nil
-}
-
-func buildDSN(dbPath string) (string, string, error) {
-	if dbPath == "" {
-		return "", "", errors.New("sqlite database path must not be empty")
-	}
-	if dbPath == ":memory:" {
-		dbPath = "file::memory:"
-	}
-	var (
-		u       *url.URL
-		absPath string
-		err     error
-	)
-	if strings.HasPrefix(dbPath, "file:") {
-		u, err = url.Parse(dbPath)
-		if err != nil {
-			return "", "", fmt.Errorf("invalid sqlite DSN %q: %w", dbPath, err)
-		}
-	} else {
-		absPath, err = filepath.Abs(dbPath)
-		if err != nil {
-			return "", "", fmt.Errorf("failed to resolve database path %q: %w", dbPath, err)
-		}
-		if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-			return "", "", fmt.Errorf("failed to create database directory: %w", err)
-		}
-		u = &url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}
-	}
-	q := u.Query()
-	if !q.Has("_foreign_keys") {
-		q.Set("_foreign_keys", "on")
-	}
-	if !q.Has("_busy_timeout") {
-		q.Set("_busy_timeout", "5000")
-	}
-	if absPath != "" && !q.Has("_journal_mode") {
-		q.Set("_journal_mode", "WAL")
-	}
-	u.RawQuery = q.Encode()
-	return u.String(), absPath, nil
 }
 
 // SaveContext atomically persists messages under contextId inside a single
@@ -227,24 +217,23 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	visited := make(map[string]bool)
+	// cache stores nil while visiting id (cycle detection) and a non-nil slice once resolved.
 	cache := make(map[string][]models.Message)
 	var load func(id string, depth int) ([]models.Message, error)
 	load = func(id string, depth int) ([]models.Message, error) {
 		if id == "" {
 			return nil, errEmptyContextID
 		}
-		if visited[id] {
-			return nil, fmt.Errorf("cyclic context reference detected: %q", id)
+		if cached, ok := cache[id]; ok {
+			if cached == nil {
+				return nil, fmt.Errorf("cyclic context reference detected: %q", id)
+			}
+			return cached, nil
 		}
 		if depth > maxContextDepth {
 			return nil, fmt.Errorf("context reference depth exceeds limit (%d)", maxContextDepth)
 		}
-		if cached, ok := cache[id]; ok {
-			return cached, nil
-		}
-		visited[id] = true
-		defer delete(visited, id)
+		cache[id] = nil
 
 		// Materialize all rows and close the cursor before recursing into parent
 		// contexts so we never hold an open *sql.Rows across nested queries.
@@ -261,17 +250,21 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 
 		messages := make([]models.Message, 0, len(rawMsgs))
 		for _, msg := range rawMsgs {
-			chunk := []models.Message{msg}
 			if ctxMsg, ok := msg.(*models.ContextId); ok {
-				var err error
-				if chunk, err = load(ctxMsg.Id, depth+1); err != nil {
+				parent, err := load(ctxMsg.Id, depth+1)
+				if err != nil {
 					return nil, err
 				}
+				if len(messages)+len(parent) > maxLoadedMessages {
+					return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
+				}
+				messages = append(messages, parent...)
+				continue
 			}
-			if len(messages)+len(chunk) > maxLoadedMessages {
+			if len(messages) >= maxLoadedMessages {
 				return nil, fmt.Errorf("context %q exceeds maximum message limit (%d)", id, maxLoadedMessages)
 			}
-			messages = append(messages, chunk...)
+			messages = append(messages, msg)
 		}
 		cache[id] = messages
 		return messages, nil

@@ -59,7 +59,6 @@ char *ag_lua_read_file(FILE *file, size_t max_bytes, size_t *size, int *truncate
 	if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
 		return NULL;
 	}
-	clearerr(file);
 
 	size_t read_len = (size_t)length;
 	if (read_len > max_bytes) {
@@ -180,14 +179,12 @@ const char *ag_lua_run(
 	for (int i = 0; i < AG_STREAM_COUNT; i++) {
 		sess->streams[i] = tmpfile();
 		if (sess->streams[i] == NULL) {
-			lua_pop(sess->state, 1);
 			err = "failed to create Lua IO buffers";
 			goto done;
 		}
 		lua_getfield(sess->state, -1, stream_names[i]);
 		luaL_Stream *stream = luaL_testudata(sess->state, -1, LUA_FILEHANDLE);
 		if (stream == NULL) {
-			lua_pop(sess->state, 2);
 			err = "failed to redirect Lua IO streams";
 			goto done;
 		}
@@ -200,13 +197,10 @@ const char *ag_lua_run(
 		lua_sethook(sess->state, ag_cancel_hook, LUA_MASKCOUNT, AG_LUA_CANCEL_HOOK_COUNT);
 	}
 
-	if (ag_configure_runtime(sess->state) != LUA_OK) {
-		const char *msg = lua_tostring(sess->state, -1);
-		err = msg != NULL ? msg : "failed to configure Lua runtime";
-		goto done;
+	int status = ag_configure_runtime(sess->state);
+	if (status == LUA_OK) {
+		status = luaL_loadbufferx(sess->state, script, script_size, name, "t");
 	}
-
-	int status = luaL_loadbufferx(sess->state, script, script_size, name, "t");
 	if (status == LUA_OK) {
 		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
 	}

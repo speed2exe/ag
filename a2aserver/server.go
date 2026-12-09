@@ -31,19 +31,16 @@ import (
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/internal/a2acompat"
 	"github.com/speed2exe/ag/log"
-	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// HTTP route paths mounted by Server.
 const (
-	PathJSONRPC         = "/jsonrpc"
-	PathLegacyAgentCard = a2acompat.LegacyAgentCardPath
-	PathV0JSONRPC       = "/v0/jsonrpc"
-	PathV1RESTPrefix    = "/v1/"
+	pathJSONRPC      = "/jsonrpc"
+	pathV0JSONRPC    = "/v0/jsonrpc"
+	pathV1RESTPrefix = "/v1/"
 )
 
 const (
@@ -56,8 +53,11 @@ const (
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
 type Server struct {
-	publicCard  *a2a.AgentCard
+	cardName    string
 	httpBaseURL string
+	dataDir     string
+	compatV0    bool
+	authEnabled bool
 
 	httpListener net.Listener
 	httpServer   *http.Server
@@ -141,10 +141,38 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	effectiveCard := cmp.Or(extendedCard, publicCard)
 	executor := newAgentExecutor(agent, contextMap, effectiveCard.DefaultOutputModes)
 
-	reqHandler, err := buildRequestHandler(s, executor, effectiveCard, extendedCard, authCfg, taskStore, pushStore)
+	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(effectiveCard)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
 	}
+	interceptors := []a2asrv.CallInterceptor{a2asrv.NewErrorSanitizer()}
+	if authCfg.enabled() {
+		interceptors = append(interceptors, authCfg)
+	}
+	interceptors = append(interceptors, cardEnforcer, &sendValidationInterceptor{outputModes: executor.outputModes})
+
+	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
+		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,
+	})
+	handlerOpts := []a2asrv.RequestHandlerOption{
+		a2asrv.WithTaskStore(taskStore),
+		a2asrv.WithPushNotifications(pushStore, pushSender),
+		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{store: taskStore}),
+		a2asrv.WithExecutionPanicHandler(recoverPanic),
+		a2asrv.WithCallInterceptors(interceptors...),
+	}
+	if extendedCard != nil {
+		handlerOpts = append(handlerOpts, a2asrv.WithExtendedAgentCard(extendedCard))
+	}
+	if s.A2aServerInactivityTimeout > 0 {
+		handlerOpts = append(handlerOpts, a2asrv.WithAgentInactivityTimeout(s.A2aServerInactivityTimeout))
+	}
+	if s.A2aServerMaxConcurrent > 0 {
+		handlerOpts = append(handlerOpts, a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{
+			MaxExecutions: s.A2aServerMaxConcurrent,
+		}))
+	}
+	reqHandler := a2asrv.NewHandler(executor, handlerOpts...)
 
 	transportOpts := []a2asrv.TransportOption{
 		a2asrv.WithTransportPanicHandler(recoverPanic),
@@ -174,8 +202,11 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 	}
 
 	return &Server{
-		publicCard:   publicCard,
+		cardName:     publicCard.Name,
 		httpBaseURL:  httpBaseURL,
+		dataDir:      s.A2aServerDataDir,
+		compatV0:     s.A2aServerCompatV0,
+		authEnabled:  len(publicCard.SecuritySchemes) > 0,
 		httpListener: httpLn,
 		httpServer:   httpSrv,
 		grpcListener: grpcLn,
@@ -196,57 +227,6 @@ func normalizeListenAddr(listenAddr string) string {
 	return net.JoinHostPort(host, port)
 }
 
-func buildRequestHandler(
-	s *setting.Settings,
-	executor *agentExecutor,
-	effectiveCard *a2a.AgentCard,
-	extendedCard *a2a.AgentCard,
-	authCfg authConfig,
-	taskStore *fileTaskStore,
-	pushStore *filePushConfigStore,
-) (a2asrv.RequestHandler, error) {
-	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(effectiveCard)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
-	}
-
-	interceptors := []a2asrv.CallInterceptor{
-		a2asrv.NewErrorSanitizer(),
-	}
-	if authCfg.enabled() {
-		interceptors = append(interceptors, &authCfg)
-	}
-	interceptors = append(interceptors,
-		cardEnforcer,
-		&sendValidationInterceptor{outputModes: executor.outputModes},
-	)
-
-	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
-		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,
-	})
-
-	handlerOpts := []a2asrv.RequestHandlerOption{
-		a2asrv.WithTaskStore(taskStore),
-		a2asrv.WithPushNotifications(pushStore, pushSender),
-		a2asrv.WithExecutorContextInterceptor(&cappedReferencedTasksLoader{store: taskStore}),
-		a2asrv.WithExecutionPanicHandler(recoverPanic),
-		a2asrv.WithCallInterceptors(interceptors...),
-	}
-	if extendedCard != nil {
-		handlerOpts = append(handlerOpts, a2asrv.WithExtendedAgentCard(extendedCard))
-	}
-	if s.A2aServerInactivityTimeout > 0 {
-		handlerOpts = append(handlerOpts, a2asrv.WithAgentInactivityTimeout(s.A2aServerInactivityTimeout))
-	}
-	if s.A2aServerMaxConcurrent > 0 {
-		handlerOpts = append(handlerOpts, a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{
-			MaxExecutions: s.A2aServerMaxConcurrent,
-		}))
-	}
-
-	return a2asrv.NewHandler(executor, handlerOpts...), nil
-}
-
 func buildHTTPMux(
 	publicCard *a2a.AgentCard,
 	reqHandler a2asrv.RequestHandler,
@@ -264,53 +244,52 @@ func buildHTTPMux(
 	mux.Handle(a2asrv.WellKnownAgentCardPath, cardHandler)
 
 	v1JSONRPC := a2asrv.NewJSONRPCHandler(reqHandler, transportOpts...)
-	v1REST := a2asrv.NewRESTHandler(reqHandler, transportOpts...)
-
-	mux.Handle(PathJSONRPC, v1JSONRPC)
+	mux.Handle(pathJSONRPC, v1JSONRPC)
 	// Also accept JSON-RPC POSTs at root "/" for clients expecting the canonical root URL.
 	mux.Handle("POST /{$}", v1JSONRPC)
 
 	if compatV0 {
-		mux.Handle(PathLegacyAgentCard, cardHandler)
-		mux.Handle(PathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
+		mux.Handle(a2acompat.LegacyAgentCardPath, cardHandler)
+		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
 		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
-		mux.Handle(PathV1RESTPrefix, a2av0.NewRESTHandler(reqHandler, transportOpts...))
+		mux.Handle(pathV1RESTPrefix, a2av0.NewRESTHandler(reqHandler, transportOpts...))
 	}
 
 	// Fallback to v1.0 HTTP+JSON REST routes.
-	mux.Handle("/", v1REST)
+	mux.Handle("/", a2asrv.NewRESTHandler(reqHandler, transportOpts...))
 	return mux
 }
 
-// HTTPAddr returns the bound TCP address of the HTTP listener.
-func (s *Server) HTTPAddr() string {
-	if s.httpListener == nil {
-		return ""
+// LogStartup writes the server startup summary (endpoints, data dir, auth) to logFn.
+func (s *Server) LogStartup(logFn func(string)) {
+	if logFn == nil {
+		return
 	}
-	return s.httpListener.Addr().String()
-}
-
-// HTTPBaseURL returns the public HTTP base URL advertised in the AgentCard.
-func (s *Server) HTTPBaseURL() string {
-	return s.httpBaseURL
-}
-
-// GRPCAddr returns the bound TCP address of the gRPC listener, or "" if disabled.
-func (s *Server) GRPCAddr() string {
-	if s.grpcListener == nil {
-		return ""
+	logf := func(format string, args ...any) {
+		logFn(fmt.Sprintf(format, args...))
 	}
-	return s.grpcListener.Addr().String()
-}
-
-// PublicCard returns a deep copy of the public AgentCard served at
-// /.well-known/agent-card.json.
-func (s *Server) PublicCard() *a2a.AgentCard {
-	cp, err := deepCopyA2A(s.publicCard)
-	if err != nil {
-		return s.publicCard
+	httpAddr := ""
+	if s.httpListener != nil {
+		httpAddr = s.httpListener.Addr().String()
 	}
-	return cp
+	logf("A2A server %q listening on %s\n", s.cardName, httpAddr)
+	logf("  Agent Card: %s%s\n", s.httpBaseURL, a2asrv.WellKnownAgentCardPath)
+	logf("  JSON-RPC:   %s%s\n", s.httpBaseURL, pathJSONRPC)
+	logf("  HTTP+JSON:  %s\n", s.httpBaseURL)
+	if s.compatV0 {
+		logf("  v0.3 Card:  %s%s\n", s.httpBaseURL, a2acompat.LegacyAgentCardPath)
+		logf("  v0.3 RPC:   %s%s\n", s.httpBaseURL, pathV0JSONRPC)
+		logf("  v0.3 REST:  %s%s...\n", s.httpBaseURL, pathV1RESTPrefix)
+	}
+	if s.grpcListener != nil {
+		logf("  gRPC:       %s\n", s.grpcListener.Addr().String())
+	}
+	logf("  Data dir:   %s\n", s.dataDir)
+	authStatus := "disabled"
+	if s.authEnabled {
+		authStatus = "enabled"
+	}
+	logf("  Auth:       %s\n", authStatus)
 }
 
 // Serve runs the HTTP (and optional gRPC) servers until ctx is canceled or a

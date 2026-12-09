@@ -484,8 +484,7 @@ type requestInputInput struct {
 }
 
 type requestInputOutput struct {
-	Requested bool   `json:"requested"`
-	Message   string `json:"message"`
+	Message string `json:"message"`
 }
 
 type inputRequestKey struct{}
@@ -506,15 +505,11 @@ func requestInputTool() *tool.Tool {
 			}
 			req, _ := ctx.Value(inputRequestKey{}).(*atomic.Pointer[requestInputInput])
 			if req == nil {
-				return &requestInputOutput{
-					Requested: false,
-					Message:   "not running inside an A2A task execution",
-				}, nil
+				return nil, errors.New("not running inside an A2A task execution")
 			}
 			req.Store(&requestInputInput{Prompt: prompt, Metadata: in.Metadata})
 			return &requestInputOutput{
-				Requested: true,
-				Message:   "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
+				Message: "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
 			}, nil
 		},
 	)

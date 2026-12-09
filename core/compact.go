@@ -88,8 +88,7 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 // Returns false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	r.mu.Lock()
-	requested := r.compactRequested
-	compactInstructions := strings.Join(r.compactNotes, "\n")
+	requested, notes := r.compactRequested, r.compactNotes
 	r.compactRequested = false
 	r.compactNotes = nil
 	r.mu.Unlock()
@@ -107,7 +106,7 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	if requested {
 		action, verb, prompt = "compact", "compacting", promptCompact
 		startLog = "Compacting conversation messages..."
-		if compactInstructions != "" {
+		if compactInstructions := strings.Join(notes, "\n"); compactInstructions != "" {
 			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + compactInstructions
 		}
 	}
@@ -184,12 +183,12 @@ func (r *turnRunner) summarizeMessagesWithPrompt(
 	}
 	defer func() {
 		status := "Finished"
-		if retErr != nil {
-			if ctx.Err() != nil {
-				status = "Cancelled"
-			} else {
-				status = "Failed"
-			}
+		switch {
+		case retErr == nil:
+		case ctx.Err() != nil:
+			status = "Cancelled"
+		default:
+			status = "Failed"
 		}
 		r.emitBestEffort(ctx, &models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
 	}()

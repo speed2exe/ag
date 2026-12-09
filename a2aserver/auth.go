@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"slices"
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -60,37 +61,31 @@ func (c authConfig) security() (a2a.NamedSecuritySchemes, a2a.SecurityRequiremen
 }
 
 // Before implements a2asrv.CallInterceptor.
-func (c *authConfig) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
-	if callCtx == nil || callCtx.ServiceParams() == nil {
+func (c authConfig) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
+	if callCtx == nil {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}
 	params := callCtx.ServiceParams()
-	var userName string
 	if c.bearerToken != "" {
 		vals, _ := params.Get("authorization")
-		for _, raw := range vals {
-			if scheme, rest, ok := strings.Cut(strings.TrimSpace(raw), " "); ok &&
-				strings.EqualFold(scheme, "Bearer") &&
-				constantTimeEqual(strings.TrimSpace(rest), c.bearerToken) {
-				userName = authUserNameBearer
-				break
-			}
+		if slices.ContainsFunc(vals, func(raw string) bool {
+			scheme, rest, ok := strings.Cut(strings.TrimSpace(raw), " ")
+			return ok && strings.EqualFold(scheme, "Bearer") && constantTimeEqual(strings.TrimSpace(rest), c.bearerToken)
+		}) {
+			callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameBearer, nil)
+			return ctx, nil, nil
 		}
 	}
-	if userName == "" && c.apiKey != "" {
+	if c.apiKey != "" {
 		vals, _ := params.Get(c.apiKeyHeader)
-		for _, raw := range vals {
-			if constantTimeEqual(strings.TrimSpace(raw), c.apiKey) {
-				userName = authUserNameAPIKey
-				break
-			}
+		if slices.ContainsFunc(vals, func(raw string) bool {
+			return constantTimeEqual(strings.TrimSpace(raw), c.apiKey)
+		}) {
+			callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameAPIKey, nil)
+			return ctx, nil, nil
 		}
 	}
-	if userName == "" {
-		return ctx, nil, a2a.ErrUnauthenticated
-	}
-	callCtx.User = a2asrv.NewAuthenticatedUser(userName, nil)
-	return ctx, nil, nil
+	return ctx, nil, a2a.ErrUnauthenticated
 }
 
 func constantTimeEqual(a, b string) bool {

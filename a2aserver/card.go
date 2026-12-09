@@ -142,9 +142,9 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 			ifaces = append(ifaces, &a2a.AgentInterface{URL: grpcTarget, ProtocolBinding: a2a.TransportProtocolGRPC, ProtocolVersion: version})
 		}
 	}
-	appendSet(PathJSONRPC, a2a.Version)
+	appendSet(pathJSONRPC, a2a.Version)
 	if compatV0 {
-		appendSet(PathV0JSONRPC, a2av0.Version)
+		appendSet(pathV0JSONRPC, a2av0.Version)
 	}
 	return ifaces
 }

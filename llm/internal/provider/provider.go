@@ -59,13 +59,7 @@ func ErrorStream(err error) <-chan models.Event {
 
 // JoinInstructions joins non-empty system instruction blocks separated by blank lines.
 func JoinInstructions(instructions []string) string {
-	var nonEmpty []string
-	for _, s := range instructions {
-		if s != "" {
-			nonEmpty = append(nonEmpty, s)
-		}
-	}
-	return strings.Join(nonEmpty, "\n\n")
+	return strings.Join(slices.DeleteFunc(slices.Clone(instructions), func(s string) bool { return s == "" }), "\n\n")
 }
 
 // MapTools unmarshals each tool's JSON Schema into Schema and maps it via build.
@@ -91,18 +85,6 @@ func MapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, sche
 func EmitUsage(emit func(models.Event), u *models.TokenUsage) {
 	if u != nil && !u.IsZero() {
 		emit(u)
-	}
-}
-
-// EmitFnCall emits an OutputFnCall followed by its OutputFnArgs (if non-empty).
-// It is a no-op when callID or name is empty.
-func EmitFnCall(callID, name, args string, emit func(models.Event)) {
-	if callID == "" || name == "" {
-		return
-	}
-	emit(&models.OutputFnCall{CallId: callID, Name: name})
-	if args != "" {
-		emit(&models.OutputFnArgs{Args: args})
 	}
 }
 
@@ -145,24 +127,23 @@ type MessageHandler struct {
 //   - skips empty ToolCalls batches.
 func WalkMessages(providerName string, messages []models.Message, h MessageHandler) {
 	seenCallIds := make(map[string]bool)
-	seenUser := false
+	allowAssistant := !h.RequireLeadingUser
 	emitUser := func(text string) {
 		if text != "" {
-			seenUser = true
+			allowAssistant = true
 			h.User(text)
 		}
 	}
 	emitAssistant := func(text string) {
-		if text != "" && (!h.RequireLeadingUser || seenUser) {
+		if text != "" && allowAssistant {
 			h.Assistant(text)
 		}
 	}
 
 	for _, msg := range messages {
-		if msg == nil {
-			continue
-		}
 		switch m := msg.(type) {
+		case nil, *models.AgentReasoning:
+			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
 		case *models.ContextId:
 			if m != nil {
 				panic(fmt.Sprintf("ContextId must be expanded before calling %s API", providerName))
@@ -175,8 +156,6 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 			if m != nil {
 				emitUser(m.Text)
 			}
-		case *models.AgentReasoning:
-			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
 		case *models.AgentResponse:
 			if m != nil {
 				emitAssistant(m.Text)
@@ -186,7 +165,7 @@ func WalkMessages(providerName string, messages []models.Message, h MessageHandl
 				emitAssistant(m.Err)
 			}
 		case *models.ToolCalls:
-			if m == nil || len(m.Items) == 0 || (h.RequireLeadingUser && !seenUser) {
+			if m == nil || len(m.Items) == 0 || !allowAssistant {
 				continue
 			}
 			items := make([]*models.ToolCall, 0, len(m.Items))

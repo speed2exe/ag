@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // csvValue implements flag.Value for comma-separated string slices.
@@ -54,99 +55,118 @@ func (s *Settings) flagSet(progName string, m mode) *flag.FlagSet {
 		fs.PrintDefaults()
 	}
 
+	bind := func(ptr any, name, usage string) {
+		switch p := ptr.(type) {
+		case *string:
+			fs.StringVar(p, name, *p, usage)
+		case *bool:
+			fs.BoolVar(p, name, *p, usage)
+		case *int:
+			fs.IntVar(p, name, *p, usage)
+		case *time.Duration:
+			fs.DurationVar(p, name, *p, usage)
+		case *[]string:
+			fs.Var(&csvValue{dst: p, replace: len(*p) > 0}, name, usage)
+		case flag.Value:
+			fs.Var(p, name, usage)
+		default:
+			panic(fmt.Sprintf("unsupported flag type %T for --%s", ptr, name))
+		}
+	}
+
 	// Common flags.
-	fs.StringVar(&s.InstructionPath, "instruction-path", s.InstructionPath,
+	bind(&s.InstructionPath, "instruction-path",
 		"Path to a Markdown file whose contents are prepended to the system prompt")
-	fs.StringVar(&s.LogFilePath, "log-path", s.LogFilePath, "Log file path")
-	fs.BoolVar(&s.LoggingEnabled, "logging-enabled", s.LoggingEnabled,
+	bind(&s.LogFilePath, "log-path", "Log file path")
+	bind(&s.LoggingEnabled, "logging-enabled",
 		"Enable logging to file. By default, logging is disabled. If enabled, logs will be written to the path specified by --log-path.")
-	fs.StringVar(&s.DBPath, "db-path", s.DBPath,
+	bind(&s.DBPath, "db-path",
 		"Path to SQLite database file storing conversation contexts and prompt history.")
-	fs.DurationVar(&s.ContextTtl, "context-ttl", s.ContextTtl,
+	bind(&s.ContextTtl, "context-ttl",
 		"Time-to-live for conversation contexts. Contexts older than this duration will be automatically deleted.")
-	fs.Var(&csvValue{dst: &s.SkillPaths}, "skill-paths",
+	bind(&s.SkillPaths, "skill-paths",
 		"comma-separated list of paths to search for skill definitions. Paths can be directories or SKILL.md files. Directories are searched recursively for SKILL.md files.")
-	fs.Var(&csvValue{dst: &s.PreloadSkillPaths}, "preload-skill-paths",
+	bind(&s.PreloadSkillPaths, "preload-skill-paths",
 		"like skill-paths but loaded during agent initialization instead of on demand. Use this for skills that must be available from the start.")
-	fs.Var(&csvValue{dst: &s.McpConfPaths}, "mcp-conf-paths",
+	bind(&s.McpConfPaths, "mcp-conf-paths",
 		"comma-separated list of paths to MCP config files. See: https://gofastmcp.com/integrations/mcp-json-configuration")
-	fs.Var(&csvValue{dst: &s.A2aUrls}, "a2a-urls",
+	bind(&s.A2aUrls, "a2a-urls",
 		"comma-separated list of a2a urls. See: https://a2a-protocol.org/latest/")
-	fs.IntVar(&s.MaxMessagesBeforeUserPrompt, "max-messages-before-user-prompt", s.MaxMessagesBeforeUserPrompt,
+	bind(&s.MaxMessagesBeforeUserPrompt, "max-messages-before-user-prompt",
 		"Maximum number of messages to keep before the last user prompt, older messages will be summarized and replaced with a summary message")
-	fs.IntVar(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt", s.MaxStepsAfterUserPrompt,
+	bind(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt",
 		"Maximum number of agent loop steps after the last user prompt before forcing a progress checkpoint summary (<= 0 disables automatic checkpointing)")
-	fs.Var(&s.LlmProvider, "llm-provider",
+	bind(&s.LlmProvider, "llm-provider",
 		"LLM provider to use, e.g. 'anthropic', 'openai', or 'gemini' (required, or set AG_LLM_PROVIDER)")
-	fs.StringVar(&s.AnthropicBaseUrl, "anthropic-base-url", s.AnthropicBaseUrl, "Anthropic API base URL")
-	fs.StringVar(&s.AnthropicModel, "anthropic-model", s.AnthropicModel, "Anthropic model name, e.g. glm-5")
-	fs.StringVar(&s.OpenAIBaseURL, "openai-base-url", s.OpenAIBaseURL, "OpenAI-compatible API base URL")
-	fs.StringVar(&s.OpenAIApiKey, "openai-api-key", s.OpenAIApiKey, "OpenAI API key")
-	fs.StringVar(&s.OpenAIModel, "openai-model", s.OpenAIModel, "OpenAI model name, e.g. gpt-4o")
-	fs.StringVar(&s.GeminiBaseURL, "gemini-base-url", s.GeminiBaseURL, "Gemini API base URL")
-	fs.StringVar(&s.GeminiApiKey, "gemini-api-key", s.GeminiApiKey, "Gemini API key (falls back to GEMINI_API_KEY / GOOGLE_API_KEY)")
-	fs.StringVar(&s.GeminiModel, "gemini-model", s.GeminiModel, "Gemini model name, e.g. gemini-4-hydrogen")
+	bind(&s.AnthropicBaseUrl, "anthropic-base-url", "Anthropic API base URL")
+	bind(&s.AnthropicModel, "anthropic-model", "Anthropic model name, e.g. glm-5")
+	bind(&s.OpenAIBaseURL, "openai-base-url", "OpenAI-compatible API base URL")
+	bind(&s.OpenAIApiKey, "openai-api-key", "OpenAI API key")
+	bind(&s.OpenAIModel, "openai-model", "OpenAI model name, e.g. gpt-4o")
+	bind(&s.GeminiBaseURL, "gemini-base-url", "Gemini API base URL")
+	bind(&s.GeminiApiKey, "gemini-api-key", "Gemini API key (falls back to GEMINI_API_KEY / GOOGLE_API_KEY)")
+	bind(&s.GeminiModel, "gemini-model", "Gemini model name, e.g. gemini-4-hydrogen")
 
 	switch m {
 	case modeCLI:
-		fs.StringVar(&s.SessionPath, "session-path", s.SessionPath,
+		bind(&s.SessionPath, "session-path",
 			"Path to a JSON file that stores mapping of session keys to context IDs")
-		fs.StringVar(&s.SessionKey, "session-key", s.SessionKey,
+		bind(&s.SessionKey, "session-key",
 			"Specify a session key to use for this run or resume a previous session, session key is mapped to a context ID and would be updated on conversation turn.")
 		fs.Var(fs.Lookup("session-key").Value, "s", "Shorthand for --session-key")
-		fs.StringVar(&s.ContextId, "context-id", s.ContextId,
+		bind(&s.ContextId, "context-id",
 			"Context ID from a previous run, to continue a prior conversation")
 		fs.Var(fs.Lookup("context-id").Value, "c", "Shorthand for --context-id")
-		fs.IntVar(&s.HistoryMaxCount, "history-max-count", s.HistoryMaxCount,
+		bind(&s.HistoryMaxCount, "history-max-count",
 			"Maximum number of historical user input to keep")
-		fs.BoolVar(&s.BellOnDone, "bell-on-done", s.BellOnDone,
+		bind(&s.BellOnDone, "bell-on-done",
 			"Ring the terminal bell when an interactive response finishes")
 
 	case modeA2AServer:
-		fs.StringVar(&s.A2aServerAddr, "a2a-addr", s.A2aServerAddr,
+		bind(&s.A2aServerAddr, "a2a-addr",
 			"HTTP listen address for A2A JSON-RPC, HTTP+JSON REST, and Agent Card endpoints")
-		fs.StringVar(&s.A2aServerGrpcAddr, "a2a-grpc-addr", s.A2aServerGrpcAddr,
+		bind(&s.A2aServerGrpcAddr, "a2a-grpc-addr",
 			"Optional gRPC listen address for A2A gRPC transport (e.g. ':9090'; disabled if empty)")
-		fs.StringVar(&s.A2aServerPublicURL, "a2a-url", s.A2aServerPublicURL,
+		bind(&s.A2aServerPublicURL, "a2a-url",
 			"Public HTTP base URL advertised in the Agent Card (defaults to http://localhost:<port> from --a2a-addr)")
-		fs.StringVar(&s.A2aServerGrpcURL, "a2a-grpc-url", s.A2aServerGrpcURL,
+		bind(&s.A2aServerGrpcURL, "a2a-grpc-url",
 			"Public gRPC endpoint advertised in the Agent Card (defaults to localhost:<port> from --a2a-grpc-addr)")
-		fs.StringVar(&s.A2aServerDataDir, "a2a-data-dir", s.A2aServerDataDir,
+		bind(&s.A2aServerDataDir, "a2a-data-dir",
 			"Directory to persist A2A tasks, push notification configs, context mappings, and uploaded files")
-		fs.StringVar(&s.A2aServerName, "a2a-name", s.A2aServerName, "Agent name advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerDescription, "a2a-description", s.A2aServerDescription,
+		bind(&s.A2aServerName, "a2a-name", "Agent name advertised in the Agent Card")
+		bind(&s.A2aServerDescription, "a2a-description",
 			"Agent description advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerVersion, "a2a-version", s.A2aServerVersion, "Agent version advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerProviderOrg, "a2a-provider-org", s.A2aServerProviderOrg,
+		bind(&s.A2aServerVersion, "a2a-version", "Agent version advertised in the Agent Card")
+		bind(&s.A2aServerProviderOrg, "a2a-provider-org",
 			"Optional organization name for AgentCard.provider.organization")
-		fs.StringVar(&s.A2aServerProviderURL, "a2a-provider-url", s.A2aServerProviderURL,
+		bind(&s.A2aServerProviderURL, "a2a-provider-url",
 			"Optional URL for AgentCard.provider.url")
-		fs.StringVar(&s.A2aServerIconURL, "a2a-icon-url", s.A2aServerIconURL, "Optional icon URL advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerDocURL, "a2a-doc-url", s.A2aServerDocURL,
+		bind(&s.A2aServerIconURL, "a2a-icon-url", "Optional icon URL advertised in the Agent Card")
+		bind(&s.A2aServerDocURL, "a2a-doc-url",
 			"Optional documentation URL advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerCardPath, "a2a-card-path", s.A2aServerCardPath,
+		bind(&s.A2aServerCardPath, "a2a-card-path",
 			"Optional path to a JSON Agent Card file to customize/override the public Agent Card")
-		fs.StringVar(&s.A2aServerExtendedCardPath, "a2a-extended-card-path", s.A2aServerExtendedCardPath,
+		bind(&s.A2aServerExtendedCardPath, "a2a-extended-card-path",
 			"Optional path to a JSON Agent Card file for the extended authenticated Agent Card")
-		fs.Var(&csvValue{dst: &s.A2aServerInputModes, replace: true}, "a2a-input-modes",
+		bind(&s.A2aServerInputModes, "a2a-input-modes",
 			"Comma-separated list of supported input MIME types declared in the Agent Card")
-		fs.Var(&csvValue{dst: &s.A2aServerOutputModes, replace: true}, "a2a-output-modes",
+		bind(&s.A2aServerOutputModes, "a2a-output-modes",
 			"Comma-separated list of supported output MIME types declared in the Agent Card")
-		fs.StringVar(&s.A2aServerBearerToken, "a2a-bearer-token", s.A2aServerBearerToken,
+		bind(&s.A2aServerBearerToken, "a2a-bearer-token",
 			"Optional Bearer token required to authenticate A2A requests (Authorization: Bearer <token>)")
-		fs.StringVar(&s.A2aServerApiKey, "a2a-api-key", s.A2aServerApiKey,
+		bind(&s.A2aServerApiKey, "a2a-api-key",
 			"Optional API key required to authenticate A2A requests")
-		fs.StringVar(&s.A2aServerApiKeyHeader, "a2a-api-key-header", s.A2aServerApiKeyHeader,
+		bind(&s.A2aServerApiKeyHeader, "a2a-api-key-header",
 			"HTTP header / gRPC metadata name for API key authentication")
-		fs.BoolVar(&s.A2aServerCompatV0, "a2a-compat-v0", s.A2aServerCompatV0,
+		bind(&s.A2aServerCompatV0, "a2a-compat-v0",
 			"Enable A2A v0.3 compatibility endpoints (/.well-known/agent.json, /v0/jsonrpc, /v1/*, v0 gRPC)")
-		fs.BoolVar(&s.A2aServerAllowPrivatePush, "a2a-allow-private-push", s.A2aServerAllowPrivatePush,
+		bind(&s.A2aServerAllowPrivatePush, "a2a-allow-private-push",
 			"Allow push notification webhooks targeting loopback/private networks (disabled by default for SSRF protection)")
-		fs.DurationVar(&s.A2aServerKeepAlive, "a2a-keep-alive", s.A2aServerKeepAlive,
+		bind(&s.A2aServerKeepAlive, "a2a-keep-alive",
 			"SSE keep-alive interval for streaming responses (0 disables keep-alive)")
-		fs.DurationVar(&s.A2aServerInactivityTimeout, "a2a-inactivity-timeout", s.A2aServerInactivityTimeout,
+		bind(&s.A2aServerInactivityTimeout, "a2a-inactivity-timeout",
 			"Optional inactivity timeout for agent task execution (0 disables timeout)")
-		fs.IntVar(&s.A2aServerMaxConcurrent, "a2a-max-concurrent-tasks", s.A2aServerMaxConcurrent,
+		bind(&s.A2aServerMaxConcurrent, "a2a-max-concurrent-tasks",
 			"Maximum number of concurrent task executions (0 means unlimited)")
 	}
 

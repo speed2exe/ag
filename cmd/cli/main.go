@@ -8,13 +8,19 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/speed2exe/ag/app"
+	"github.com/speed2exe/ag/internal/fileutil"
 	"github.com/speed2exe/ag/log"
+	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/readline"
+	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
 	"golang.org/x/term"
 )
@@ -32,10 +38,10 @@ func main() {
 func mainErr(ctx context.Context, p *printer.Printer) error {
 	settings, err := setting.Init()
 	if err != nil {
-		return fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
+		return err
 	}
 
-	rt, err := app.Init(ctx, settings, app.Options{Log: p.Log})
+	rt, err := app.Init(ctx, settings, p.Log)
 	if err != nil {
 		return err
 	}
@@ -52,7 +58,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 
 		eventStream, getCtxId := agent.Run(turnCtx, ctxId, userPrompt)
 		for ev := range eventStream {
-			subObs.printEvent(subObs.stack[0], ev)
+			subObs.printRoot(ev)
 		}
 		nextCtxId := getCtxId()
 		subObs.finishRoot(nextCtxId)
@@ -128,4 +134,104 @@ func getUserPrompt(ctx context.Context) (string, bool) {
 		sb.WriteString(line)
 		return sb.String(), true
 	}
+}
+
+func resolveInitialContextId(settings *setting.Settings) string {
+	if settings.SessionKey == "" {
+		return settings.ContextId
+	}
+	sessions, err := fileutil.LoadStringMap(settings.SessionPath)
+	if err != nil {
+		log.Warnf("failed to load session file %s: %v", settings.SessionPath, err)
+		return settings.ContextId
+	}
+	if sessCtxId, exists := sessions[settings.SessionKey]; exists {
+		return sessCtxId
+	}
+	if len(sessions) > 0 {
+		log.Warnf("session key %s not found in session file %s", settings.SessionKey, settings.SessionPath)
+	}
+	return settings.ContextId
+}
+
+func saveSession(path, key, ctxId string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("session file path must not be empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create directory: %w", err)
+	}
+	unlock, err := lockSessionFile(path)
+	if err != nil {
+		return fmt.Errorf("lock session file: %w", err)
+	}
+	defer unlock()
+
+	sessions, err := fileutil.LoadStringMap(path)
+	if err != nil {
+		return fmt.Errorf("load existing sessions: %w", err)
+	}
+	sessions[key] = ctxId
+	return fileutil.SaveStringMap(path, sessions)
+}
+
+// subagentObserver coordinates terminal rendering and indentation between the
+// root agent (stack[0]) and any nested subagents running during a turn.
+type subagentObserver struct {
+	p     *printer.Printer
+	mu    sync.Mutex
+	stack []*render.EventPrinter
+}
+
+func newSubagentObserver(p *printer.Printer) *subagentObserver {
+	return &subagentObserver{
+		p:     p,
+		stack: []*render.EventPrinter{render.NewEventPrinter(p)},
+	}
+}
+
+func (o *subagentObserver) printRoot(ev models.Event) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.stack[0].Print(ev)
+}
+
+func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
+	ep.FinishCurrentOutput()
+	if ctxID != "" {
+		o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
+	}
+}
+
+func (o *subagentObserver) finishRoot(ctxID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.finishLocked(o.stack[0], ctxID)
+}
+
+func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
+	o.mu.Lock()
+	o.stack[len(o.stack)-1].FinishCurrentOutput()
+	o.p.Indent()
+	ep := render.NewEventPrinter(o.p)
+	o.stack = append(o.stack, ep)
+	o.mu.Unlock()
+
+	onEvent := func(ev models.Event) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		ep.Print(ev)
+	}
+	onDone := func(ctxID string) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		idx := slices.Index(o.stack[1:], ep)
+		if idx < 0 {
+			return
+		}
+		o.stack = slices.Delete(o.stack, idx+1, idx+2)
+		o.finishLocked(ep, ctxID)
+		o.p.UnIndent()
+	}
+	return onEvent, onDone
 }

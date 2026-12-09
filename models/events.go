@@ -71,7 +71,7 @@ func (u *TokenUsage) Add(other TokenUsage) {
 type LogKind int
 
 const (
-	LogInfo LogKind = iota
+	_ LogKind = iota
 	LogWarn
 	LogSummaryStart
 	LogSummaryEnd

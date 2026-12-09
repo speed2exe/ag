@@ -26,13 +26,6 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
-// Options configures Runtime initialization.
-type Options struct {
-	// Log receives human-readable startup messages (loaded skills, MCP/A2A servers, etc.).
-	// If nil, startup messages are discarded.
-	Log func(string)
-}
-
 // AgentOptions customizes a core.Agent constructed from a Runtime.
 type AgentOptions struct {
 	// ExtraTools are registered alongside built-in, MCP, and A2A tools.
@@ -67,17 +60,28 @@ type Runtime struct {
 }
 
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
-// MCP clients, and system instructions, returning a ready Runtime.
-func Init(ctx context.Context, settings *setting.Settings, opts Options) (rt *Runtime, retErr error) {
+// MCP clients, and system instructions, returning a ready Runtime. If logFn is
+// non-nil, human-readable startup messages are sent to it (serialized across
+// concurrent init goroutines).
+func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (rt *Runtime, retErr error) {
 	if settings == nil {
 		return nil, errors.New("settings cannot be nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if logFn != nil {
+		var logMu sync.Mutex
+		raw := logFn
+		logFn = func(msg string) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			raw(msg)
+		}
+	}
 	rt = &Runtime{
 		Settings: settings,
-		logFn:    synchronizedLogger(opts.Log),
+		logFn:    logFn,
 	}
 	defer func() {
 		if retErr != nil {
@@ -126,18 +130,6 @@ func Init(ctx context.Context, settings *setting.Settings, opts Options) (rt *Ru
 	rt.Instructions = rt.buildInstructions()
 
 	return rt, nil
-}
-
-func synchronizedLogger(fn func(string)) func(string) {
-	if fn == nil {
-		return nil
-	}
-	var mu sync.Mutex
-	return func(msg string) {
-		mu.Lock()
-		defer mu.Unlock()
-		fn(msg)
-	}
 }
 
 // NewAgent builds a core.Agent wired with built-in, MCP, A2A, and any extra

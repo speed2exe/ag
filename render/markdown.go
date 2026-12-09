@@ -38,16 +38,10 @@ func renderText(termWidth int, s string) (string, error) {
 }
 
 func fencedCodeBlock(lang, body string) string {
-	maxRun, run := 0, 0
-	for i := range len(body) {
-		if body[i] == '`' {
-			run++
-			maxRun = max(maxRun, run)
-		} else {
-			run = 0
-		}
+	fence := "```"
+	for strings.Contains(body, fence) {
+		fence += "`"
 	}
-	fence := strings.Repeat("`", max(3, maxRun+1))
 	return fence + lang + "\n" + body + "\n" + fence
 }
 

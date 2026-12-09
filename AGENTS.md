@@ -41,9 +41,9 @@ go build ./... && go vet ./... && go test -race ./...
 
 ## Repository Layout
 
-- `cmd/cli/` — Interactive/piped CLI entrypoint and REPL loop (`main.go`),
-  session persistence (`session.go`, `session_lock*.go`), and subagent render
-  coordination (`subagent.go`).
+- `cmd/cli/` — Interactive/piped CLI entrypoint, REPL loop, session persistence,
+  and subagent render coordination (`main.go`), plus session file locking
+  (`session_lock*.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
 - `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
@@ -67,24 +67,23 @@ go build ./... && go vet ./... && go test -race ./...
   - `llm/anthropic/` — Anthropic Messages API
   - `llm/openai/` — OpenAI Responses API
   - `llm/gemini/` — Gemini Interactions API
-- `render/` — Streaming ANSI terminal renderer and line-wrap/cursor rewriting
-  (`event_printer.go`, `EventPrinter`), tool-call formatting (`tool_format.go`),
-  ANSI sanitization (`sanitize.go`), and Markdown/JSON/YAML/code formatting
-  (`markdown.go`).
+- `render/` — Streaming ANSI terminal renderer, line-wrap/cursor rewriting, and
+  tool-call formatting (`event_printer.go`, `EventPrinter`), ANSI sanitization
+  (`sanitize.go`), and Markdown/JSON/YAML/code formatting (`markdown.go`).
 - `models/` — Sealed `Event` (`events.go`), `Message` (`messages.go`), and
   built-in tool names & input/output structs (`tools.go`).
-- `tool/` — `Tool` definition (`tool.go`), `NewJSONTool` & `SortedListFromMap`
-  (`json.go`), and implementations:
+- `tool/` — `Tool` definition, `NewJSONTool`, and `SortedListFromMap`
+  (`tool.go`), and implementations:
   - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (C Lua bridge in
     `lua_bridge.h`/`lua_bridge.c`, runner and value decoder in `lua.go`),
     `compact` (wired via `CompactRequester` callback; does not import `core`)
-  - `tool/mcp/` — MCP server config loader and transport/session client
-    (`client.go`), and tool adapters (`tools.go`) for `stdio`, `http`, `sse`
+  - `tool/mcp/` — MCP server config loader, transport/session client, and tool
+    adapters (`client.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery (`client.go`), HTTP/gRPC transports &
     SSRF filtering (`transport.go`), and `a2a_`-prefixed tools + message/part
     conversion (`tools.go`)
-  - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader (`loader.go`),
-    typed metadata accessor, and instruction builder (`skill.go`)
+  - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader, typed metadata
+    accessor, and instruction builder (`skill.go`)
 - `internal/` — Internal helpers shared across packages:
   - `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
     card path constant used by `tool/a2a` and `a2aserver`

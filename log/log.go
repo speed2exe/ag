@@ -24,27 +24,26 @@ func Init(path string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if path == "" {
-		logger = nil
-		if logFile == nil {
-			return nil
+	var (
+		f *os.File
+		l *stdlog.Logger
+	)
+	if path != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return fmt.Errorf("failed to create log directory: %w", err)
 		}
-		err := logFile.Close()
-		logFile = nil
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("failed to create log directory: %w", err)
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to open log file: %w", err)
+		var err error
+		if f, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err != nil {
+			return fmt.Errorf("failed to open log file: %w", err)
+		}
+		l = stdlog.New(f, "", stdlog.LstdFlags)
 	}
 	oldFile := logFile
-	logFile = f
-	logger = stdlog.New(f, "", stdlog.LstdFlags)
+	logFile, logger = f, l
 	if oldFile != nil {
-		_ = oldFile.Close()
+		if err := oldFile.Close(); err != nil && path == "" {
+			return err
+		}
 	}
 	return nil
 }

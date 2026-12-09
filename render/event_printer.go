@@ -1,10 +1,12 @@
 package render
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/speed2exe/ag/log"
@@ -100,7 +102,7 @@ func badge(bgColor string) string {
 }
 
 func (ep *EventPrinter) appendRewrite(s string) {
-	if ep.rewriteOverflow {
+	if !ep.printer.IsTTY() || ep.rewriteOverflow {
 		return
 	}
 	if ep.rewriteBuf.Len()+len(s) <= maxRewriteBufBytes {
@@ -112,10 +114,10 @@ func (ep *EventPrinter) appendRewrite(s string) {
 }
 
 func (ep *EventPrinter) takeRewrite() (string, bool) {
-	text, overflow := ep.rewriteBuf.String(), ep.rewriteOverflow
+	text, ok := ep.rewriteBuf.String(), ep.printer.IsTTY() && !ep.rewriteOverflow
 	ep.rewriteBuf.Reset()
 	ep.rewriteOverflow = false
-	return text, overflow
+	return text, ok
 }
 
 func (ep *EventPrinter) enterOutput(next outputKind) bool {
@@ -143,9 +145,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 			ep.printer.Print(badge(printer.BgWhite))
 		}
 		safe := sanitizeTerminal(e.Text)
-		if ep.printer.IsTTY() {
-			ep.appendRewrite(safe)
-		}
+		ep.appendRewrite(safe)
 		ep.printer.Print(safe)
 	case *models.OutputReasoning:
 		if ep.enterOutput(outputReasoning) {
@@ -160,7 +160,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 		if ep.enterOutput(outputFnArgs) {
 			ep.printer.Print(printer.ColorCyan)
 		}
-		if ep.printer.IsTTY() && (ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName) {
+		if ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName {
 			ep.appendRewrite(e.Args)
 		}
 		ep.printer.Print(sanitizeTerminal(e.Args))
@@ -218,8 +218,7 @@ func (ep *EventPrinter) finishOutput(prev, next outputKind) {
 			ep.printer.Print(printer.Reset, "\n")
 		}
 	case outputText:
-		text, overflow := ep.takeRewrite()
-		if ep.printer.IsTTY() && !overflow && ep.rewriteTTY(
+		if text, ok := ep.takeRewrite(); ok && ep.rewriteTTY(
 			text, 0,
 			func(w int) (string, error) { return renderText(w, text) },
 			"markdown", badge(printer.BgWhite),
@@ -292,4 +291,92 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 		}
 	}
 	return lines
+}
+
+func unmarshalJSON[T any](raw, label string) (T, bool) {
+	var v T
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		log.Errorf("invalid %s JSON: %v", label, err)
+		return v, false
+	}
+	return v, true
+}
+
+func formatCommandOutput(exitCode int, stderr, stdout string, result any) string {
+	var sb strings.Builder
+	if exitCode != 0 {
+		fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, exitCode, printer.Reset)
+	}
+	if stderr != "" {
+		fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(stderr), printer.Reset)
+	}
+	sb.WriteString(sanitizeTerminal(stdout))
+	if result != nil {
+		if stdout != "" {
+			sb.WriteByte('\n')
+		}
+		if encoded, err := json.Marshal(result, json.Deterministic(true)); err != nil {
+			log.Errorf("failed to marshal Lua result: %v", err)
+		} else {
+			sb.WriteString(sanitizeTerminal(string(encoded)))
+		}
+	}
+	return sb.String()
+}
+
+func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
+	formatted, ok := "", false
+	switch toolCall.Name {
+	case models.LuaToolName:
+		if out, parsed := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); parsed {
+			formatted, ok = formatCommandOutput(0, out.Stderr, out.Stdout, out.Result), true
+		}
+	case models.BashToolName:
+		if out, parsed := unmarshalJSON[models.BashOutput](toolCall.Result, "bash_command output"); parsed {
+			formatted, ok = formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil), true
+		}
+	case models.AgentToolName:
+		if out, parsed := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); parsed {
+			// Subagent output was already streamed interactively via SubagentObserver;
+			// only roll its token usage into the parent total.
+			ep.totalTokens.Add(out.Tokens)
+			return
+		}
+	}
+	if !ok {
+		formatted = sanitizeTerminal(toolCall.Result)
+	}
+	ep.printer.Print(printer.ColorGreen, "< ", printer.Reset, strings.TrimRightFunc(formatted, unicode.IsSpace), "\n")
+}
+
+func (ep *EventPrinter) finishFnArgs() {
+	rawArgs, ok := ep.takeRewrite()
+	toolName := ep.toolCallName
+	ep.toolCallName = ""
+
+	if ok {
+		var code, header string
+		switch toolName {
+		case models.BashToolName:
+			if input, parsed := unmarshalJSON[models.BashInput](rawArgs, "bash_command input"); parsed {
+				code, header = input.Command, printer.ColorBlue+"$ "+printer.Reset
+			}
+		case models.LuaToolName:
+			if input, parsed := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); parsed {
+				code, header = input.Script, printer.ColorPurple+"$ "+sanitizeTerminal(input.Name)+printer.Reset+"\n"
+			}
+		}
+		if header != "" && ep.rewriteTTY(
+			sanitizeTerminal(rawArgs),
+			len(toolName),
+			func(w int) (string, error) {
+				return renderMarkdown(w, fencedCodeBlock(toolName, sanitizeTerminal(code)), true)
+			},
+			toolName+" code block",
+			header,
+		) {
+			return
+		}
+	}
+	ep.printer.Print(printer.Reset, "\n")
 }

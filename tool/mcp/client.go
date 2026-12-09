@@ -3,7 +3,9 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -100,20 +102,17 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	}
 	wg.Wait()
 
-	var (
-		sessions []*mcp.ClientSession
-		allTools []*tool.Tool
-	)
+	c := &Clients{}
 	for _, r := range results {
 		for _, msg := range r.logs {
 			log(msg)
 		}
 		if r.session != nil {
-			sessions = append(sessions, r.session)
+			c.sessions = append(c.sessions, r.session)
 		}
-		allTools = append(allTools, r.tools...)
+		c.tools = append(c.tools, r.tools...)
 	}
-	return &Clients{sessions: sessions, tools: allTools}
+	return c
 }
 
 func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfig {
@@ -177,7 +176,7 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 	}
 }
 
-func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverConfig) (*mcp.ClientSession, []*tool.Tool, error) {
+func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {
 	transport, err := buildTransport(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -187,14 +186,12 @@ func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverCo
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to connect: %w", err)
 	}
-	keepSession := false
 	defer func() {
-		if !keepSession {
+		if retSession == nil {
 			_ = session.Close()
 		}
 	}()
 
-	var tools []*tool.Tool
 	for mt, err := range session.Tools(ctx, nil) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to list tools: %w", err)
@@ -211,7 +208,6 @@ func connectServer(ctx context.Context, logf func(string, ...any), cfg *serverCo
 	if len(tools) == 0 {
 		return nil, nil, nil
 	}
-	keepSession = true
 	return session, tools, nil
 }
 
@@ -227,4 +223,67 @@ func (headers headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 		}
 	}
 	return http.DefaultTransport.RoundTrip(req)
+}
+
+func convertGoSDKTool(session *mcp.ClientSession, serverName string, mt *mcp.Tool) (*tool.Tool, error) {
+	schema := []byte(`{"type":"object"}`)
+	if mt.InputSchema != nil {
+		var err error
+		schema, err = json.Marshal(mt.InputSchema, json.Deterministic(true))
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal input schema: %w", err)
+		}
+		if jsontext.Value(schema).Kind() != '{' {
+			return nil, fmt.Errorf("input schema must be a JSON object, got %s", schema)
+		}
+	}
+	return &tool.Tool{
+		Name:        serverName + "_" + mt.Name,
+		Description: mt.Description,
+		InputSchema: schema,
+		Call: func(ctx context.Context, args []byte) ([]byte, error) {
+			var arguments map[string]any
+			if len(bytes.TrimSpace(args)) > 0 {
+				if err := json.Unmarshal(args, &arguments); err != nil {
+					return nil, fmt.Errorf("failed to unmarshal tool arguments: %w", err)
+				}
+			}
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      mt.Name,
+				Arguments: arguments,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("MCP tool call failed: %w", err)
+			}
+			text := formatCallToolResult(result)
+			if result.IsError {
+				return nil, fmt.Errorf("MCP tool returned error: %s", text)
+			}
+			return []byte(text), nil
+		},
+	}, nil
+}
+
+func formatCallToolResult(result *mcp.CallToolResult) string {
+	var parts []string
+	for _, c := range result.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			if tc.Text != "" {
+				parts = append(parts, tc.Text)
+			}
+			continue
+		}
+		if bs, err := json.Marshal(c, json.Deterministic(true)); err == nil {
+			parts = append(parts, string(bs))
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	if result.StructuredContent != nil {
+		if bs, err := json.Marshal(result.StructuredContent, json.Deterministic(true)); err == nil {
+			return string(bs)
+		}
+	}
+	return ""
 }

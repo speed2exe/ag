@@ -440,7 +440,7 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 			checks.priorAllowed = IsTurnContextAllowed(ctx, "prior-1")
 			checks.subPrevAllowed = IsTurnContextAllowed(ctx, "sub-from-prev-turn")
 			checks.unrelatedAllowed = IsTurnContextAllowed(ctx, "unrelated")
-			allowTurnContext(ctx, "minted-this-turn")
+			turnFromContext(ctx).allowContext("minted-this-turn")
 			checks.mintedAllowed = IsTurnContextAllowed(ctx, "minted-this-turn")
 			return []byte("ok"), nil
 		},

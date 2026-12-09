@@ -80,7 +80,10 @@ func (s *streamState) totalUsage() *models.TokenUsage {
 }
 
 func (s *streamState) emitFnCall(c *pendingFnCall) {
-	provider.EmitFnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs), s.emit)
+	s.emit(&models.OutputFnCall{CallId: c.callID, Name: c.name})
+	if args := cmp.Or(c.deltaArgs.String(), c.startArgs); args != "" {
+		s.emit(&models.OutputFnArgs{Args: args})
+	}
 }
 
 func (s *streamState) fnCallIndex(index int) int {
@@ -198,41 +201,31 @@ func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent)
 	if ev == nil {
 		return nil
 	}
-	switch ev.Data.Type {
-	case interactions.InteractionSSEEventTypeInteractionCreated,
-		interactions.InteractionSSEEventTypeStepStart,
-		interactions.InteractionSSEEventTypeStepDelta,
-		interactions.InteractionSSEEventTypeStepStop:
-		if s.hopEnded {
-			s.committedUsage.Add(s.hopUsage)
-			s.hopUsage = models.TokenUsage{}
-			s.hopEnded = false
-		}
+	d := ev.Data
+	if s.hopEnded && (d.InteractionCreatedEvent != nil || d.StepStart != nil || d.StepDelta != nil || d.StepStop != nil) {
+		s.committedUsage.Add(s.hopUsage)
+		s.hopUsage = models.TokenUsage{}
+		s.hopEnded = false
 	}
-	switch ev.Data.Type {
-	case interactions.InteractionSSEEventTypeStepStart:
-		return s.handleStepStart(ev.GetDataStepStart())
-	case interactions.InteractionSSEEventTypeStepDelta:
-		s.handleStepDelta(ev.GetDataStepDelta())
-	case interactions.InteractionSSEEventTypeStepStop:
-		if stop := ev.GetDataStepStop(); stop != nil {
-			if i := s.fnCallIndex(stop.Index); i >= 0 {
-				call := s.fnCalls[i]
-				s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
-				s.emitFnCall(call)
-			}
+	switch {
+	case d.StepStart != nil:
+		return s.handleStepStart(d.StepStart)
+	case d.StepDelta != nil:
+		s.handleStepDelta(d.StepDelta)
+	case d.StepStop != nil:
+		if i := s.fnCallIndex(d.StepStop.Index); i >= 0 {
+			call := s.fnCalls[i]
+			s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
+			s.emitFnCall(call)
 		}
-	case interactions.InteractionSSEEventTypeInteractionCompleted:
-		if completed := ev.GetDataInteractionCompleted(); completed != nil {
-			interaction := completed.GetInteraction()
-			return s.handleInteractionStatus(interaction.Status, interaction.Usage, true)
-		}
-	case interactions.InteractionSSEEventTypeInteractionStatusUpdate:
-		if upd := ev.GetDataInteractionStatusUpdate(); upd != nil {
-			return s.handleInteractionStatus(interactions.InteractionSseEventInteractionStatus(upd.Status), upd.Usage, false)
-		}
-	case interactions.InteractionSSEEventTypeError:
-		errObj := ev.GetDataError().GetError()
+	case d.InteractionCompletedEvent != nil:
+		interaction := d.InteractionCompletedEvent.Interaction
+		return s.handleInteractionStatus(interaction.Status, interaction.Usage, true)
+	case d.InteractionStatusUpdate != nil:
+		upd := d.InteractionStatusUpdate
+		return s.handleInteractionStatus(interactions.InteractionSseEventInteractionStatus(upd.Status), upd.Usage, false)
+	case d.ErrorEvent != nil:
+		errObj := d.ErrorEvent.Error
 		msg := cmp.Or(deref(errObj.GetMessage()), deref(errObj.GetCode()), "unknown error")
 		return fmt.Errorf("interaction error: %s", msg)
 	}
@@ -240,71 +233,64 @@ func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent)
 }
 
 func (s *streamState) handleStepStart(start *interactions.StepStart) error {
-	if start == nil {
-		return nil
-	}
-	if thought := start.GetStepThought(); thought != nil {
+	switch {
+	case start.Step.ThoughtStep != nil:
+		thought := start.Step.ThoughtStep
 		s.flushAllFnCalls()
-		s.addThoughtSignature(thought.GetSignature())
-		for _, item := range thought.GetSummary() {
+		s.addThoughtSignature(thought.Signature)
+		for _, item := range thought.Summary {
 			if item.TextContent != nil && item.TextContent.Text != "" {
 				s.emit(&models.OutputReasoning{Reasoning: item.TextContent.Text})
 			}
 		}
-		return nil
-	}
-	if mo := start.GetStepModelOutput(); mo != nil {
+	case start.Step.ModelOutputStep != nil:
 		s.flushAllFnCalls()
-		for _, item := range mo.GetContent() {
+		for _, item := range start.Step.ModelOutputStep.Content {
 			if item.TextContent != nil && item.TextContent.Text != "" {
 				s.emit(&models.OutputText{Text: item.TextContent.Text})
 			}
 		}
-		return nil
-	}
-	if s.fnCallIndex(start.Index) >= 0 {
-		s.flushAllFnCalls()
-	}
-	fc := start.GetStepFunctionCall()
-	if fc == nil || fc.ID == "" || fc.Name == "" {
-		return nil
-	}
-	s.thoughts.Put(fc.ID, s.pendingThoughts)
-	s.pendingThoughts = nil
-	var startArgs string
-	if len(fc.Arguments) > 0 {
-		bs, err := json.Marshal(fc.Arguments, json.Deterministic(true))
-		if err != nil {
-			return fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
+	default:
+		if s.fnCallIndex(start.Index) >= 0 {
+			s.flushAllFnCalls()
 		}
-		startArgs = string(bs)
+		fc := start.Step.FunctionCallStep
+		if fc == nil || fc.ID == "" || fc.Name == "" {
+			return nil
+		}
+		s.thoughts.Put(fc.ID, s.pendingThoughts)
+		s.pendingThoughts = nil
+		var startArgs string
+		if len(fc.Arguments) > 0 {
+			bs, err := json.Marshal(fc.Arguments, json.Deterministic(true))
+			if err != nil {
+				return fmt.Errorf("failed to marshal tool arguments for %s: %w", fc.Name, err)
+			}
+			startArgs = string(bs)
+		}
+		s.fnCalls = append(s.fnCalls, &pendingFnCall{
+			index:     start.Index,
+			callID:    fc.ID,
+			name:      fc.Name,
+			startArgs: startArgs,
+		})
 	}
-	s.fnCalls = append(s.fnCalls, &pendingFnCall{
-		index:     start.Index,
-		callID:    fc.ID,
-		name:      fc.Name,
-		startArgs: startArgs,
-	})
 	return nil
 }
 
 func (s *streamState) handleStepDelta(delta *interactions.StepDelta) {
-	if delta == nil {
-		return
-	}
-	switch delta.Delta.Type {
-	case interactions.StepDeltaDataTypeText:
-		if td := delta.GetDeltaText(); td != nil && td.Text != "" {
-			s.emit(&models.OutputText{Text: td.Text})
-		}
-	case interactions.StepDeltaDataTypeThoughtSummary:
-		if thought := delta.GetDeltaThoughtSummary().GetContentText(); thought != nil && thought.Text != "" {
+	d := delta.Delta
+	switch {
+	case d.TextDelta != nil && d.TextDelta.Text != "":
+		s.emit(&models.OutputText{Text: d.TextDelta.Text})
+	case d.ThoughtSummaryDelta != nil:
+		if thought := d.ThoughtSummaryDelta.GetContentText(); thought != nil && thought.Text != "" {
 			s.emit(&models.OutputReasoning{Reasoning: thought.Text})
 		}
-	case interactions.StepDeltaDataTypeThoughtSignature:
-		s.addThoughtSignature(delta.GetDeltaThoughtSignature().GetSignature())
-	case interactions.StepDeltaDataTypeArgumentsDelta:
-		if args := deref(delta.GetDeltaArgumentsDelta().GetArguments()); args != "" {
+	case d.ThoughtSignatureDelta != nil:
+		s.addThoughtSignature(d.ThoughtSignatureDelta.Signature)
+	case d.ArgumentsDelta != nil:
+		if args := deref(d.ArgumentsDelta.Arguments); args != "" {
 			if i := s.fnCallIndex(delta.Index); i >= 0 {
 				s.fnCalls[i].deltaArgs.WriteString(args)
 			}

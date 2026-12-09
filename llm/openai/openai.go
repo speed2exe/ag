@@ -54,7 +54,10 @@ func (c *pendingFnCall) emit(emit func(models.Event)) {
 		return
 	}
 	c.emitted = true
-	provider.EmitFnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.addedArgs), emit)
+	emit(&models.OutputFnCall{CallId: c.callID, Name: c.name})
+	if args := cmp.Or(c.deltaArgs.String(), c.addedArgs); args != "" {
+		emit(&models.OutputFnArgs{Args: args})
+	}
 }
 
 // streamState tracks streaming refusal text, completion state, usage, and

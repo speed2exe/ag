@@ -55,14 +55,12 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 	var sess C.ag_lua_session
 	defer C.ag_lua_close(&sess)
 
-	if errMsg := C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelPtr); errMsg != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("failed to execute Lua script: %s", C.GoString(errMsg))
-	}
+	errMsg := C.ag_lua_run(&sess, name, (*C.char)(script), C.size_t(len(input.Script)), cancelPtr)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if errMsg != nil {
+		return nil, fmt.Errorf("failed to execute Lua script: %s", C.GoString(errMsg))
 	}
 
 	result, err := captureLuaResult(ctx, sess.state)

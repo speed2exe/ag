@@ -273,69 +273,60 @@ func hasLeadingThought(blocks []anthropic.ContentBlockParamUnion) bool {
 	return len(blocks) > 0 && (blocks[0].OfThinking != nil || blocks[0].OfRedactedThinking != nil)
 }
 
-func appendRoleBlocks(dst []anthropic.MessageParam, role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) []anthropic.MessageParam {
-	if n := len(dst); n > 0 && dst[n-1].Role == role {
-		dst[n-1].Content = append(dst[n-1].Content, blocks...)
-		return dst
-	}
-	return append(dst, anthropic.MessageParam{
-		Role:    role,
-		Content: blocks,
-	})
-}
-
 func toAnthropicMessages(messages []models.Message, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
+	appendRole := func(role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) {
+		if n := len(res); n > 0 && res[n-1].Role == role {
+			res[n-1].Content = append(res[n-1].Content, blocks...)
+			return
+		}
+		res = append(res, anthropic.MessageParam{Role: role, Content: blocks})
+	}
 	provider.WalkMessages("Anthropic", messages, provider.MessageHandler{
 		RequireLeadingUser: true,
 		User: func(text string) {
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))
+			appendRole(anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))
 		},
 		Assistant: func(text string) {
-			res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
+			appendRole(anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
 		},
 		ToolCalls: func(items []*models.ToolCall) {
-			res = appendToolCalls(res, items, thoughts, allowToolBlocks)
+			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
+			for i, tc := range items {
+				if !allowToolBlocks {
+					useBlocks = append(useBlocks, anthropic.NewTextBlock(
+						fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
+					))
+					resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
+						fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
+					))
+					continue
+				}
+				if cached := thoughts.Get(tc.CallId); len(cached) > 0 {
+					// Anthropic requires initial thinking/redacted_thinking blocks at
+					// the beginning of the assistant turn ahead of any text/tool_use.
+					if i == 0 && len(res) > 0 {
+						if last := &res[len(res)-1]; last.Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(last.Content) {
+							last.Content = slices.Concat(cached, last.Content)
+							cached = nil
+						}
+					}
+					useBlocks = append(useBlocks, cached...)
+				}
+				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
+				if tc.Result == "" {
+					// Avoid anthropic.NewToolResultBlock emitting an empty text block.
+					resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
+						OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
+					})
+				} else {
+					resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
+				}
+			}
+			appendRole(anthropic.MessageParamRoleAssistant, useBlocks...)
+			appendRole(anthropic.MessageParamRoleUser, resultBlocks...)
 		},
 	})
 	return res
-}
-
-// appendToolCalls appends historical tool turns as tool_use/tool_result blocks
-// when tools are declared, or flattens them into plain text blocks otherwise to
-// preserve role alternation.
-func appendToolCalls(res []anthropic.MessageParam, items []*models.ToolCall, thoughts *thoughtCache, allowToolBlocks bool) []anthropic.MessageParam {
-	useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-	resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-	for i, tc := range items {
-		if !allowToolBlocks {
-			useBlocks = append(useBlocks, anthropic.NewTextBlock(
-				fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
-			))
-			resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
-				fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
-			))
-			continue
-		}
-		if cached := thoughts.Get(tc.CallId); len(cached) > 0 {
-			// Anthropic requires initial thinking/redacted_thinking blocks at
-			// the beginning of the assistant turn ahead of any text/tool_use.
-			if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
-				res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
-			} else {
-				useBlocks = append(useBlocks, cached...)
-			}
-		}
-		useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
-		if tc.Result == "" {
-			// Avoid anthropic.NewToolResultBlock emitting an empty text block.
-			resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
-				OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
-			})
-		} else {
-			resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
-		}
-	}
-	res = appendRoleBlocks(res, anthropic.MessageParamRoleAssistant, useBlocks...)
-	return appendRoleBlocks(res, anthropic.MessageParamRoleUser, resultBlocks...)
 }

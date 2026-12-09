@@ -3,6 +3,7 @@
 package builtin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -110,10 +111,6 @@ func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe Turn
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if textBuf.Len() > 0 {
-		lastText = textBuf.String()
-	}
-
 	out := &models.AgentOutput{
 		ContextId: persistedCtxId,
 		Tokens:    tokens,
@@ -121,7 +118,7 @@ func collectSubagentOutput(ctx context.Context, turn *SubagentTurn, observe Turn
 	if lastErr != nil {
 		out.Error = fmt.Sprintf("error generating response: %s", lastErr.Err)
 	} else {
-		out.LastResponseText = lastText
+		out.LastResponseText = cmp.Or(textBuf.String(), lastText)
 	}
 	return out, nil
 }

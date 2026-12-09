@@ -46,8 +46,8 @@ func (v *sendValidationInterceptor) Before(ctx context.Context, _ *a2asrv.CallCo
 	if req == nil {
 		return ctx, nil, nil
 	}
-	sendReq, ok := req.Payload.(*a2a.SendMessageRequest)
-	if !ok || sendReq == nil {
+	sendReq, _ := req.Payload.(*a2a.SendMessageRequest)
+	if sendReq == nil {
 		return ctx, nil, nil
 	}
 	if sendReq.Message == nil {

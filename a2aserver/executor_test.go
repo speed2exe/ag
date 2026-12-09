@@ -88,7 +88,6 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 		Handler: buildHTTPMux(card, reqHandler, false),
 	}
 	srv := &Server{
-		publicCard:   card,
 		httpListener: ln,
 		httpServer:   httpSrv,
 		executor:     exec,

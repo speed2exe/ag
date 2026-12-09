@@ -8,7 +8,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/speed2exe/ag/a2aserver"
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/printer"
@@ -29,10 +28,10 @@ func main() {
 func mainErr(ctx context.Context, p *printer.Printer) error {
 	settings, err := setting.InitA2AServer()
 	if err != nil {
-		return fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
+		return err
 	}
 
-	rt, err := app.Init(ctx, settings, app.Options{Log: p.Log})
+	rt, err := app.Init(ctx, settings, p.Log)
 	if err != nil {
 		return err
 	}
@@ -44,30 +43,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	}
 	defer srv.Close()
 
-	card := srv.PublicCard()
-	baseURL := srv.HTTPBaseURL()
-	logf := func(format string, args ...any) {
-		p.Log(fmt.Sprintf(format, args...))
-	}
-	logf("A2A server %q listening on %s\n", card.Name, srv.HTTPAddr())
-	logf("  Agent Card: %s%s\n", baseURL, a2asrv.WellKnownAgentCardPath)
-	logf("  JSON-RPC:   %s%s\n", baseURL, a2aserver.PathJSONRPC)
-	logf("  HTTP+JSON:  %s\n", baseURL)
-	if settings.A2aServerCompatV0 {
-		logf("  v0.3 Card:  %s%s\n", baseURL, a2aserver.PathLegacyAgentCard)
-		logf("  v0.3 RPC:   %s%s\n", baseURL, a2aserver.PathV0JSONRPC)
-		logf("  v0.3 REST:  %s%s...\n", baseURL, a2aserver.PathV1RESTPrefix)
-	}
-	if grpcAddr := srv.GRPCAddr(); grpcAddr != "" {
-		logf("  gRPC:       %s\n", grpcAddr)
-	}
-	logf("  Data dir:   %s\n", settings.A2aServerDataDir)
-	authStatus := "disabled"
-	if len(card.SecuritySchemes) > 0 {
-		authStatus = "enabled"
-	}
-	logf("  Auth:       %s\n", authStatus)
-
+	srv.LogStartup(p.Log)
 	if err := srv.Serve(ctx); err != nil {
 		return fmt.Errorf("A2A server exited with error: %w", err)
 	}

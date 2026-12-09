@@ -42,23 +42,11 @@ type Agent struct {
 	MaxStepsAfterUserPrompt     int
 }
 
-func newContextID() string {
-	var suffix [4]byte
-	_, _ = rand.Read(suffix[:])
-	return fmt.Sprintf("%s-%x", time.Now().Format(time.RFC3339Nano), suffix)
-}
-
 type turnKey struct{}
 
 func turnFromContext(ctx context.Context) *turnRunner {
 	r, _ := ctx.Value(turnKey{}).(*turnRunner)
 	return r
-}
-
-func allowTurnContext(ctx context.Context, contextId string) {
-	if r := turnFromContext(ctx); r != nil && contextId != "" {
-		r.allowContext(contextId)
-	}
 }
 
 // IsTurnContextAllowed reports whether contextId is authorized within the
@@ -166,7 +154,7 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 // the new context has been persisted, if a.Store is non-nil), along with a
 // function returning the persisted context ID (or "" if nothing was persisted).
 func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan models.Event, func() string) {
-	newCtxId := newContextID()
+	newCtxId := time.Now().Format(time.RFC3339Nano) + "-" + rand.Text()[:8]
 	events := make(chan models.Event, 1)
 	var saved atomic.Bool
 
@@ -201,7 +189,9 @@ func (a *Agent) Run(ctx context.Context, ctxId string, prompt string) (<-chan mo
 				}
 				log.Infof("saved context for id %s", newCtxId)
 				saved.Store(true)
-				allowTurnContext(ctx, newCtxId)
+				if parent := turnFromContext(ctx); parent != nil {
+					parent.allowContext(newCtxId)
+				}
 			}()
 		}
 
@@ -289,8 +279,8 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		}
 		buf.Reset()
 	}
-	flushTool := func(keep bool) {
-		if keep && currentTool != nil {
+	flushTool := func() {
+		if currentTool != nil {
 			// Some models (e.g. GLM) emit an empty arguments string for tools that
 			// take no parameters instead of "{}". Default to an empty JSON object so
 			// downstream JSON decoding does not fail and the call is not dropped.
@@ -301,7 +291,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		currentArgs.Reset()
 	}
 	writeOutput := func(reasoning bool, text string) {
-		flushTool(true)
+		flushTool()
 		if isReasoning != reasoning {
 			flushBuf()
 			isReasoning = reasoning
@@ -316,7 +306,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		switch e := ev.(type) {
 		case *models.OutputFnCall:
 			flushBuf()
-			flushTool(true)
+			flushTool()
 			if e.CallId != "" && e.Name != "" {
 				currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
 			}
@@ -330,7 +320,8 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 			writeOutput(false, e.Text)
 		case *models.OutputErr:
 			flushBuf()
-			flushTool(false)
+			currentTool = nil
+			currentArgs.Reset()
 			res.messages = append(res.messages, e)
 			res.hasErr = true
 		}
@@ -339,7 +330,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		return nil
 	}
 	flushBuf()
-	flushTool(true)
+	flushTool()
 	return &res
 }
 

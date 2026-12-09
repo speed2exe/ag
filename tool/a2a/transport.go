@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -106,26 +107,17 @@ func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transpor
 // HTTP/gRPC endpoints on the same host).
 func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	baseURL, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || (baseURL.Scheme != "file" && baseURL.Hostname() == "") {
 		return fmt.Errorf("invalid configured agent URL %q", rawURL)
 	}
-	baseScheme := baseURL.Scheme
-	isFileCard := baseScheme == "file"
-	baseHost := baseURL.Hostname()
-	if !isFileCard && baseHost == "" {
-		return fmt.Errorf("invalid configured agent URL %q", rawURL)
-	}
-	requireTLS := baseScheme == "https"
+	isFileCard, baseHost, requireTLS := baseURL.Scheme == "file", baseURL.Hostname(), baseURL.Scheme == "https"
 	valid := make([]*a2acore.AgentInterface, 0, len(card.SupportedInterfaces))
 	for _, iface := range card.SupportedInterfaces {
 		if iface == nil || iface.URL == "" {
 			continue
 		}
 		host, _, useTLS, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
-		if !ok || (requireTLS && !useTLS) {
-			continue
-		}
-		if !isFileCard && !strings.EqualFold(host, baseHost) {
+		if !ok || (requireTLS && !useTLS) || (!isFileCard && !strings.EqualFold(host, baseHost)) {
 			continue
 		}
 		valid = append(valid, iface)
@@ -147,11 +139,14 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 		return "", "", false, false
 	}
 	if schemelessGRPC {
-		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || !isValidPort(u.Port()) {
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || err != nil || port == 0 {
 			return "", "", false, false
 		}
 		host = u.Hostname()
-		return host, u.Host, !isLoopbackHost(host), true
+		addr, addrErr := netip.ParseAddr(host)
+		loopback := strings.EqualFold(host, "localhost") || (addrErr == nil && addr.IsLoopback())
+		return host, u.Host, !loopback, true
 	}
 	var defaultPort string
 	switch u.Scheme {
@@ -167,17 +162,4 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 	}
 	host = u.Hostname()
 	return host, net.JoinHostPort(host, cmp.Or(u.Port(), defaultPort)), useTLS, true
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func isValidPort(port string) bool {
-	n, err := strconv.ParseUint(port, 10, 16)
-	return err == nil && n >= 1
 }
