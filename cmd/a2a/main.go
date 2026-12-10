@@ -37,13 +37,12 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	}
 	defer rt.Close()
 
-	srv, err := a2aserver.New(rt)
+	srv, err := a2aserver.New(rt, p.Log)
 	if err != nil {
 		return fmt.Errorf("failed to initialize A2A server: %w", err)
 	}
 	defer srv.Close()
 
-	srv.LogStartup(p.Log)
 	if err := srv.Serve(ctx); err != nil {
 		return fmt.Errorf("A2A server exited with error: %w", err)
 	}

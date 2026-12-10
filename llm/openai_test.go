@@ -1,53 +1,22 @@
-package openai
+package llm
 
 import (
-	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/tool"
 )
 
-func newTestClient(baseURL string) *Client {
-	return &Client{
+func newOpenAITestClient(baseURL string) *openaiClient {
+	return &openaiClient{
 		client: openai.NewClient(
 			option.WithAPIKey("test-key"),
 			option.WithBaseURL(baseURL),
 		),
 		model: "gpt-5",
 	}
-}
-
-func serveSSE(t *testing.T, events []string) (*httptest.Server, *int) {
-	t.Helper()
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher, _ := w.(http.Flusher)
-		for _, data := range events {
-			fmt.Fprintf(w, "data: %s\n\n", data)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &hits
-}
-
-func collectStream(c *Client, ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event {
-	var out []models.Event
-	c.GenerateStream(ctx, instructions, tools, messages, func(ev models.Event) {
-		out = append(out, ev)
-	})
-	return out
 }
 
 func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
@@ -70,8 +39,8 @@ func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
 }
 
 func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
-	srv, hits := serveSSE(t, nil)
-	c := newTestClient(srv.URL)
+	srv, hits := serveSSEData(t, nil)
+	c := newOpenAITestClient(srv.URL)
 
 	// Empty input should synchronously return an OutputErr with 0 HTTP requests.
 	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
@@ -90,7 +59,7 @@ func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
 }
 
 func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
-	srv, _ := serveSSE(t, []string{
+	srv, _ := serveSSEData(t, []string{
 		`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
 		`{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lua","arguments":""}}`,
 		`{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"{\"code\":"}`,
@@ -102,7 +71,7 @@ func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
 		`{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lua","arguments":"{\"code\":\"1+1\"}"}}`,
 		`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":5}}}}`,
 	})
-	c := newTestClient(srv.URL)
+	c := newOpenAITestClient(srv.URL)
 
 	evs := collectStream(c, t.Context(), []string{"sys"}, nil, []models.Message{
 		&models.UserPrompt{Text: "run both"},
@@ -128,13 +97,13 @@ func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
 }
 
 func TestGenerateStreamAddedWithoutItemIDReconcilesWithDone(t *testing.T) {
-	srv, _ := serveSSE(t, []string{
+	srv, _ := serveSSEData(t, []string{
 		`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
 		`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"cmd\":\"pwd\"}"}`,
 		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"cmd\":\"pwd\"}"}}`,
 		`{"type":"response.completed","response":{"id":"resp_1"}}`,
 	})
-	c := newTestClient(srv.URL)
+	c := newOpenAITestClient(srv.URL)
 
 	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.UserPrompt{Text: "pwd"},
@@ -152,14 +121,14 @@ func TestGenerateStreamAddedWithoutItemIDReconcilesWithDone(t *testing.T) {
 }
 
 func TestGenerateStreamOrphanDeltaBufferedAndBackfilledOnDone(t *testing.T) {
-	srv, _ := serveSSE(t, []string{
+	srv, _ := serveSSEData(t, []string{
 		`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"{\"cmd\":"}`,
 		`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"\"echo hi\"}"}`,
 		`{"type":"response.function_call_arguments.done","item_id":"fc_orphan","output_index":0,"arguments":"{\"cmd\":\"echo hi\"}"}`,
 		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_orphan","type":"function_call","call_id":"call_orphan","name":"bash","arguments":"{\"cmd\":\"echo hi\"}"}}`,
 		`{"type":"response.completed","response":{"id":"resp_1"}}`,
 	})
-	c := newTestClient(srv.URL)
+	c := newOpenAITestClient(srv.URL)
 
 	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.UserPrompt{Text: "hi"},
@@ -176,11 +145,11 @@ func TestGenerateStreamOrphanDeltaBufferedAndBackfilledOnDone(t *testing.T) {
 }
 
 func TestGenerateStreamZeroUsageNotEmitted(t *testing.T) {
-	srv, _ := serveSSE(t, []string{
+	srv, _ := serveSSEData(t, []string{
 		`{"type":"response.output_text.delta","delta":"hello"}`,
 		`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":0,"output_tokens":0}}}`,
 	})
-	c := newTestClient(srv.URL)
+	c := newOpenAITestClient(srv.URL)
 
 	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 		&models.UserPrompt{Text: "hi"},
@@ -195,10 +164,10 @@ func TestGenerateStreamZeroUsageNotEmitted(t *testing.T) {
 
 func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 	t.Run("truncated stream", func(t *testing.T) {
-		srv, _ := serveSSE(t, []string{
+		srv, _ := serveSSEData(t, []string{
 			`{"type":"response.output_text.delta","delta":"partial"}`,
 		})
-		c := newTestClient(srv.URL)
+		c := newOpenAITestClient(srv.URL)
 		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
 		})
@@ -211,10 +180,10 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 	})
 
 	t.Run("response.incomplete without usage", func(t *testing.T) {
-		srv, _ := serveSSE(t, []string{
+		srv, _ := serveSSEData(t, []string{
 			`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"max_output_tokens"}}}`,
 		})
-		c := newTestClient(srv.URL)
+		c := newOpenAITestClient(srv.URL)
 		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
 		})
@@ -227,10 +196,10 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 	})
 
 	t.Run("response.incomplete with usage", func(t *testing.T) {
-		srv, _ := serveSSE(t, []string{
+		srv, _ := serveSSEData(t, []string{
 			`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":15,"output_tokens":5}}}`,
 		})
-		c := newTestClient(srv.URL)
+		c := newOpenAITestClient(srv.URL)
 		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
 		})
@@ -246,10 +215,10 @@ func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
 	})
 
 	t.Run("response.failed", func(t *testing.T) {
-		srv, _ := serveSSE(t, []string{
+		srv, _ := serveSSEData(t, []string{
 			`{"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error","message":"backend down"},"usage":{"input_tokens":10,"output_tokens":0}}}`,
 		})
-		c := newTestClient(srv.URL)
+		c := newOpenAITestClient(srv.URL)
 		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
 			&models.UserPrompt{Text: "hi"},
 		})

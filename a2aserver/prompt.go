@@ -1,7 +1,6 @@
 package a2aserver
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -28,34 +27,6 @@ func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.C
 		return "", "", err
 	}
 	return outputMediaType, msgText, nil
-}
-
-// Before validates SendMessage / SendStreamingMessage parameters (output modes,
-// message parts, non-empty content) before a2asrv mutates any stored task.
-func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
-	if req == nil {
-		return ctx, nil, nil
-	}
-	sendReq, _ := req.Payload.(*a2a.SendMessageRequest)
-	if sendReq == nil {
-		return ctx, nil, nil
-	}
-	if sendReq.Message == nil {
-		return ctx, nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams)
-	}
-	var accepted []string
-	if sendReq.Config != nil {
-		accepted = sendReq.Config.AcceptedOutputModes
-	}
-	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message.Parts)
-	if err != nil {
-		return ctx, nil, err
-	}
-	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
-	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
-		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
-	}
-	return ctx, nil, nil
 }
 
 func parseOutputModes(outputModes []string) []string {

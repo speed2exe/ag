@@ -1,56 +1,23 @@
-package anthropic
+package llm
 
 import (
-	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/tool"
 )
 
-type sseFrame struct{ name, data string }
-
-func serveSSE(t *testing.T, events []sseFrame) (*httptest.Server, *int) {
-	t.Helper()
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher, _ := w.(http.Flusher)
-		for _, ev := range events {
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &hits
-}
-
-func newTestClient(baseURL string) *Client {
-	return &Client{
+func newAnthropicTestClient(baseURL string) *anthropicClient {
+	return &anthropicClient{
 		client: anthropic.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(baseURL)),
 		model:  "claude-sonnet-4-5",
 	}
 }
 
-func collectStream(c *Client, ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event {
-	var got []models.Event
-	c.GenerateStream(ctx, instructions, tools, messages, func(ev models.Event) {
-		got = append(got, ev)
-	})
-	return got
-}
-
 func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
-	msgs := (&Client{}).toAnthropicMessages([]models.Message{
+	msgs := (&anthropicClient{}).toAnthropicMessages([]models.Message{
 		&models.Summary{Text: "prev summary"},
 		&models.UserPrompt{Text: "hello"},
 		&models.AgentResponse{Text: "calling tools"},
@@ -94,7 +61,7 @@ func TestUsageAccumulatorIncludesCacheTokens(t *testing.T) {
 }
 
 func TestToAnthropicMessagesSkipsAssistantAfterEmptyLeadingUser(t *testing.T) {
-	msgs := (&Client{}).toAnthropicMessages([]models.Message{
+	msgs := (&anthropicClient{}).toAnthropicMessages([]models.Message{
 		&models.UserPrompt{Text: ""},
 		&models.AgentResponse{Text: "orphan assistant"},
 		&models.UserPrompt{Text: "real prompt"},
@@ -105,7 +72,7 @@ func TestToAnthropicMessagesSkipsAssistantAfterEmptyLeadingUser(t *testing.T) {
 }
 
 func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
-	msgs := (&Client{}).toAnthropicMessages([]models.Message{
+	msgs := (&anthropicClient{}).toAnthropicMessages([]models.Message{
 		&models.UserPrompt{Text: "run"},
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c1", Name: "bash", Args: `{}`, Result: ""},
@@ -122,9 +89,9 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 		t.Fatal("expected canEnableThinking=false when active-loop tool_use lacks cached thinking block")
 	}
 
-	var c Client
-	c.thoughts.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
-	c.thoughts.Put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
+	var c anthropicClient
+	c.thoughts.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
+	c.thoughts.put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
 	msgsWithThoughts := c.toAnthropicMessages([]models.Message{
 		&models.UserPrompt{Text: "run"},
 		&models.ToolCalls{Items: []*models.ToolCall{
@@ -154,7 +121,7 @@ func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 	// Without cached thinking block, trailing user text coalesces into the
 	// tool_result user message; canEnableThinking must still inspect the active
 	// tool-use loop and return false.
-	msgsWithoutThinking := (&Client{}).toAnthropicMessages(history, true)
+	msgsWithoutThinking := (&anthropicClient{}).toAnthropicMessages(history, true)
 	if len(msgsWithoutThinking) != 3 {
 		t.Fatalf("len(msgs) = %d, want 3", len(msgsWithoutThinking))
 	}
@@ -166,8 +133,8 @@ func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 	}
 
 	// With cached thinking block present, canEnableThinking must return true.
-	var c Client
-	c.thoughts.Put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
+	var c anthropicClient
+	c.thoughts.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
 	msgsWithThinking := c.toAnthropicMessages(history, true)
 	if !canEnableThinking(msgsWithThinking) {
 		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing user text")
@@ -191,7 +158,7 @@ func TestGenerateStreamSSE(t *testing.T) {
 		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}`},
 		{"message_stop", `{"type":"message_stop"}`},
 	})
-	c := newTestClient(srv.URL)
+	c := newAnthropicTestClient(srv.URL)
 
 	// Empty messages should return a synchronous error without making an HTTP call.
 	emptyEvents := collectStream(c, t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}})
@@ -247,7 +214,7 @@ func TestGenerateStreamSSE(t *testing.T) {
 		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42", usage)
 	}
 	// Verify thinking block was cached for call_1 so next turn preserves it.
-	if cached := c.thoughts.Get("call_1"); len(cached) != 1 || cached[0].OfThinking == nil {
+	if cached := c.thoughts.get("call_1"); len(cached) != 1 || cached[0].OfThinking == nil {
 		t.Fatalf("expected cached thinking block for call_1, got blocks=%+v", cached)
 	}
 }
@@ -264,7 +231,7 @@ func TestToAnthropicMessagesFlattensToolCallsWhenNoToolsDeclared(t *testing.T) {
 		&models.UserPrompt{Text: "summarize without tools"},
 	}
 
-	msgs := (&Client{}).toAnthropicMessages(history, false)
+	msgs := (&anthropicClient{}).toAnthropicMessages(history, false)
 	// Expect alternating user / assistant / user / assistant / user with no tool_use or tool_result blocks.
 	if len(msgs) != 5 {
 		t.Fatalf("len(msgs) = %d, want 5", len(msgs))
@@ -318,7 +285,7 @@ func TestGenerateStreamIgnoresOrphanInputJSONDelta(t *testing.T) {
 		{"message_stop", `{"type":"message_stop"}`},
 	})
 
-	c := newTestClient(srv.URL)
+	c := newAnthropicTestClient(srv.URL)
 	got := collectStream(c, t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}})
 	// Expect only OutputFnCall + OutputFnArgs for call_1 (no orphan args, no zero TokenUsage).
 	if len(got) != 2 {

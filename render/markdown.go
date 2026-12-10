@@ -43,9 +43,7 @@ func fencedCodeBlock(lang, body string) string {
 }
 
 func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	if !trimLeft {
-		s = strings.TrimSpace(s)
-	}
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", nil
 	}

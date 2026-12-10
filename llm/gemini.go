@@ -1,5 +1,4 @@
-// Package gemini implements llm.Model using the Gemini Interactions API.
-package gemini
+package llm
 
 import (
 	"cmp"
@@ -10,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
@@ -19,17 +17,16 @@ import (
 	"google.golang.org/genai/interactions/models/operations"
 )
 
-// Client implements llm.Model backed by the Gemini Interactions streaming API.
+// geminiClient implements Model backed by the Gemini Interactions streaming API.
 // It caches thought signatures per function-call ID so subsequent turns can
 // replay the thought steps required by the Interactions API.
-type Client struct {
+type geminiClient struct {
 	client   *genai.Client
 	model    string
-	thoughts provider.ThoughtCache[interactions.Step]
+	thoughts thoughtCache[interactions.Step]
 }
 
-// New creates a new Gemini Client from s.
-func New(s *setting.Settings) (*Client, error) {
+func newGeminiClient(s *setting.Settings) (*geminiClient, error) {
 	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
 		APIKey:      s.GeminiApiKey,
 		HTTPOptions: genai.HTTPOptions{BaseURL: s.GeminiBaseURL},
@@ -37,7 +34,7 @@ func New(s *setting.Settings) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{client: client, model: s.GeminiModel}, nil
+	return &geminiClient{client: client, model: s.GeminiModel}, nil
 }
 
 type pendingFnCall struct {
@@ -46,8 +43,8 @@ type pendingFnCall struct {
 	deltaArgs               strings.Builder
 }
 
-type streamState struct {
-	thoughts          *provider.ThoughtCache[interactions.Step]
+type geminiStreamState struct {
+	thoughts          *thoughtCache[interactions.Step]
 	emit              func(models.Event)
 	pendingThoughts   []interactions.Step
 	committedUsage    models.TokenUsage
@@ -62,31 +59,31 @@ type streamState struct {
 	fnCalls []*pendingFnCall
 }
 
-func (s *streamState) addThoughtSignature(sig *string) {
+func (s *geminiStreamState) addThoughtSignature(sig *string) {
 	if sig != nil && *sig != "" {
 		s.pendingThoughts = append(s.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: sig}))
 	}
 }
 
-func (s *streamState) emitFnCall(c *pendingFnCall) {
+func (s *geminiStreamState) emitFnCall(c *pendingFnCall) {
 	s.emit(&models.OutputFnCall{CallId: c.callID, Name: c.name})
 	if args := cmp.Or(c.deltaArgs.String(), c.startArgs); args != "" {
 		s.emit(&models.OutputFnArgs{Args: args})
 	}
 }
 
-func (s *streamState) fnCallIndex(index int) int {
+func (s *geminiStreamState) fnCallIndex(index int) int {
 	return slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
 }
 
-func (s *streamState) flushAllFnCalls() {
+func (s *geminiStreamState) flushAllFnCalls() {
 	for _, call := range s.fnCalls {
 		s.emitFnCall(call)
 	}
 	s.fnCalls = nil
 }
 
-func (s *streamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
+func (s *geminiStreamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
 	if u != nil {
 		tu := models.TokenUsage{
 			InputTokens:           deref(u.TotalInputTokens),
@@ -118,7 +115,7 @@ func (s *streamState) handleInteractionStatus(status interactions.InteractionSse
 }
 
 // GenerateStream streams a Gemini Interactions API response as models.Event values.
-func (c *Client) GenerateStream(
+func (c *geminiClient) GenerateStream(
 	ctx context.Context,
 	instructions []string,
 	tools []*tool.Tool,
@@ -126,11 +123,11 @@ func (c *Client) GenerateStream(
 	emit func(models.Event),
 ) {
 	steps := c.toSteps(messages)
-	provider.Stream(ctx, emit, func(send func(models.Event)) error {
+	runStream(ctx, emit, func(send func(models.Event)) error {
 		if len(steps) == 0 {
 			return errors.New("no non-empty messages to send to Gemini API")
 		}
-		geminiTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
+		geminiTools, err := mapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
 			fn := interactions.Function{
 				Name:       new(t.Name),
 				Parameters: params,
@@ -152,7 +149,7 @@ func (c *Client) GenerateStream(
 				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
 			},
 		}
-		if joined := provider.JoinInstructions(instructions); joined != "" {
+		if joined := joinInstructions(instructions); joined != "" {
 			body.SystemInstruction = new(joined)
 		}
 		req := operations.CreateInteractionRequest{
@@ -167,12 +164,12 @@ func (c *Client) GenerateStream(
 			return errors.New("interaction error: empty response stream")
 		}
 
-		state := streamState{thoughts: &c.thoughts, emit: send}
+		state := geminiStreamState{thoughts: &c.thoughts, emit: send}
 		defer func() {
 			state.committedUsage.Add(state.hopUsage)
-			provider.EmitUsage(send, state.committedUsage)
+			emitUsage(send, state.committedUsage)
 		}()
-		if err := provider.Drain(ctx, stream, func() error {
+		if err := drainStream(ctx, stream, func() error {
 			return state.handleSSEEvent(stream.Value())
 		}); err != nil {
 			return err
@@ -184,7 +181,7 @@ func (c *Client) GenerateStream(
 	})
 }
 
-func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent) error {
+func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent) error {
 	if ev == nil {
 		return nil
 	}
@@ -219,7 +216,7 @@ func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent)
 	return nil
 }
 
-func (s *streamState) handleStepStart(start *interactions.StepStart) error {
+func (s *geminiStreamState) handleStepStart(start *interactions.StepStart) error {
 	if start.Step.FunctionCallStep == nil || s.fnCallIndex(start.Index) >= 0 {
 		s.flushAllFnCalls()
 	}
@@ -243,7 +240,7 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 		if fc.ID == "" || fc.Name == "" {
 			return nil
 		}
-		s.thoughts.Put(fc.ID, s.pendingThoughts)
+		s.thoughts.put(fc.ID, s.pendingThoughts)
 		s.pendingThoughts = nil
 		var startArgs string
 		if len(fc.Arguments) > 0 {
@@ -263,7 +260,7 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 	return nil
 }
 
-func (s *streamState) handleStepDelta(delta *interactions.StepDelta) {
+func (s *geminiStreamState) handleStepDelta(delta *interactions.StepDelta) {
 	d := delta.Delta
 	switch {
 	case d.TextDelta != nil && d.TextDelta.Text != "":
@@ -287,23 +284,23 @@ func textContent(text string) []interactions.Content {
 	return []interactions.Content{interactions.NewContent(interactions.TextContent{Text: text})}
 }
 
-func (c *Client) toSteps(messages []models.Message) []interactions.Step {
+func (c *geminiClient) toSteps(messages []models.Message) []interactions.Step {
 	steps := make([]interactions.Step, 0, len(messages))
-	provider.WalkMessages(messages, provider.MessageHandler{
-		RequireLeadingUser: true,
-		User: func(text string) {
+	walkMessages(messages, messageHandler{
+		requireLeadingUser: true,
+		user: func(text string) {
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(text)}))
 		},
-		Assistant: func(text string) {
+		assistant: func(text string) {
 			steps = append(steps, interactions.NewStep(interactions.ModelOutputStep{Content: textContent(text)}))
 		},
-		ToolCalls: func(items []*models.ToolCall) {
+		toolCalls: func(items []*models.ToolCall) {
 			for _, tc := range items {
-				steps = append(steps, c.thoughts.Get(tc.CallId)...)
+				steps = append(steps, c.thoughts.get(tc.CallId)...)
 				steps = append(steps, interactions.NewStep(interactions.FunctionCallStep{
 					ID:        tc.CallId,
 					Name:      tc.Name,
-					Arguments: provider.ParseToolArgsMap(tc.Args),
+					Arguments: parseToolArgsMap(tc.Args),
 				}))
 			}
 			for _, tc := range items {

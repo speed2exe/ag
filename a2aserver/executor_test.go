@@ -242,14 +242,16 @@ func newRecordingArtifactSink(mediaType string) (*artifactSink, *[]*a2a.TaskArti
 func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 	sink, emittedPtr := newRecordingArtifactSink(defaultOutputMimeType)
 
-	if err := sink.writeText("hello "); err != nil || sink.stopped {
-		t.Fatalf("writeText 1: err=%v stopped=%v", err, sink.stopped)
+	sink.handle(&models.OutputText{Text: "hello "})
+	if sink.err != nil || sink.stopped {
+		t.Fatalf("handle 1: err=%v stopped=%v", sink.err, sink.stopped)
 	}
 	if len(*emittedPtr) != 0 {
 		t.Fatalf("emitted %d chunks after first write, want 0 (1-chunk lookahead)", len(*emittedPtr))
 	}
-	if err := sink.writeText("world"); err != nil || sink.stopped {
-		t.Fatalf("writeText 2: err=%v stopped=%v", err, sink.stopped)
+	sink.handle(&models.OutputText{Text: "world"})
+	if sink.err != nil || sink.stopped {
+		t.Fatalf("handle 2: err=%v stopped=%v", sink.err, sink.stopped)
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
@@ -266,9 +268,9 @@ func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
 
-	_ = sink.writeText(`{"answer":42}`)
+	sink.handle(&models.OutputText{Text: `{"answer":42}`})
 	sink.handle(&models.ToolCalls{})
-	_ = sink.writeText("  \n\t ")
+	sink.handle(&models.OutputText{Text: "  \n\t "})
 	sink.handle(&models.ToolCalls{})
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
@@ -375,11 +377,9 @@ func TestServeAndCloseDoNotDeadlock(t *testing.T) {
 func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 	for _, mediaType := range []string{defaultOutputMimeType, jsonOutputMimeType} {
 		t.Run(mediaType, func(t *testing.T) {
-			var inputReq atomic.Pointer[requestInputInput]
-			inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
-
 			sink, artifacts := newRecordingArtifactSink(mediaType)
-			sink.runCtx, sink.inputReq = t.Context(), &inputReq
+			sink.runCtx = t.Context()
+			sink.inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
 			sink.handle(&models.OutputText{Text: `{"ignored": true}`})
 			sink.handle(&models.OutputText{Text: "more ignored text"})
 			if sink.err != nil || sink.stopped {

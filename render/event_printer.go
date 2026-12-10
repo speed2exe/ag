@@ -1,6 +1,7 @@
 package render
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
@@ -277,39 +278,35 @@ func unmarshalJSON[T any](raw, label string) (T, bool) {
 }
 
 func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
-	var formatted string
+	printResult := func(s string) {
+		ep.printer.Print(printer.ColorGreen, "< ", printer.Reset, strings.TrimRightFunc(s, unicode.IsSpace), "\n")
+	}
 	switch toolCall.Name {
 	case models.BashToolName, models.LuaToolName:
 		type cmdOut struct {
-			Stdout   string `json:"stdout"`
-			Stderr   string `json:"stderr"`
-			ExitCode int    `json:"exit_code"`
-			Result   any    `json:"result"`
+			Stdout   string         `json:"stdout"`
+			Stderr   string         `json:"stderr"`
+			ExitCode int            `json:"exit_code"`
+			Result   jsontext.Value `json:"result"`
 		}
-		out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output")
-		if !parsed {
-			formatted = sanitizeTerminal(toolCall.Result)
-			break
-		}
-		var sb strings.Builder
-		if out.ExitCode != 0 {
-			fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, out.ExitCode, printer.Reset)
-		}
-		if out.Stderr != "" {
-			fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(out.Stderr), printer.Reset)
-		}
-		sb.WriteString(sanitizeTerminal(out.Stdout))
-		if out.Result != nil {
-			if out.Stdout != "" {
-				sb.WriteByte('\n')
+		if out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output"); parsed {
+			var sb strings.Builder
+			if out.ExitCode != 0 {
+				fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, out.ExitCode, printer.Reset)
 			}
-			if encoded, err := json.Marshal(out.Result, json.Deterministic(true)); err != nil {
-				slog.Error("failed to marshal Lua result", "err", err)
-			} else {
-				sb.WriteString(sanitizeTerminal(string(encoded)))
+			if out.Stderr != "" {
+				fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(out.Stderr), printer.Reset)
 			}
+			sb.WriteString(sanitizeTerminal(out.Stdout))
+			if k := out.Result.Kind(); k != 0 && k != 'n' {
+				if out.Stdout != "" {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(sanitizeTerminal(string(out.Result)))
+			}
+			printResult(sb.String())
+			return
 		}
-		formatted = sb.String()
 	case models.AgentToolName:
 		if out, parsed := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); parsed {
 			// Subagent output was already streamed interactively via SubagentObserver;
@@ -317,11 +314,8 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 			ep.totalTokens.Add(out.Tokens)
 			return
 		}
-		formatted = sanitizeTerminal(toolCall.Result)
-	default:
-		formatted = sanitizeTerminal(toolCall.Result)
 	}
-	ep.printer.Print(printer.ColorGreen, "< ", printer.Reset, strings.TrimRightFunc(formatted, unicode.IsSpace), "\n")
+	printResult(sanitizeTerminal(toolCall.Result))
 }
 
 func (ep *EventPrinter) finishFnArgs() {

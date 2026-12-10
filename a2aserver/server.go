@@ -47,8 +47,6 @@ const (
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
 type Server struct {
-	startupSummary string
-
 	httpListener net.Listener
 	httpServer   *http.Server
 	grpcListener net.Listener
@@ -61,7 +59,7 @@ type Server struct {
 
 // New initializes stores, binds network listeners, constructs the AgentCard(s),
 // and wires all A2A v1.0 (and optional v0.3 compat / gRPC) handlers.
-func New(rt *app.Runtime) (srv *Server, err error) {
+func New(rt *app.Runtime, logFn func(string)) (srv *Server, err error) {
 	if rt == nil || rt.Settings == nil {
 		return nil, errors.New("runtime and settings are required")
 	}
@@ -189,33 +187,36 @@ func New(rt *app.Runtime) (srv *Server, err error) {
 		}
 	}
 
-	var summary strings.Builder
-	fmt.Fprintf(&summary, "A2A server %q listening on %s\n", publicCard.Name, httpLn.Addr())
-	fmt.Fprintf(&summary, "  Agent Card: %s%s\n", httpBaseURL, a2asrv.WellKnownAgentCardPath)
-	fmt.Fprintf(&summary, "  JSON-RPC:   %s%s\n", httpBaseURL, pathJSONRPC)
-	fmt.Fprintf(&summary, "  HTTP+JSON:  %s\n", httpBaseURL)
-	if s.A2aServerCompatV0 {
-		fmt.Fprintf(&summary, "  v0.3 Card:  %s%s\n", httpBaseURL, a2acompat.LegacyAgentCardPath)
-		fmt.Fprintf(&summary, "  v0.3 RPC:   %s%s\n", httpBaseURL, pathV0JSONRPC)
-		fmt.Fprintf(&summary, "  v0.3 REST:  %s%s/...\n", httpBaseURL, a2av0.RESTPathPrefix)
+	if logFn != nil {
+		var summary strings.Builder
+		fmt.Fprintf(&summary,
+			"A2A server %q listening on %s\n  Agent Card: %s%s\n  JSON-RPC:   %s%s\n  HTTP+JSON:  %s\n",
+			publicCard.Name, httpLn.Addr(), httpBaseURL, a2asrv.WellKnownAgentCardPath, httpBaseURL, pathJSONRPC, httpBaseURL,
+		)
+		if s.A2aServerCompatV0 {
+			fmt.Fprintf(&summary,
+				"  v0.3 Card:  %s%s\n  v0.3 RPC:   %s%s\n  v0.3 REST:  %s%s/...\n",
+				httpBaseURL, a2acompat.LegacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
+			)
+		}
+		if grpcLn != nil {
+			fmt.Fprintf(&summary, "  gRPC:       %s\n", grpcLn.Addr())
+		}
+		authStatus := "disabled"
+		if authCfg.enabled() {
+			authStatus = "enabled"
+		}
+		fmt.Fprintf(&summary, "  Auth:       %s\n", authStatus)
+		logFn(summary.String())
 	}
-	if grpcLn != nil {
-		fmt.Fprintf(&summary, "  gRPC:       %s\n", grpcLn.Addr())
-	}
-	authStatus := "disabled"
-	if authCfg.enabled() {
-		authStatus = "enabled"
-	}
-	fmt.Fprintf(&summary, "  Auth:       %s\n", authStatus)
 
 	return &Server{
-		startupSummary: summary.String(),
-		httpListener:   httpLn,
-		httpServer:     httpSrv,
-		grpcListener:   grpcLn,
-		grpcServer:     grpcSrv,
-		executor:       executor,
-		closed:         make(chan struct{}),
+		httpListener: httpLn,
+		httpServer:   httpSrv,
+		grpcListener: grpcLn,
+		grpcServer:   grpcSrv,
+		executor:     executor,
+		closed:       make(chan struct{}),
 	}, nil
 }
 
@@ -238,9 +239,11 @@ func buildHTTPMux(
 ) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	cardHandler := a2asrv.NewStaticAgentCardHandler(publicCard)
+	var cardHandler http.Handler
 	if compatV0 {
 		cardHandler = a2asrv.NewAgentCardHandler(a2av0.NewStaticAgentCardProducer(publicCard))
+	} else {
+		cardHandler = a2asrv.NewStaticAgentCardHandler(publicCard)
 	}
 	mux.Handle(a2asrv.WellKnownAgentCardPath, cardHandler)
 
@@ -259,13 +262,6 @@ func buildHTTPMux(
 	// Fallback to v1.0 HTTP+JSON REST routes.
 	mux.Handle("/", a2asrv.NewRESTHandler(reqHandler, transportOpts...))
 	return mux
-}
-
-// LogStartup writes the server startup summary (endpoints, auth) to logFn.
-func (s *Server) LogStartup(logFn func(string)) {
-	if logFn != nil && s.startupSummary != "" {
-		logFn(s.startupSummary)
-	}
 }
 
 // Serve runs the HTTP (and optional gRPC) servers until ctx is canceled or a

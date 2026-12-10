@@ -1,4 +1,4 @@
-package gemini
+package llm
 
 import (
 	"encoding/json/v2"
@@ -16,10 +16,10 @@ func sseEvent[T interactions.InteractionSSEEventMember](ev T) *interactions.Inte
 	return &interactions.InteractionSSEStreamEvent{Data: interactions.NewInteractionSSEEvent(ev)}
 }
 
-func runSSE(t *testing.T, c *Client, stream []*interactions.InteractionSSEStreamEvent) ([]models.Event, *streamState) {
+func runSSE(t *testing.T, c *geminiClient, stream []*interactions.InteractionSSEStreamEvent) ([]models.Event, *geminiStreamState) {
 	t.Helper()
 	var events []models.Event
-	state := streamState{
+	state := geminiStreamState{
 		thoughts: &c.thoughts,
 		emit:     func(ev models.Event) { events = append(events, ev) },
 	}
@@ -32,7 +32,7 @@ func runSSE(t *testing.T, c *Client, stream []*interactions.InteractionSSEStream
 }
 
 func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
-	c := &Client{}
+	c := &geminiClient{}
 	stream := []*interactions.InteractionSSEStreamEvent{
 		nil, // Nil event should not panic.
 		// Hop 1: index 0 has both start args and arguments_delta.
@@ -115,7 +115,7 @@ func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
 }
 
 func TestGeminiParallelInterleavedFnCalls(t *testing.T) {
-	c := &Client{}
+	c := &geminiClient{}
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.StepStart{
 			Index: 0,
@@ -161,7 +161,7 @@ func TestGeminiParallelInterleavedFnCalls(t *testing.T) {
 }
 
 func TestGeminiModelOutputStepOnStepStart(t *testing.T) {
-	events, _ := runSSE(t, &Client{}, []*interactions.InteractionSSEStreamEvent{
+	events, _ := runSSE(t, &geminiClient{}, []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.StepStart{
 			Index: 0,
 			Step: interactions.NewStep(interactions.ModelOutputStep{
@@ -182,7 +182,7 @@ func TestGeminiModelOutputStepOnStepStart(t *testing.T) {
 }
 
 func TestGeminiStatusUpdateRequiresContinuationUsageAndReset(t *testing.T) {
-	c := &Client{}
+	c := &geminiClient{}
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.StepStart{
 			Index: 0,
@@ -315,7 +315,7 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := New(&setting.Settings{
+	c, err := newGeminiClient(&setting.Settings{
 		GeminiApiKey:  "test-key",
 		GeminiBaseURL: srv.URL,
 		GeminiModel:   "gemini-2.5-flash",
@@ -371,7 +371,7 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 }
 
 func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
-	c := &Client{}
+	c := &geminiClient{}
 	want := `{"alpha":2,"nested":{"a":1,"b":2,"c":3},"zeta":1}`
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.StepStart{
@@ -408,7 +408,7 @@ func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
 }
 
 func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T) {
-	c := &Client{}
+	c := &geminiClient{}
 	hop1Usage := &interactions.Usage{
 		TotalInputTokens:   new(100),
 		TotalCachedTokens:  new(20),
@@ -455,7 +455,7 @@ func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T
 }
 
 func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T) {
-	c := &Client{}
+	c := &geminiClient{}
 	stream := []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.StepStart{
 			Index: 0,
@@ -495,24 +495,24 @@ func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T
 	if args := events[1].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
 		t.Fatalf("events[1] = %+v", args)
 	}
-	if len(c.thoughts.Get("")) > 0 {
+	if len(c.thoughts.get("")) > 0 {
 		t.Fatal("unexpected thought cached under empty call ID")
 	}
-	if len(c.thoughts.Get("bad")) > 0 {
+	if len(c.thoughts.get("bad")) > 0 {
 		t.Fatal("unexpected thought cached under nameless call ID")
 	}
-	if cached := c.thoughts.Get("c1"); len(cached) != 1 {
+	if cached := c.thoughts.get("c1"); len(cached) != 1 {
 		t.Fatalf("expected preserved thought cached under c1, got len=%d", len(cached))
 	}
 }
 
 func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
-	var zero streamState
+	var zero geminiStreamState
 	if got := stateTotalUsage(&zero); got != nil {
 		t.Fatalf("initial totalUsage = %+v, want nil", got)
 	}
 
-	c := &Client{}
+	c := &geminiClient{}
 	stream := []*interactions.InteractionSSEStreamEvent{
 		// Hop 1: status_update reports partial usage, then completed updates it (latest wins).
 		sseEvent(interactions.StepStart{
@@ -562,7 +562,7 @@ func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
 	}
 }
 
-func stateTotalUsage(s *streamState) *models.TokenUsage {
+func stateTotalUsage(s *geminiStreamState) *models.TokenUsage {
 	tot := s.committedUsage
 	tot.Add(s.hopUsage)
 	if tot == (models.TokenUsage{}) {

@@ -69,10 +69,7 @@ static void ag_open_safe_libs(lua_State *state) {
 	}
 }
 
-static int ag_lua_read_file(FILE *file, size_t max_bytes, char **out, size_t *size, int *truncated) {
-	*out = NULL;
-	*size = 0;
-	*truncated = 0;
+static long ag_lua_file_len(FILE *file) {
 	if (fflush(file) != 0 || fseek(file, 0, SEEK_END) != 0) {
 		return -1;
 	}
@@ -80,26 +77,7 @@ static int ag_lua_read_file(FILE *file, size_t max_bytes, char **out, size_t *si
 	if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
 		return -1;
 	}
-	if (length == 0) {
-		return 0;
-	}
-
-	size_t read_len = (size_t)length;
-	if (read_len > max_bytes) {
-		read_len = max_bytes;
-		*truncated = 1;
-	}
-	char *buffer = malloc(read_len);
-	if (buffer == NULL) {
-		return -1;
-	}
-	if (fread(buffer, 1, read_len, file) != read_len || ferror(file)) {
-		free(buffer);
-		return -1;
-	}
-	*out = buffer;
-	*size = read_len;
-	return 0;
+	return length;
 }
 
 static void ag_lua_close(ag_lua_session *sess) {
@@ -260,27 +238,42 @@ package.searchers[2] = function(name)
 end
 `
 
-func readLuaFile(file *C.FILE) (string, error) {
-	var (
-		data      *C.char
-		size      C.size_t
-		truncated C.int
-	)
-	if C.ag_lua_read_file(file, maxOutputBytes, &data, &size, &truncated) != 0 {
-		return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
-	}
-	if data == nil {
-		return "", nil
-	}
-	defer C.free(unsafe.Pointer(data))
-	out := C.GoStringN(data, C.int(size))
-	if truncated != 0 {
-		out += outputTruncatedSuffix
-	}
-	return out, nil
+type luaInput struct {
+	Name   string `json:"name"`
+	Script string `json:"script"`
 }
 
-func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+type luaOutput struct {
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+	Result any    `json:"result,omitempty"`
+}
+
+func readLuaFile(file *C.FILE) (string, error) {
+	n := int64(C.ag_lua_file_len(file))
+	if n < 0 {
+		return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
+	}
+	if n == 0 {
+		return "", nil
+	}
+	truncated := n > maxOutputBytes
+	readLen := int(min(n, maxOutputBytes))
+	capLen := readLen
+	if truncated {
+		capLen += len(outputTruncatedSuffix)
+	}
+	buf := make([]byte, readLen, capLen)
+	if C.fread(unsafe.Pointer(unsafe.SliceData(buf)), 1, C.size_t(readLen), file) != C.size_t(readLen) || C.ferror(file) != 0 {
+		return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
+	}
+	if truncated {
+		buf = append(buf, outputTruncatedSuffix...)
+	}
+	return string(buf), nil
+}
+
+func executeLua(ctx context.Context, input *luaInput) (*luaOutput, error) {
 	// C.CString requires NUL-free script names.
 	if strings.IndexByte(input.Name, 0) >= 0 {
 		return nil, errors.New("Lua script name contains a NUL byte")
@@ -322,7 +315,7 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		return nil, err
 	}
 
-	return &models.LuaOutput{
+	return &luaOutput{
 		Stdout: stdout,
 		Stderr: stderr,
 		Result: result,
@@ -455,23 +448,19 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 	defer C.lua_settop(d.state, top)
 	C.lua_pushnil(d.state)
 	for C.lua_next(d.state, absoluteIndex) != 0 {
+		var (
+			strKey string
+			intKey int
+		)
 		switch C.lua_type(d.state, -2) {
 		case C.LUA_TSTRING:
 			if arr != nil {
 				return nil, errLuaMixedTable
 			}
-			key, err := d.readString(-2)
-			if err != nil {
+			var err error
+			if strKey, err = d.readString(-2); err != nil {
 				return nil, err
 			}
-			value, err := d.readValue(-1, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			if obj == nil {
-				obj = make(map[string]any)
-			}
-			obj[key] = value
 		case C.LUA_TNUMBER:
 			var isInt C.int
 			n := int64(C.lua_tointegerx(d.state, -2, &isInt))
@@ -481,16 +470,24 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 			if obj != nil {
 				return nil, errLuaMixedTable
 			}
-			value, err := d.readValue(-1, depth+1)
-			if err != nil {
-				return nil, err
-			}
+			intKey = int(n)
+		default:
+			return nil, errLuaInvalidKey
+		}
+		value, err := d.readValue(-1, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		if intKey > 0 {
 			if arr == nil {
 				arr = make(map[int]any)
 			}
-			arr[int(n)] = value
-		default:
-			return nil, errLuaInvalidKey
+			arr[intKey] = value
+		} else {
+			if obj == nil {
+				obj = make(map[string]any)
+			}
+			obj[strKey] = value
 		}
 		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
 	}

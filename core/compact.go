@@ -1,7 +1,6 @@
 package core
 
 import (
-	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -194,26 +193,21 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 		})
 	}
 
-	err := cmp.Or(ctx.Err(), sumErr)
-	if err == nil && strings.TrimSpace(sb.String()) == "" {
-		err = errors.New("summarization produced empty output")
+	endLog := func(status string) {
+		r.emitAlways(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
 	}
-	status := "Finished"
-	switch {
-	case err == nil:
-	case ctx.Err() != nil:
-		status = "Cancelled"
-	default:
-		status = "Failed"
-	}
-	r.emitAlways(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
-
 	if ctx.Err() != nil {
+		endLog("Cancelled")
 		return nil, false
 	}
-	if err != nil {
-		r.warnf(ctx, "failed to %s messages: %v", action, err)
+	if sumErr == nil && strings.TrimSpace(sb.String()) == "" {
+		sumErr = errors.New("summarization produced empty output")
+	}
+	if sumErr != nil {
+		endLog("Failed")
+		r.warnf(ctx, "failed to %s messages: %v", action, sumErr)
 		return nil, true
 	}
+	endLog("Finished")
 	return &models.Summary{Text: sb.String()}, true
 }

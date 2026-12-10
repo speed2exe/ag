@@ -100,24 +100,18 @@ func (p *Printer) Print(strs ...string) {
 	p.buf.Reset()
 	for _, s := range strs {
 		for len(s) > 0 {
-			idx := strings.IndexAny(s, "\r\n")
-			chunk := s
-			if idx >= 0 {
-				chunk = s[:idx]
-			}
-			if len(chunk) > 0 {
-				if p.atLineStart {
-					p.buf.WriteString(p.indentStr)
-				}
+			if p.atLineStart && s[0] != '\r' && s[0] != '\n' {
+				p.buf.WriteString(p.indentStr)
 				p.atLineStart = false
-				p.buf.WriteString(chunk)
 			}
-			if idx == -1 {
+			if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+				p.buf.WriteString(s[:i+1])
+				p.atLineStart = true
+				s = s[i+1:]
+			} else {
+				p.buf.WriteString(s)
 				break
 			}
-			p.buf.WriteByte(s[idx])
-			p.atLineStart = true
-			s = s[idx+1:]
 		}
 	}
 	if p.buf.Len() > 0 {

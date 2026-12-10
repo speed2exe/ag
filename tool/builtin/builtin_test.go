@@ -16,43 +16,50 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-func callLua(t *testing.T, ctx context.Context, name, script string) ([]byte, error) {
+func callTool[In any](t *testing.T, ctx context.Context, tl *tool.Tool, in In) ([]byte, error) {
 	t.Helper()
-	args, err := json.Marshal(models.LuaInput{Name: name, Script: script})
+	args, err := json.Marshal(in)
 	if err != nil {
-		t.Fatalf("marshal input: %v", err)
+		t.Fatalf("marshal %s input: %v", tl.Name, err)
 	}
-	return Lua().Call(ctx, args)
+	return tl.Call(ctx, args)
 }
 
-func mustCallLua(t *testing.T, ctx context.Context, name, script string) models.LuaOutput {
+func mustCallTool[In, Out any](t *testing.T, ctx context.Context, tl *tool.Tool, in In) Out {
 	t.Helper()
-	raw, err := callLua(t, ctx, name, script)
+	raw, err := callTool(t, ctx, tl, in)
 	if err != nil {
-		t.Fatalf("lua call failed: %v", err)
+		t.Fatalf("%s call failed: %v", tl.Name, err)
 	}
-	var out models.LuaOutput
+	var out Out
 	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("unmarshal output: %v", err)
+		t.Fatalf("unmarshal %s output: %v", tl.Name, err)
 	}
 	return out
+}
+
+func callLua(t *testing.T, ctx context.Context, name, script string) ([]byte, error) {
+	t.Helper()
+	return callTool(t, ctx, Lua(), luaInput{Name: name, Script: script})
+}
+
+func mustCallLua(t *testing.T, ctx context.Context, name, script string) luaOutput {
+	t.Helper()
+	return mustCallTool[luaInput, luaOutput](t, ctx, Lua(), luaInput{Name: name, Script: script})
 }
 
 func mustCallAgent(t *testing.T, agentTool *tool.Tool, in models.AgentInput) models.AgentOutput {
 	t.Helper()
-	args, err := json.Marshal(in)
-	if err != nil {
-		t.Fatalf("marshal input: %v", err)
+	return mustCallTool[models.AgentInput, models.AgentOutput](t, t.Context(), agentTool, in)
+}
+
+func mustResultMap(t *testing.T, result any) map[string]any {
+	t.Helper()
+	m, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type: %#v", result)
 	}
-	raw, err := agentTool.Call(t.Context(), args)
-	if err != nil {
-		t.Fatalf("agent call failed: %v", err)
-	}
-	var out models.AgentOutput
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("unmarshal output: %v", err)
-	}
-	return out
+	return m
 }
 
 func TestLuaExecutionNestedTableAndPrint(t *testing.T) {
@@ -87,9 +94,8 @@ func TestBashCancelKillsChildProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancel()
 
-	args, _ := json.Marshal(models.BashInput{Command: "sleep 30 & wait"})
 	start := time.Now()
-	if _, err := Bash().Call(ctx, args); err == nil {
+	if _, err := callTool(t, ctx, Bash(), bashInput{Command: "sleep 30 & wait"}); err == nil {
 		t.Fatal("expected cancellation error for bash command, got nil")
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -198,10 +204,7 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 				searcher4 = package.searchers[4] == nil,
 			}
 		`)
-		m, ok := out.Result.(map[string]any)
-		if !ok {
-			t.Fatalf("unexpected sandbox result: %#v", out.Result)
-		}
+		m := mustResultMap(t, out.Result)
 		for _, k := range []string{"debug", "exec", "exit", "locale", "popen", "loadlib", "cpath", "searcher3", "searcher4"} {
 			if m[k] != true {
 				t.Fatalf("sandbox[%q] = %#v, want true (full: %#v)", k, m[k], m)
@@ -276,15 +279,7 @@ func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
 }
 
 func TestBashNonUTF8Output(t *testing.T) {
-	args, _ := json.Marshal(models.BashInput{Command: `printf 'ok\377'`})
-	raw, err := Bash().Call(t.Context(), args)
-	if err != nil {
-		t.Fatalf("bash tool failed on non-UTF-8 output: %v", err)
-	}
-	var out models.BashOutput
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("unmarshal bash output: %v", err)
-	}
+	out := mustCallTool[bashInput, bashOutput](t, t.Context(), Bash(), bashInput{Command: `printf 'ok\377'`})
 	if !strings.Contains(out.Stdout, "ok\ufffd") {
 		t.Fatalf("Stdout = %q, want to contain %q", out.Stdout, "ok\ufffd")
 	}
@@ -324,10 +319,7 @@ func TestLuaSandboxHardening(t *testing.T) {
 		`, filepath.Join(dir, "binmod.lua"), filepath.Join(dir, "?.lua"))
 
 		out := mustCallLua(t, t.Context(), "require_test.lua", script)
-		m, ok := out.Result.(map[string]any)
-		if !ok {
-			t.Fatalf("unexpected result type: %#v", out.Result)
-		}
+		m := mustResultMap(t, out.Result)
 		if m["text_answer"] != float64(42) {
 			t.Fatalf("text_answer = %#v, want 42", m["text_answer"])
 		}
@@ -354,10 +346,7 @@ func TestLuaSandboxHardening(t *testing.T) {
 				derr = tostring(derr),
 			}
 		`)
-		m, ok := out.Result.(map[string]any)
-		if !ok {
-			t.Fatalf("unexpected result type: %#v", out.Result)
-		}
+		m := mustResultMap(t, out.Result)
 		if m["lf_nil"] != true || m["dok"] != false {
 			t.Fatalf("expected loadfile() and dofile() to reject nil filename, got %#v", m)
 		}
@@ -414,8 +403,7 @@ func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 		},
 	)
 
-	args, _ := json.Marshal(models.AgentInput{Prompts: "hi"})
-	raw, err := agentTool.Call(t.Context(), args)
+	raw, err := callTool(t, t.Context(), agentTool, models.AgentInput{Prompts: "hi"})
 	if err != nil {
 		t.Fatalf("agent call failed: %v", err)
 	}
@@ -442,8 +430,7 @@ func TestAgentToolCallsOnDoneOnObserverPanic(t *testing.T) {
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		args, _ := json.Marshal(models.AgentInput{Prompts: "go"})
-		_, _ = agentTool.Call(t.Context(), args)
+		_, _ = callTool(t, t.Context(), agentTool, models.AgentInput{Prompts: "go"})
 	}()
 
 	if recovered != "observer boom" {

@@ -101,7 +101,7 @@ func scanCSI(s string, start int) (end int, isSGR bool) {
 	j := start
 	validSGR := true
 	for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
-		if !((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
+		if s[j] > ';' {
 			validSGR = false
 		}
 		j++

@@ -171,12 +171,6 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 func (r *turnRunner) runToolLoop(ctx context.Context) {
 	ctx = context.WithValue(ctx, turnKey{}, r)
 
-	toolsByName := make(map[string]*tool.Tool, len(r.agent.Tools))
-	for _, t := range r.agent.Tools {
-		if t != nil {
-			toolsByName[t.Name] = t
-		}
-	}
 	for {
 		if ctx.Err() != nil || !r.maybeCompactMessages(ctx) {
 			return
@@ -196,7 +190,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			toolCall.Result = executeToolCall(ctx, toolsByName, toolCall)
+			toolCall.Result = executeToolCall(ctx, r.agent.Tools, toolCall)
 		}
 
 		toolCalls := &models.ToolCalls{Items: calls}
@@ -284,11 +278,12 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 	return messages, toolCalls, true
 }
 
-func executeToolCall(ctx context.Context, toolsByName map[string]*tool.Tool, tc *models.ToolCall) (result string) {
-	t, ok := toolsByName[tc.Name]
-	if !ok || t.Call == nil {
+func executeToolCall(ctx context.Context, tools []*tool.Tool, tc *models.ToolCall) (result string) {
+	idx := slices.IndexFunc(tools, func(t *tool.Tool) bool { return t != nil && t.Name == tc.Name })
+	if idx < 0 || tools[idx].Call == nil {
 		return fmt.Sprintf("tool %s not found", tc.Name)
 	}
+	t := tools[idx]
 	defer func() {
 		if rec := recover(); rec != nil {
 			result = fmt.Sprintf("failed to call tool %s: panic: %v", tc.Name, rec)

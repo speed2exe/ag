@@ -1,14 +1,16 @@
-// Package llm defines the provider-agnostic Model interface and factory for
-// streaming LLM generations across Anthropic, OpenAI, and Gemini.
+// Package llm defines the provider-agnostic Model interface, factory, and
+// streaming client implementations for Anthropic, OpenAI, and Gemini.
 package llm
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 
-	"github.com/speed2exe/ag/llm/anthropic"
-	"github.com/speed2exe/ag/llm/gemini"
-	"github.com/speed2exe/ag/llm/openai"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
@@ -38,11 +40,11 @@ func New(s *setting.Settings) (Model, error) {
 	}
 	switch s.LlmProvider {
 	case setting.LlmProviderAnthropic:
-		return anthropic.New(s), nil
+		return newAnthropicClient(s), nil
 	case setting.LlmProviderOpenAI:
-		return openai.New(s), nil
+		return newOpenAIClient(s), nil
 	case setting.LlmProviderGemini:
-		c, err := gemini.New(s)
+		c, err := newGeminiClient(s)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create gemini client: %w", err)
 		}
@@ -50,4 +52,201 @@ func New(s *setting.Settings) (Model, error) {
 	default:
 		return nil, fmt.Errorf("unsupported llm provider: %s", s.LlmProvider)
 	}
+}
+
+// runStream executes a provider streaming function synchronously, forwarding
+// events to emit while ctx is active. If run returns a non-nil error (or
+// panics) while ctx is still active, the error is emitted as a *models.OutputErr.
+func runStream(ctx context.Context, emit func(models.Event), run func(send func(models.Event)) error) {
+	send := func(ev models.Event) {
+		if ctx.Err() == nil && emit != nil {
+			emit(ev)
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			send(&models.OutputErr{Err: fmt.Sprintf("provider stream panic: %v", r)})
+		}
+	}()
+	if err := run(send); err != nil {
+		send(&models.OutputErr{Err: err.Error()})
+	}
+}
+
+type rawStream interface {
+	Next() bool
+	Err() error
+	Close() error
+}
+
+// drainStream iterates an SDK event stream until EOF, context cancellation, or
+// an error from onEvent/s.Err, closing s on return.
+func drainStream(ctx context.Context, s rawStream, onEvent func() error) error {
+	defer func() { _ = s.Close() }()
+	for ctx.Err() == nil && s.Next() {
+		if err := onEvent(); err != nil {
+			return err
+		}
+	}
+	if err := s.Err(); err != nil {
+		return fmt.Errorf("stream error: %w", err)
+	}
+	return nil
+}
+
+// joinInstructions joins non-empty system instruction blocks separated by blank lines.
+func joinInstructions(instructions []string) string {
+	return strings.Join(slices.DeleteFunc(slices.Clone(instructions), func(s string) bool { return s == "" }), "\n\n")
+}
+
+// mapTools unmarshals each tool's JSON Schema into Schema and maps it via build.
+func mapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, schema Schema) Out) ([]Out, error) {
+	res := make([]Out, len(tools))
+	for i, t := range tools {
+		if t == nil {
+			return nil, fmt.Errorf("missing tool input schema for tool <nil>")
+		}
+		if jsontext.Value(t.InputSchema).Kind() != '{' {
+			return nil, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
+		}
+		var schema Schema
+		if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
+		}
+		res[i] = build(t, schema)
+	}
+	return res, nil
+}
+
+// emitUsage emits u when it contains at least one non-zero count.
+func emitUsage(emit func(models.Event), u models.TokenUsage) {
+	if u != (models.TokenUsage{}) {
+		emit(&u)
+	}
+}
+
+// parseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil
+// map suitable for provider APIs that require a JSON object input.
+func parseToolArgsMap(raw string) map[string]any {
+	var args map[string]any
+	if raw == "" || json.Unmarshal([]byte(raw), &args) != nil || args == nil {
+		return map[string]any{}
+	}
+	return args
+}
+
+// normalizeToolArgsJSON ensures raw tool arguments are a valid JSON object
+// string, falling back to "{}" if raw is empty or malformed.
+func normalizeToolArgsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if v := jsontext.Value(trimmed); v.Kind() == '{' && v.IsValid() {
+		return trimmed
+	}
+	return "{}"
+}
+
+// messageHandler receives normalized conversation messages from walkMessages.
+// When requireLeadingUser is true, assistant and tool-call messages preceding
+// the first non-empty user message are skipped.
+type messageHandler struct {
+	requireLeadingUser bool
+	user               func(text string)
+	assistant          func(text string)
+	toolCalls          func(items []*models.ToolCall)
+}
+
+// walkMessages translates canonical conversation history messages for an LLM
+// provider, enforcing shared invariants:
+//   - panics on unknown message types,
+//   - omits *models.AgentReasoning (providers lack persisted signatures/IDs),
+//   - skips nil/empty text messages and ToolCall entries with empty CallId or Name,
+//   - deduplicates repeated ToolCall.CallId entries, and
+//   - skips empty ToolCalls batches.
+func walkMessages(messages []models.Message, h messageHandler) {
+	seenCallIds := make(map[string]bool)
+	allowAssistant := !h.requireLeadingUser
+	emitUser := func(text string) {
+		if text != "" {
+			allowAssistant = true
+			h.user(text)
+		}
+	}
+	emitAssistant := func(text string) {
+		if text != "" && allowAssistant {
+			h.assistant(text)
+		}
+	}
+
+	for _, msg := range messages {
+		switch m := msg.(type) {
+		case nil, *models.AgentReasoning:
+			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
+		case *models.Summary:
+			if m != nil {
+				emitUser(m.Text)
+			}
+		case *models.UserPrompt:
+			if m != nil {
+				emitUser(m.Text)
+			}
+		case *models.AgentResponse:
+			if m != nil {
+				emitAssistant(m.Text)
+			}
+		case *models.OutputErr:
+			if m != nil {
+				emitAssistant(m.Err)
+			}
+		case *models.ToolCalls:
+			if m == nil || len(m.Items) == 0 || !allowAssistant {
+				continue
+			}
+			items := make([]*models.ToolCall, 0, len(m.Items))
+			for _, tc := range m.Items {
+				if tc == nil || tc.CallId == "" || tc.Name == "" || seenCallIds[tc.CallId] {
+					continue
+				}
+				seenCallIds[tc.CallId] = true
+				items = append(items, tc)
+			}
+			if len(items) > 0 {
+				h.toolCalls(items)
+			}
+		default:
+			panic(fmt.Sprintf("unsupported message type: %T", msg))
+		}
+	}
+}
+
+// maxCachedThoughts bounds the number of tool-call thought entries retained in
+// memory by thoughtCache so long-running processes do not leak memory.
+const maxCachedThoughts = 4096
+
+// thoughtCache stores a bounded cache of provider-specific thought items
+// keyed by tool call ID. Stored slices are cloned on put and treated as
+// immutable by callers.
+type thoughtCache[T any] struct {
+	mu      sync.Mutex
+	entries map[string][]T
+}
+
+func (c *thoughtCache[T]) put(callID string, items []T) {
+	if callID == "" || len(items) == 0 {
+		return
+	}
+	cloned := slices.Clone(items)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string][]T)
+	} else if len(c.entries) >= maxCachedThoughts && c.entries[callID] == nil {
+		clear(c.entries)
+	}
+	c.entries[callID] = cloned
+}
+
+func (c *thoughtCache[T]) get(callID string) []T {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries[callID]
 }

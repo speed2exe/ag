@@ -1,9 +1,11 @@
-package provider
+package llm
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/speed2exe/ag/models"
@@ -14,7 +16,7 @@ func TestStreamSkipsEmitWhenContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	Stream(ctx, func(ev models.Event) {
+	runStream(ctx, func(ev models.Event) {
 		t.Fatalf("unexpected event on canceled stream: %T", ev)
 	}, func(emit func(models.Event)) error {
 		for range 20 {
@@ -27,14 +29,14 @@ func TestStreamSkipsEmitWhenContextCanceled(t *testing.T) {
 func TestStreamEmitsErrorOnlyWhenActive(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	Stream(ctx, func(ev models.Event) {
+	runStream(ctx, func(ev models.Event) {
 		t.Fatalf("unexpected event on canceled stream: %T", ev)
 	}, func(_ func(models.Event)) error {
 		return errors.New("boom")
 	})
 
 	var gotErr *models.OutputErr
-	Stream(t.Context(), func(ev models.Event) {
+	runStream(t.Context(), func(ev models.Event) {
 		if e, ok := ev.(*models.OutputErr); ok {
 			gotErr = e
 		}
@@ -56,15 +58,15 @@ func TestParseToolArgsMapAlwaysNonNilAndDropsTruncatedJSON(t *testing.T) {
 		`{"cmd":"ls","truncated":`,
 		`{"a":1,"b":"unterminated`,
 	} {
-		got := ParseToolArgsMap(raw)
+		got := parseToolArgsMap(raw)
 		if got == nil {
-			t.Fatalf("ParseToolArgsMap(%q) = nil, want non-nil map", raw)
+			t.Fatalf("parseToolArgsMap(%q) = nil, want non-nil map", raw)
 		}
 		if len(got) != 0 {
-			t.Fatalf("ParseToolArgsMap(%q) = %v, want empty map", raw, got)
+			t.Fatalf("parseToolArgsMap(%q) = %v, want empty map", raw, got)
 		}
 	}
-	got := ParseToolArgsMap(`{"cmd":"ls"}`)
+	got := parseToolArgsMap(`{"cmd":"ls"}`)
 	if got["cmd"] != "ls" {
 		t.Fatalf("ParseToolArgsMap object = %v, want cmd=ls", got)
 	}
@@ -74,7 +76,7 @@ func TestWalkMessagesDedupAndRoles(t *testing.T) {
 	var users, assistants []string
 	var callBatches [][]*models.ToolCall
 
-	WalkMessages([]models.Message{
+	walkMessages([]models.Message{
 		&models.UserPrompt{Text: "u1"},
 		&models.Summary{Text: "s1"},
 		&models.AgentReasoning{Reasoning: "secret"},
@@ -89,10 +91,10 @@ func TestWalkMessagesDedupAndRoles(t *testing.T) {
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c2", Name: "lua"},
 		}},
-	}, MessageHandler{
-		User:      func(s string) { users = append(users, s) },
-		Assistant: func(s string) { assistants = append(assistants, s) },
-		ToolCalls: func(items []*models.ToolCall) { callBatches = append(callBatches, items) },
+	}, messageHandler{
+		user:      func(s string) { users = append(users, s) },
+		assistant: func(s string) { assistants = append(assistants, s) },
+		toolCalls: func(items []*models.ToolCall) { callBatches = append(callBatches, items) },
 	})
 
 	if len(users) != 2 || users[0] != "u1" || users[1] != "s1" {
@@ -124,13 +126,13 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 	identity := func(_ *tool.Tool, schema map[string]any) map[string]any { return schema }
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := MapTools([]*tool.Tool{tc.tool}, identity); err == nil {
+			if _, err := mapTools([]*tool.Tool{tc.tool}, identity); err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
 	}
 
-	got, err := MapTools([]*tool.Tool{{
+	got, err := mapTools([]*tool.Tool{{
 		Name:        "ok",
 		InputSchema: []byte(`  {"type":"object"}  `),
 	}}, identity)
@@ -144,11 +146,11 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 
 func TestNormalizeToolArgsJSON(t *testing.T) {
 	for _, raw := range []string{"", "  ", "null", "[]", "{bad"} {
-		if got := NormalizeToolArgsJSON(raw); got != "{}" {
-			t.Fatalf("NormalizeToolArgsJSON(%q) = %q, want {}", raw, got)
+		if got := normalizeToolArgsJSON(raw); got != "{}" {
+			t.Fatalf("normalizeToolArgsJSON(%q) = %q, want {}", raw, got)
 		}
 	}
-	if got := NormalizeToolArgsJSON(` {"a":1} `); got != `{"a":1}` {
+	if got := normalizeToolArgsJSON(` {"a":1} `); got != `{"a":1}` {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -156,7 +158,7 @@ func TestNormalizeToolArgsJSON(t *testing.T) {
 func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 	var users, assistants []string
 	var batches [][]*models.ToolCall
-	WalkMessages([]models.Message{
+	walkMessages([]models.Message{
 		nil,
 		(*models.UserPrompt)(nil),
 		&models.UserPrompt{Text: ""},
@@ -167,11 +169,11 @@ func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 			{CallId: "c1", Name: ""},
 			{CallId: "c2", Name: "bash"},
 		}},
-	}, MessageHandler{
-		RequireLeadingUser: true,
-		User:               func(s string) { users = append(users, s) },
-		Assistant:          func(s string) { assistants = append(assistants, s) },
-		ToolCalls:          func(items []*models.ToolCall) { batches = append(batches, items) },
+	}, messageHandler{
+		requireLeadingUser: true,
+		user:               func(s string) { users = append(users, s) },
+		assistant:          func(s string) { assistants = append(assistants, s) },
+		toolCalls:          func(items []*models.ToolCall) { batches = append(batches, items) },
 	})
 	if len(assistants) != 0 {
 		t.Fatalf("expected orphan assistant skipped after empty user prompt, got %v", assistants)
@@ -197,24 +199,64 @@ func TestWalkMessagesPanicsOnInvalidMessages(t *testing.T) {
 					t.Fatalf("expected panic for %s", tc.name)
 				}
 			}()
-			WalkMessages([]models.Message{tc.msg}, MessageHandler{})
+			walkMessages([]models.Message{tc.msg}, messageHandler{})
 		})
 	}
 }
 
 func TestThoughtCacheBoundsSize(t *testing.T) {
-	var c ThoughtCache[string]
+	var c thoughtCache[string]
 	items := []string{"sig"}
 
 	for i := range maxCachedThoughts {
-		c.Put(fmt.Sprintf("call-%d", i), items)
+		c.put(fmt.Sprintf("call-%d", i), items)
 	}
 	// Adding one past the cap clears older entries and retains the newest.
-	c.Put("call-overflow", items)
-	if len(c.Get("call-0")) != 0 {
+	c.put("call-overflow", items)
+	if len(c.get("call-0")) != 0 {
 		t.Fatal("expected old entries to be cleared past cap")
 	}
-	if len(c.Get("call-overflow")) != 1 {
+	if len(c.get("call-overflow")) != 1 {
 		t.Fatal("expected newest entry to remain cached")
 	}
+}
+
+type sseFrame struct{ name, data string }
+
+func serveSSE(t *testing.T, frames []sseFrame) (*httptest.Server, *int) {
+	t.Helper()
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for _, f := range frames {
+			if f.name != "" {
+				fmt.Fprintf(w, "event: %s\n", f.name)
+			}
+			fmt.Fprintf(w, "data: %s\n\n", f.data)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func serveSSEData(t *testing.T, events []string) (*httptest.Server, *int) {
+	t.Helper()
+	frames := make([]sseFrame, len(events))
+	for i, data := range events {
+		frames[i] = sseFrame{data: data}
+	}
+	return serveSSE(t, frames)
+}
+
+func collectStream(c Model, ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event {
+	var got []models.Event
+	c.GenerateStream(ctx, instructions, tools, messages, func(ev models.Event) {
+		got = append(got, ev)
+	})
+	return got
 }

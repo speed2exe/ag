@@ -4,7 +4,7 @@
 // Types are organized into two sealed hierarchies:
 //   - Event: items streamed from LLM providers and core.Agent.Run.
 //   - Message: conversation history entries persisted by store.Store and
-//     translated by each LLM provider (llm/anthropic, llm/openai, llm/gemini).
+//     translated by each LLM provider in package llm.
 //
 // OutputErr and ToolCalls intentionally implement both Event and Message.
 package models
@@ -42,9 +42,7 @@ func (*OutputFnArgs) isEvent() {}
 
 // OutputErr reports an error from the LLM stream or runtime. It also implements
 // Message so stream errors are preserved in conversation history.
-type OutputErr struct {
-	Err string `json:"Err"`
-}
+type OutputErr struct{ Err string }
 
 func (*OutputErr) isEvent()   {}
 func (*OutputErr) isMessage() {}
@@ -94,47 +92,37 @@ type Spin struct{}
 func (*Spin) isEvent() {}
 
 // UserPrompt is a prompt submitted by the user.
-type UserPrompt struct {
-	Text string `json:"Text"`
-}
+type UserPrompt struct{ Text string }
 
 func (*UserPrompt) isMessage() {}
 
 // AgentReasoning is the accumulated reasoning/thinking text from a model turn.
-type AgentReasoning struct {
-	Reasoning string `json:"Reasoning"`
-}
+type AgentReasoning struct{ Reasoning string }
 
 func (*AgentReasoning) isMessage() {}
 
 // AgentResponse is the accumulated response text from a model turn.
-type AgentResponse struct {
-	Text string `json:"Text"`
-}
+type AgentResponse struct{ Text string }
 
 func (*AgentResponse) isMessage() {}
 
 // ToolCall holds a single tool invocation and its JSON-encoded result.
 type ToolCall struct {
-	CallId string `json:"CallId"`
-	Name   string `json:"Name"`
-	Args   string `json:"Args"`
-	Result string `json:"Result"`
+	CallId string
+	Name   string
+	Args   string
+	Result string
 }
 
 // ToolCalls is a batch of tool invocations executed in a single model turn.
 // It implements both Event (for streaming results) and Message (for history).
-type ToolCalls struct {
-	Items []*ToolCall `json:"Items"`
-}
+type ToolCalls struct{ Items []*ToolCall }
 
 func (*ToolCalls) isMessage() {}
 func (*ToolCalls) isEvent()   {}
 
 // Summary is a condensed handoff summary replacing older conversation history.
-type Summary struct {
-	Text string `json:"Text"`
-}
+type Summary struct{ Text string }
 
 func (*Summary) isMessage() {}
 
@@ -145,18 +133,6 @@ const (
 	LuaToolName     = "lua"
 	CompactToolName = "compact"
 )
-
-// BashInput is the JSON input schema for the bash built-in tool.
-type BashInput struct {
-	Command string `json:"command"`
-}
-
-// BashOutput is the JSON output returned by the bash built-in tool.
-type BashOutput struct {
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	ExitCode int    `json:"exit_code"`
-}
 
 // AgentInput is the JSON input schema for the agent (subagent) built-in tool.
 type AgentInput struct {
@@ -172,17 +148,4 @@ type AgentOutput struct {
 	Tokens           TokenUsage `json:",embed"`
 	LastResponseText string     `json:"last_response_text"`
 	Error            string     `json:"error,omitempty"`
-}
-
-// LuaInput is the JSON input schema for the lua built-in tool.
-type LuaInput struct {
-	Name   string `json:"name"`
-	Script string `json:"script"`
-}
-
-// LuaOutput is the JSON output returned by the lua built-in tool.
-type LuaOutput struct {
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
-	Result any    `json:"result,omitempty"`
 }

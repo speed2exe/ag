@@ -73,6 +73,34 @@ func newAgentExecutor(
 	}
 }
 
+// Before validates SendMessage / SendStreamingMessage parameters (output modes,
+// message parts, non-empty content) before a2asrv mutates any stored task.
+func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
+	if req == nil {
+		return ctx, nil, nil
+	}
+	sendReq, _ := req.Payload.(*a2a.SendMessageRequest)
+	if sendReq == nil {
+		return ctx, nil, nil
+	}
+	if sendReq.Message == nil {
+		return ctx, nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams)
+	}
+	var accepted []string
+	if sendReq.Config != nil {
+		accepted = sendReq.Config.AcceptedOutputModes
+	}
+	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message.Parts)
+	if err != nil {
+		return ctx, nil, err
+	}
+	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
+	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
+		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
+	}
+	return ctx, nil, nil
+}
+
 // Execute runs one agent turn for execCtx and emits A2A lifecycle, artifact,
 // and status update events.
 func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -101,13 +129,11 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 
 		streamCtx, cancelStream := context.WithCancel(runCtx)
 		defer cancelStream()
-		var inputReq atomic.Pointer[requestInputInput]
 		sink := &artifactSink{
 			runCtx:          runCtx,
 			cancelStream:    cancelStream,
 			execCtx:         execCtx,
 			outputMediaType: outputMediaType,
-			inputReq:        &inputReq,
 			yield:           yield,
 		}
 
@@ -116,9 +142,9 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		defer func() {
 			if !finished && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
 				if taskSubmitted {
-					sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+					sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
 				} else {
-					sink.emit(nil, errServerShuttingDown)
+					yield(nil, errServerShuttingDown)
 				}
 			}
 		}()
@@ -129,7 +155,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			}
 			submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
 			submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
-			if !sink.emit(submitted, nil) {
+			if !sink.emit(submitted) {
 				return
 			}
 			taskSubmitted = true
@@ -143,7 +169,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 		defer unlock()
-		if runCtx.Err() != nil || !sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+		if runCtx.Err() != nil || !sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil)) {
 			return
 		}
 
@@ -154,7 +180,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			}
 		}
 
-		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
+		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &sink.inputReq)
 		nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
 		if runCtx.Err() != nil || sink.stopped {
 			return
@@ -162,7 +188,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 
 		finish := func(ev a2a.Event) {
 			finished = true
-			sink.emit(ev, nil)
+			sink.emit(ev)
 		}
 
 		if sink.err != nil {
@@ -188,7 +214,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		if runCtx.Err() != nil {
 			return
 		}
-		if req := inputReq.Load(); req != nil {
+		if req := sink.inputReq.Load(); req != nil {
 			// Avoid duplicating the clarification question as a separate "response"
 			// artifact if nothing has been streamed out yet; if an artifact was
 			// already started, finalize it cleanly with LastChunk=true.
@@ -286,7 +312,7 @@ type artifactSink struct {
 	cancelStream    context.CancelFunc
 	execCtx         *a2asrv.ExecutorContext
 	outputMediaType string
-	inputReq        *atomic.Pointer[requestInputInput]
+	inputReq        atomic.Pointer[requestInputInput]
 	yield           func(a2a.Event, error) bool
 
 	pending      string
@@ -298,8 +324,8 @@ type artifactSink struct {
 	stopped      bool
 }
 
-func (a *artifactSink) emit(ev a2a.Event, err error) bool {
-	if !a.stopped && a.yield(ev, err) {
+func (a *artifactSink) emit(ev a2a.Event) bool {
+	if !a.stopped && a.yield(ev, nil) {
 		return true
 	}
 	a.stopped = true
@@ -317,18 +343,27 @@ func (a *artifactSink) handle(rawEv models.Event) {
 	case *models.Log:
 		if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
 			a.inSummary = ev.Kind == models.LogSummaryStart
-			a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil), nil)
+			a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil))
 		}
 	case *models.OutputText:
-		if a.inSummary || ev.Text == "" || (a.artifactID == "" && a.inputReq != nil && a.inputReq.Load() != nil) {
+		if a.inSummary || ev.Text == "" || (a.artifactID == "" && a.inputReq.Load() != nil) {
 			return
 		}
-		if err := a.writeText(ev.Text); err != nil {
-			a.err = err
-			if a.cancelStream != nil {
-				a.cancelStream()
+		if a.outputMediaType == jsonOutputMimeType {
+			if a.buf.Len()+len(ev.Text) > maxJSONBufferBytes {
+				a.err = errJSONResponseTooLarge
+				if a.cancelStream != nil {
+					a.cancelStream()
+				}
+				return
 			}
+			a.buf.WriteString(ev.Text)
+			return
 		}
+		if a.pending != "" && !a.emitArtifactPart(&a2a.Part{Content: a2a.Text(a.pending), MediaType: a.outputMediaType}, false) {
+			return
+		}
+		a.pending = ev.Text
 	case *models.ToolCalls:
 		a.inSummary = false
 		// In JSON mode, discard intermediate preamble text before tool calls so it
@@ -341,25 +376,10 @@ func (a *artifactSink) handle(rawEv models.Event) {
 		}
 		// Emit a lightweight working heartbeat (nil message avoids polluting
 		// task.History) to keep long tool loops alive under inactivity timeouts.
-		a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil), nil)
+		a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil))
 	case *models.OutputErr:
 		a.err = errors.New(ev.Err)
 	}
-}
-
-func (a *artifactSink) writeText(chunk string) error {
-	if a.outputMediaType == jsonOutputMimeType {
-		if a.buf.Len()+len(chunk) > maxJSONBufferBytes {
-			return errJSONResponseTooLarge
-		}
-		a.buf.WriteString(chunk)
-		return nil
-	}
-	if a.pending != "" && !a.emitArtifactPart(&a2a.Part{Content: a2a.Text(a.pending), MediaType: a.outputMediaType}, false) {
-		return nil
-	}
-	a.pending = chunk
-	return nil
 }
 
 func (a *artifactSink) finish(failed bool) bool {
@@ -398,54 +418,43 @@ func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
 		ev = a2a.NewArtifactUpdateEvent(a.execCtx, a.artifactID, part)
 	}
 	ev.LastChunk = last
-	return a.emit(ev, nil)
-}
-
-type lockEntry struct {
-	sem  chan struct{}
-	refs int
+	return a.emit(ev)
 }
 
 // keyedLock provides per-key context-aware mutual exclusion so operations on
 // the same key are serialized without blocking unrelated keys.
 type keyedLock struct {
 	mu      sync.Mutex
-	entries map[string]*lockEntry
+	entries map[string]chan struct{}
 }
 
 func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	k.mu.Lock()
-	if k.entries == nil {
-		k.entries = make(map[string]*lockEntry)
-	}
-	entry := k.entries[key]
-	if entry == nil {
-		entry = &lockEntry{sem: make(chan struct{}, 1)}
-		k.entries[key] = entry
-	}
-	entry.refs++
-	k.mu.Unlock()
-
-	release := func() {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		k.mu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(k.entries, key)
+		wait := k.entries[key]
+		if wait == nil {
+			if k.entries == nil {
+				k.entries = make(map[string]chan struct{})
+			}
+			ch := make(chan struct{})
+			k.entries[key] = ch
+			k.mu.Unlock()
+			return func() {
+				k.mu.Lock()
+				delete(k.entries, key)
+				k.mu.Unlock()
+				close(ch)
+			}, nil
 		}
 		k.mu.Unlock()
-	}
-	select {
-	case entry.sem <- struct{}{}:
-		return func() {
-			<-entry.sem
-			release()
-		}, nil
-	case <-ctx.Done():
-		release()
-		return nil, ctx.Err()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 

@@ -1,5 +1,4 @@
-// Package openai implements llm.Model using the OpenAI Responses API.
-package openai
+package llm
 
 import (
 	"cmp"
@@ -10,20 +9,17 @@ import (
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/responses"
-	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 )
 
-// Client implements llm.Model backed by the OpenAI Responses streaming API.
-type Client struct {
+type openaiClient struct {
 	client openai.Client
 	model  string
 }
 
-// New creates a new OpenAI Client from s.
-func New(s *setting.Settings) *Client {
+func newOpenAIClient(s *setting.Settings) *openaiClient {
 	var opts []option.RequestOption
 	if s.OpenAIApiKey != "" {
 		opts = append(opts, option.WithAPIKey(s.OpenAIApiKey))
@@ -31,14 +27,14 @@ func New(s *setting.Settings) *Client {
 	if s.OpenAIBaseURL != "" {
 		opts = append(opts, option.WithBaseURL(s.OpenAIBaseURL))
 	}
-	return &Client{
+	return &openaiClient{
 		client: openai.NewClient(opts...),
 		model:  s.OpenAIModel,
 	}
 }
 
 // GenerateStream streams an OpenAI Responses API generation as models.Event values.
-func (c *Client) GenerateStream(
+func (c *openaiClient) GenerateStream(
 	ctx context.Context,
 	instructions []string,
 	tools []*tool.Tool,
@@ -46,11 +42,11 @@ func (c *Client) GenerateStream(
 	emit func(models.Event),
 ) {
 	inputItems := toResponsesInput(messages)
-	provider.Stream(ctx, emit, func(send func(models.Event)) error {
+	runStream(ctx, emit, func(send func(models.Event)) error {
 		if len(inputItems) == 0 {
 			return errors.New("no non-empty messages to send to OpenAI API")
 		}
-		respTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
+		respTools, err := mapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
 			fn := &responses.FunctionToolParam{
 				Name:       t.Name,
 				Parameters: params,
@@ -71,7 +67,7 @@ func (c *Client) GenerateStream(
 			},
 			Tools: respTools,
 		}
-		if joined := provider.JoinInstructions(instructions); joined != "" {
+		if joined := joinInstructions(instructions); joined != "" {
 			params.Instructions = openai.String(joined)
 		}
 		stream := c.client.Responses.NewStreaming(ctx, params)
@@ -81,14 +77,14 @@ func (c *Client) GenerateStream(
 			usage     responses.ResponseUsage
 		)
 		defer func() {
-			provider.EmitUsage(send, models.TokenUsage{
+			emitUsage(send, models.TokenUsage{
 				InputTokens:           int(usage.InputTokens),
 				InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
 				OutputTokens:          int(usage.OutputTokens),
 				OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
 			})
 		}()
-		if err := provider.Drain(ctx, stream, func() error {
+		if err := drainStream(ctx, stream, func() error {
 			ev := stream.Current()
 			switch ev.Type {
 			case "response.output_text.delta":
@@ -136,16 +132,16 @@ func (c *Client) GenerateStream(
 
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
 	var input responses.ResponseInputParam
-	provider.WalkMessages(messages, provider.MessageHandler{
-		User: func(text string) {
+	walkMessages(messages, messageHandler{
+		user: func(text string) {
 			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleUser))
 		},
-		Assistant: func(text string) {
+		assistant: func(text string) {
 			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleAssistant))
 		},
-		ToolCalls: func(items []*models.ToolCall) {
+		toolCalls: func(items []*models.ToolCall) {
 			for _, tc := range items {
-				input = append(input, responses.ResponseInputItemParamOfFunctionCall(provider.NormalizeToolArgsJSON(tc.Args), tc.CallId, tc.Name))
+				input = append(input, responses.ResponseInputItemParamOfFunctionCall(normalizeToolArgsJSON(tc.Args), tc.CallId, tc.Name))
 			}
 			for _, tc := range items {
 				input = append(input, responses.ResponseInputItemParamOfFunctionCallOutput(tc.CallId, tc.Result))

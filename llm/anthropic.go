@@ -1,5 +1,4 @@
-// Package anthropic implements llm.Model using the Anthropic Messages API.
-package anthropic
+package llm
 
 import (
 	"cmp"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/speed2exe/ag/llm/internal/provider"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
@@ -22,20 +20,18 @@ const (
 	defaultThinkingBudgetTokens = int64(16000) // must be strictly less than defaultMaxTokens
 )
 
-// Client implements llm.Model backed by the Anthropic Messages streaming API.
-type Client struct {
+type anthropicClient struct {
 	client   anthropic.Client
 	model    string
-	thoughts provider.ThoughtCache[anthropic.ContentBlockParamUnion]
+	thoughts thoughtCache[anthropic.ContentBlockParamUnion]
 }
 
-// New creates a new Anthropic Client from s.
-func New(s *setting.Settings) *Client {
+func newAnthropicClient(s *setting.Settings) *anthropicClient {
 	var opts []option.RequestOption
 	if s.AnthropicBaseUrl != "" {
 		opts = append(opts, option.WithBaseURL(s.AnthropicBaseUrl))
 	}
-	return &Client{
+	return &anthropicClient{
 		client: anthropic.NewClient(opts...),
 		model:  s.AnthropicModel,
 	}
@@ -66,8 +62,8 @@ func (u *usageAccumulator) toModel() models.TokenUsage {
 	}
 }
 
-type streamState struct {
-	thoughts        *provider.ThoughtCache[anthropic.ContentBlockParamUnion]
+type anthropicStreamState struct {
+	thoughts        *thoughtCache[anthropic.ContentBlockParamUnion]
 	usage           usageAccumulator
 	stopReason      anthropic.StopReason
 	sawMessageStop  bool
@@ -78,13 +74,13 @@ type streamState struct {
 	pendingThoughts []anthropic.ContentBlockParamUnion
 }
 
-func (s *streamState) resetBlock() {
+func (s *anthropicStreamState) resetBlock() {
 	s.blockType = ""
 	s.thinking.Reset()
 	s.signature.Reset()
 }
 
-func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) models.Event {
+func (s *anthropicStreamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) models.Event {
 	switch anEvent.Type {
 	case "message_start":
 		u := anEvent.Message.Usage
@@ -112,7 +108,7 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 		case "tool_use":
 			if cb.ID != "" && cb.Name != "" {
 				s.blockType = "tool_use"
-				s.thoughts.Put(cb.ID, s.pendingThoughts)
+				s.thoughts.put(cb.ID, s.pendingThoughts)
 				s.pendingThoughts = nil
 				return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
 			}
@@ -159,7 +155,7 @@ func (s *streamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) mod
 }
 
 // GenerateStream streams a Messages API response as models.Event values.
-func (c *Client) GenerateStream(
+func (c *anthropicClient) GenerateStream(
 	ctx context.Context,
 	instructions []string,
 	tools []*tool.Tool,
@@ -167,11 +163,11 @@ func (c *Client) GenerateStream(
 	emit func(models.Event),
 ) {
 	anthropicMsgs := c.toAnthropicMessages(messages, len(tools) > 0)
-	provider.Stream(ctx, emit, func(send func(models.Event)) error {
+	runStream(ctx, emit, func(send func(models.Event)) error {
 		if len(anthropicMsgs) == 0 {
 			return errors.New("no non-empty messages to send to Anthropic API")
 		}
-		anthropicTools, err := provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
+		anthropicTools, err := mapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
 			// Drop non-functional JSON Schema metadata like $schema to keep
 			// ExtraFields deterministic for prompt caching.
 			delete(schema.ExtraFields, "$schema")
@@ -194,18 +190,18 @@ func (c *Client) GenerateStream(
 			MaxTokens:    defaultMaxTokens,
 			CacheControl: anthropic.NewCacheControlEphemeralParam(),
 		}
-		if joined := provider.JoinInstructions(instructions); joined != "" {
+		if joined := joinInstructions(instructions); joined != "" {
 			params.System = []anthropic.TextBlockParam{{Text: joined}}
 		}
 		if canEnableThinking(anthropicMsgs) {
 			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
 		}
 		stream := c.client.Messages.NewStreaming(ctx, params)
-		state := streamState{thoughts: &c.thoughts}
+		state := anthropicStreamState{thoughts: &c.thoughts}
 		defer func() {
-			provider.EmitUsage(send, state.usage.toModel())
+			emitUsage(send, state.usage.toModel())
 		}()
-		if err := provider.Drain(ctx, stream, func() error {
+		if err := drainStream(ctx, stream, func() error {
 			if out := state.handleEvent(stream.Current()); out != nil {
 				send(out)
 			}
@@ -262,7 +258,7 @@ func hasLeadingThought(blocks []anthropic.ContentBlockParamUnion) bool {
 	return len(blocks) > 0 && (blocks[0].OfThinking != nil || blocks[0].OfRedactedThinking != nil)
 }
 
-func (c *Client) toAnthropicMessages(messages []models.Message, allowToolBlocks bool) []anthropic.MessageParam {
+func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	appendRole := func(role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) {
 		if n := len(res); n > 0 && res[n-1].Role == role {
@@ -271,28 +267,28 @@ func (c *Client) toAnthropicMessages(messages []models.Message, allowToolBlocks 
 		}
 		res = append(res, anthropic.MessageParam{Role: role, Content: blocks})
 	}
-	provider.WalkMessages(messages, provider.MessageHandler{
-		RequireLeadingUser: true,
-		User: func(text string) {
+	walkMessages(messages, messageHandler{
+		requireLeadingUser: true,
+		user: func(text string) {
 			appendRole(anthropic.MessageParamRoleUser, anthropic.NewTextBlock(text))
 		},
-		Assistant: func(text string) {
+		assistant: func(text string) {
 			appendRole(anthropic.MessageParamRoleAssistant, anthropic.NewTextBlock(text))
 		},
-		ToolCalls: func(items []*models.ToolCall) {
+		toolCalls: func(items []*models.ToolCall) {
 			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			for i, tc := range items {
 				if !allowToolBlocks {
 					useBlocks = append(useBlocks, anthropic.NewTextBlock(
-						fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, provider.NormalizeToolArgsJSON(tc.Args)),
+						fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, normalizeToolArgsJSON(tc.Args)),
 					))
 					resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
 						fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
 					))
 					continue
 				}
-				if cached := c.thoughts.Get(tc.CallId); len(cached) > 0 {
+				if cached := c.thoughts.get(tc.CallId); len(cached) > 0 {
 					// Anthropic requires initial thinking/redacted_thinking blocks at
 					// the beginning of the assistant turn ahead of any text/tool_use.
 					if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
@@ -301,7 +297,7 @@ func (c *Client) toAnthropicMessages(messages []models.Message, allowToolBlocks 
 						useBlocks = append(useBlocks, cached...)
 					}
 				}
-				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, provider.ParseToolArgsMap(tc.Args), tc.Name))
+				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, parseToolArgsMap(tc.Args), tc.Name))
 				if tc.Result == "" {
 					// Avoid anthropic.NewToolResultBlock emitting an empty text block.
 					resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{

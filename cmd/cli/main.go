@@ -47,6 +47,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	defer rt.Close()
 
 	subObs := newSubagentObserver(p)
+	onRootEvent := subObs.eventFn(subObs.root)
 	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: subObs.Observe})
 	ctxId := resolveInitialContextId(rt.Store, settings)
 
@@ -55,7 +56,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
 
-		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, subObs.eventFn(subObs.root))
+		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, onRootEvent)
 		subObs.finishRoot(nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
@@ -186,17 +187,15 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.active = ep
 	o.mu.Unlock()
 
-	done := false
+	var once sync.Once
 	onDone := func(ctxID string) {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		if done {
-			return
-		}
-		done = true
-		o.finishLocked(ep, ctxID)
-		o.p.UnIndent()
-		o.active = prev
+		once.Do(func() {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			o.finishLocked(ep, ctxID)
+			o.p.UnIndent()
+			o.active = prev
+		})
 	}
 	return o.eventFn(ep), onDone
 }

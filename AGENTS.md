@@ -60,11 +60,9 @@ go build ./... && go vet ./... && go test -race ./...
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
   automatic/on-demand compaction (`compact.go`), and embedded compaction prompts
   (`prompts/*.md`).
-- `llm/` — `Model` interface (`llm.go`), shared provider helpers & generic
-  `ThoughtCache` (`llm/internal/provider/`), and provider clients:
-  - `llm/anthropic/` — Anthropic Messages API
-  - `llm/openai/` — OpenAI Responses API
-  - `llm/gemini/` — Gemini Interactions API
+- `llm/` — `Model` interface, factory, and shared streaming/history helpers &
+  generic `thoughtCache` (`llm.go`), plus provider clients (`anthropic.go`,
+  `openai.go`, `gemini.go`).
 - `render/` — Streaming ANSI terminal renderer, line-wrap/cursor rewriting, and
   tool-call formatting (`event_printer.go`, `EventPrinter`), ANSI sanitization
   (`sanitize.go`), and Markdown/JSON/YAML/code formatting (`markdown.go`).
@@ -110,18 +108,16 @@ go build ./... && go vet ./... && go test -race ./...
   `render`; `tool/builtin` also does not import `core` (`builtin.Compact` accepts
   a request callback wired in `app/app.go`). CLI terminal rendering is
   injected via `app.AgentOptions.SubagentObserver`.
-- **Provider subpackage boundary**: `llm` imports `llm/anthropic`, `llm/openai`,
-  and `llm/gemini`, so provider subpackages cannot import `llm`; shared provider
-  helpers live in `llm/internal/provider`.
 - **Adding `models.Message` or `models.Event` types**:
   - New `models.Message` types must be registered in `store/store.go`
-    (`messageKind` and `messageFactories`) and handled in all three providers (`llm/anthropic`,
-    `llm/openai`, `llm/gemini`) — providers panic and `SaveContext` returns an
-    error on unknown message types.
+    (`messageKind` and `messageFactories`) and handled in `llm.walkMessages`
+    (`llm/llm.go`) — providers panic and `SaveContext` returns an error on
+    unknown message types.
   - New `models.Event` types should be checked against `core/core.go`
     (`runModelStep`) and `render/event_printer.go` (`EventPrinter`).
-- **Adding a built-in tool**: Define its name constant and input/output structs
-  in `models/models.go`, build it with `tool.NewJSONTool` in `tool/builtin/`
+- **Adding a built-in tool**: Define its name constant (and any cross-package
+  I/O structs) in `models/models.go`, keep tool-private I/O structs unexported
+  in `tool/builtin/`, build it with `tool.NewJSONTool` in `tool/builtin/`
   (JSON schema is derived automatically via
   `github.com/google/jsonschema-go/jsonschema` from `json` and `jsonschema`
   struct tags), and register it in `(*Runtime).NewAgent` in `app/app.go`.
