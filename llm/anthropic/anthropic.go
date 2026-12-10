@@ -167,42 +167,39 @@ func (c *Client) GenerateStream(
 	emit func(models.Event),
 ) {
 	anthropicMsgs := c.toAnthropicMessages(messages, len(tools) > 0)
-	if len(anthropicMsgs) == 0 {
-		provider.EmitError(emit, errors.New("no non-empty messages to send to Anthropic API"))
-		return
-	}
-	anthropicTools, err := provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
-		// Drop non-functional JSON Schema metadata like $schema to keep
-		// ExtraFields deterministic for prompt caching.
-		delete(schema.ExtraFields, "$schema")
-		tp := &anthropic.ToolParam{
-			InputSchema: schema,
-			Name:        t.Name,
-		}
-		if t.Description != "" {
-			tp.Description = anthropic.String(t.Description)
-		}
-		return anthropic.ToolUnionParam{OfTool: tp}
-	})
-	if err != nil {
-		provider.EmitError(emit, err)
-		return
-	}
-	params := anthropic.MessageNewParams{
-		Messages:     anthropicMsgs,
-		Model:        c.model,
-		Tools:        anthropicTools,
-		MaxTokens:    defaultMaxTokens,
-		CacheControl: anthropic.NewCacheControlEphemeralParam(),
-	}
-	if joined := provider.JoinInstructions(instructions); joined != "" {
-		params.System = []anthropic.TextBlockParam{{Text: joined}}
-	}
-	if canEnableThinking(anthropicMsgs) {
-		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
-	}
-
 	provider.Stream(ctx, emit, func(send func(models.Event)) error {
+		if len(anthropicMsgs) == 0 {
+			return errors.New("no non-empty messages to send to Anthropic API")
+		}
+		anthropicTools, err := provider.MapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
+			// Drop non-functional JSON Schema metadata like $schema to keep
+			// ExtraFields deterministic for prompt caching.
+			delete(schema.ExtraFields, "$schema")
+			tp := &anthropic.ToolParam{
+				InputSchema: schema,
+				Name:        t.Name,
+			}
+			if t.Description != "" {
+				tp.Description = anthropic.String(t.Description)
+			}
+			return anthropic.ToolUnionParam{OfTool: tp}
+		})
+		if err != nil {
+			return err
+		}
+		params := anthropic.MessageNewParams{
+			Messages:     anthropicMsgs,
+			Model:        c.model,
+			Tools:        anthropicTools,
+			MaxTokens:    defaultMaxTokens,
+			CacheControl: anthropic.NewCacheControlEphemeralParam(),
+		}
+		if joined := provider.JoinInstructions(instructions); joined != "" {
+			params.System = []anthropic.TextBlockParam{{Text: joined}}
+		}
+		if canEnableThinking(anthropicMsgs) {
+			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
+		}
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		state := streamState{thoughts: &c.thoughts}
 		defer func() {

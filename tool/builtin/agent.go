@@ -38,7 +38,6 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 
 			var (
 				obsEvent       func(models.Event)
-				onDone         func(string)
 				persistedCtxId string
 				tokens         models.TokenUsage
 				textBuf        strings.Builder
@@ -47,15 +46,15 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 				inSummary      bool
 			)
 			if observe != nil {
+				var onDone func(string)
 				obsEvent, onDone = observe()
-				defer func() {
-					if onDone != nil {
-						onDone(persistedCtxId)
-					}
-				}()
+				if onDone != nil {
+					defer func() { onDone(persistedCtxId) }()
+				}
 			}
 
-			ctxID, err := run(ctx, strings.TrimSpace(input.ContextId), input.ToolNames, input.SkillPaths, input.Prompts, func(event models.Event) {
+			var err error
+			persistedCtxId, err = run(ctx, strings.TrimSpace(input.ContextId), input.ToolNames, input.SkillPaths, input.Prompts, func(event models.Event) {
 				if obsEvent != nil {
 					obsEvent(event)
 				}
@@ -90,11 +89,7 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 					lastErr = e
 				}
 			})
-			persistedCtxId = ctxID
-			if err != nil {
-				return nil, err
-			}
-			if err := ctx.Err(); err != nil {
+			if err := cmp.Or(err, ctx.Err()); err != nil {
 				return nil, err
 			}
 			out := &models.AgentOutput{

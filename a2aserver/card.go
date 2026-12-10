@@ -64,7 +64,6 @@ func buildAgentCards(
 
 	if hasExtended {
 		extendedCard = new(*publicCard)
-		extendedCard.Skills = slices.Clone(publicCard.Skills)
 		if s.A2aServerExtendedCardPath != "" {
 			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err
@@ -75,7 +74,7 @@ func buildAgentCards(
 				toolNames = append(toolNames, t.Name)
 			}
 			slices.Sort(toolNames)
-			extendedCard.Skills = append(extendedCard.Skills, a2a.AgentSkill{
+			extendedCard.Skills = append(slices.Clone(publicCard.Skills), a2a.AgentSkill{
 				ID:          "agent_tools",
 				Name:        "Agent Tools",
 				Description: "Authenticated tool capabilities available to this agent: " + strings.Join(toolNames, ", "),
@@ -162,7 +161,7 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		}
 		usedIDs[id] = true
 
-		tags := slices.Clone(meta.Tags)
+		tags := meta.Tags
 		if meta.Category != "" && !slices.Contains(tags, meta.Category) {
 			tags = append(tags, meta.Category)
 		}

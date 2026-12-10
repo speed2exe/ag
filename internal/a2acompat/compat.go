@@ -5,7 +5,6 @@ package a2acompat
 
 import (
 	"cmp"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"slices"
 
@@ -30,19 +29,14 @@ func ParseAgentCard(body []byte) (*a2a.AgentCard, error) {
 		URL                 string              `json:"url"`
 		PreferredTransport  string              `json:"preferredTransport"`
 		ProtocolVersion     a2a.ProtocolVersion `json:"protocolVersion"`
-		SupportedInterfaces []jsontext.Value    `json:"supportedInterfaces"`
+		SupportedInterfaces []any               `json:"supportedInterfaces"`
 	}
 	if err := json.Unmarshal(body, &legacy); err == nil && len(legacy.SupportedInterfaces) == 0 && legacy.URL != "" && legacy.PreferredTransport == "" {
-		hasPrimary := slices.ContainsFunc(card.SupportedInterfaces, func(iface *a2a.AgentInterface) bool {
-			return iface != nil && iface.URL == legacy.URL
+		card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2a.AgentInterface{
+			URL:             legacy.URL,
+			ProtocolBinding: a2a.TransportProtocolJSONRPC,
+			ProtocolVersion: cmp.Or(legacy.ProtocolVersion, a2av0.Version),
 		})
-		if !hasPrimary {
-			card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2a.AgentInterface{
-				URL:             legacy.URL,
-				ProtocolBinding: a2a.TransportProtocolJSONRPC,
-				ProtocolVersion: cmp.Or(legacy.ProtocolVersion, a2av0.Version),
-			})
-		}
 	}
 	return card, nil
 }

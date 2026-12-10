@@ -54,9 +54,8 @@ func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 		return false
 	}
 	r.mu.Lock()
-	_, ok := r.ctxScope[contextId]
-	r.mu.Unlock()
-	return ok
+	defer r.mu.Unlock()
+	return r.ctxScope[contextId]
 }
 
 // turnRunner holds all mutable state for a single Agent.Run invocation:
@@ -70,7 +69,7 @@ type turnRunner struct {
 	step     int
 
 	mu               sync.Mutex
-	ctxScope         map[string]struct{}
+	ctxScope         map[string]bool
 	compactRequested bool
 	compactNotes     []string
 }
@@ -78,9 +77,9 @@ type turnRunner struct {
 func (r *turnRunner) allowContext(contextId string) {
 	r.mu.Lock()
 	if r.ctxScope == nil {
-		r.ctxScope = make(map[string]struct{})
+		r.ctxScope = make(map[string]bool)
 	}
-	r.ctxScope[contextId] = struct{}{}
+	r.ctxScope[contextId] = true
 	r.mu.Unlock()
 }
 
@@ -88,9 +87,7 @@ func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if r.onEvent != nil {
-		r.onEvent(ev)
-	}
+	r.emitAlways(ev)
 	return true
 }
 
@@ -138,7 +135,7 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 // conversation ctxId, invoking onEvent for each streaming models.Event.
 //
 // It returns the persisted context ID (or "" if nothing was persisted).
-func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(models.Event)) (savedCtxId string) {
+func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(models.Event)) string {
 	if ctx.Err() != nil {
 		return ""
 	}
@@ -150,25 +147,23 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 	}
 
 	runner.messages = append(runner.messages, &models.UserPrompt{Text: prompt})
-	if a.Store != nil {
-		newCtxId := time.Now().Format(time.RFC3339Nano) + "-" + rand.Text()[:8]
-		defer func() {
-			if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
-				msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
-				slog.Error(msg)
-				runner.emitAlways(&models.Log{Text: msg, Kind: models.LogWarn})
-				return
-			}
-			slog.Info("saved context", "id", newCtxId)
-			savedCtxId = newCtxId
-			if parent := turnFromContext(ctx); parent != nil {
-				parent.allowContext(newCtxId)
-			}
-		}()
-	}
-
 	runner.runToolLoop(ctx)
-	return ""
+
+	if a.Store == nil {
+		return ""
+	}
+	newCtxId := time.Now().Format(time.RFC3339Nano) + "-" + rand.Text()[:8]
+	if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
+		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
+		slog.Error(msg)
+		runner.emitAlways(&models.Log{Text: msg, Kind: models.LogWarn})
+		return ""
+	}
+	slog.Info("saved context", "id", newCtxId)
+	if parent := turnFromContext(ctx); parent != nil {
+		parent.allowContext(newCtxId)
+	}
+	return newCtxId
 }
 
 // runToolLoop executes repeated LLM calls and tool invocations until the model
@@ -183,10 +178,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 	}
 	for {
-		if ctx.Err() != nil {
-			return
-		}
-		if !r.maybeCompactMessages(ctx) {
+		if ctx.Err() != nil || !r.maybeCompactMessages(ctx) {
 			return
 		}
 

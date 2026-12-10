@@ -26,7 +26,7 @@ func main() {
 }
 
 func mainErr(ctx context.Context, p *printer.Printer) error {
-	settings, err := setting.InitA2AServer()
+	settings, err := setting.Init(true)
 	if err != nil {
 		return err
 	}

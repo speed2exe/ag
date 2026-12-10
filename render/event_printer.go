@@ -49,7 +49,7 @@ type EventPrinter struct {
 	toolCallName    string
 
 	totalTokens models.TokenUsage
-	stopSpin    func()
+	spinStop    chan struct{}
 }
 
 // NewEventPrinter returns an EventPrinter writing to p.
@@ -58,13 +58,14 @@ func NewEventPrinter(p *printer.Printer) *EventPrinter {
 }
 
 func (ep *EventPrinter) spin() {
-	if !ep.printer.IsTTY() || ep.stopSpin != nil {
+	if !ep.printer.IsTTY() || ep.spinStop != nil {
 		return
 	}
-	stop, done := make(chan struct{}), make(chan struct{})
+	stop := make(chan struct{})
+	ep.spinStop = stop
 	start := time.Now()
 	go func() {
-		defer close(done)
+		defer close(stop)
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
 		printElapsed := func(suffix string) {
@@ -82,16 +83,13 @@ func (ep *EventPrinter) spin() {
 			}
 		}
 	}()
-	ep.stopSpin = func() {
-		close(stop)
-		<-done
-	}
 }
 
 func (ep *EventPrinter) stopSpinner() {
-	if ep.stopSpin != nil {
-		ep.stopSpin()
-		ep.stopSpin = nil
+	if ep.spinStop != nil {
+		ep.spinStop <- struct{}{}
+		<-ep.spinStop
+		ep.spinStop = nil
 	}
 }
 
@@ -278,30 +276,8 @@ func unmarshalJSON[T any](raw, label string) (T, bool) {
 	return v, true
 }
 
-func formatCommandOutput(exitCode int, stderr, stdout string, result any) string {
-	var sb strings.Builder
-	if exitCode != 0 {
-		fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, exitCode, printer.Reset)
-	}
-	if stderr != "" {
-		fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(stderr), printer.Reset)
-	}
-	sb.WriteString(sanitizeTerminal(stdout))
-	if result != nil {
-		if stdout != "" {
-			sb.WriteByte('\n')
-		}
-		if encoded, err := json.Marshal(result, json.Deterministic(true)); err != nil {
-			slog.Error("failed to marshal Lua result", "err", err)
-		} else {
-			sb.WriteString(sanitizeTerminal(string(encoded)))
-		}
-	}
-	return sb.String()
-}
-
 func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
-	formatted, ok := "", false
+	var formatted string
 	switch toolCall.Name {
 	case models.BashToolName, models.LuaToolName:
 		type cmdOut struct {
@@ -310,9 +286,30 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 			ExitCode int    `json:"exit_code"`
 			Result   any    `json:"result"`
 		}
-		if out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output"); parsed {
-			formatted, ok = formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, out.Result), true
+		out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output")
+		if !parsed {
+			formatted = sanitizeTerminal(toolCall.Result)
+			break
 		}
+		var sb strings.Builder
+		if out.ExitCode != 0 {
+			fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, out.ExitCode, printer.Reset)
+		}
+		if out.Stderr != "" {
+			fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(out.Stderr), printer.Reset)
+		}
+		sb.WriteString(sanitizeTerminal(out.Stdout))
+		if out.Result != nil {
+			if out.Stdout != "" {
+				sb.WriteByte('\n')
+			}
+			if encoded, err := json.Marshal(out.Result, json.Deterministic(true)); err != nil {
+				slog.Error("failed to marshal Lua result", "err", err)
+			} else {
+				sb.WriteString(sanitizeTerminal(string(encoded)))
+			}
+		}
+		formatted = sb.String()
 	case models.AgentToolName:
 		if out, parsed := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); parsed {
 			// Subagent output was already streamed interactively via SubagentObserver;
@@ -320,8 +317,8 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 			ep.totalTokens.Add(out.Tokens)
 			return
 		}
-	}
-	if !ok {
+		formatted = sanitizeTerminal(toolCall.Result)
+	default:
 		formatted = sanitizeTerminal(toolCall.Result)
 	}
 	ep.printer.Print(printer.ColorGreen, "< ", printer.Reset, strings.TrimRightFunc(formatted, unicode.IsSpace), "\n")
@@ -332,24 +329,24 @@ func (ep *EventPrinter) finishFnArgs() {
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
 
-	if ok {
-		var code, header string
-		switch toolName {
-		case models.BashToolName:
-			if input, parsed := unmarshalJSON[models.BashInput](rawArgs, toolName+" input"); parsed {
-				code, header = input.Command, printer.ColorBlue+"$ "+printer.Reset
-			}
-		case models.LuaToolName:
-			if input, parsed := unmarshalJSON[models.LuaInput](rawArgs, "lua input"); parsed {
-				code, header = input.Script, printer.ColorPurple+"$ "+sanitizeTerminal(input.Name)+printer.Reset+"\n"
-			}
+	if ok && (toolName == models.BashToolName || toolName == models.LuaToolName) {
+		type codeArgs struct {
+			Command string `json:"command"`
+			Name    string `json:"name"`
+			Script  string `json:"script"`
 		}
-		if header != "" && ep.rewriteTTY(
-			sanitizeTerminal(rawArgs),
-			fencedCodeBlock(toolName, sanitizeTerminal(code)),
-			len(toolName), true, toolName+" code block", header,
-		) {
-			return
+		if in, parsed := unmarshalJSON[codeArgs](rawArgs, toolName+" input"); parsed {
+			code, header := in.Command, printer.ColorBlue+"$ "+printer.Reset
+			if toolName == models.LuaToolName {
+				code, header = in.Script, printer.ColorPurple+"$ "+sanitizeTerminal(in.Name)+printer.Reset+"\n"
+			}
+			if ep.rewriteTTY(
+				sanitizeTerminal(rawArgs),
+				fencedCodeBlock(toolName, sanitizeTerminal(code)),
+				len(toolName), true, toolName+" code block", header,
+			) {
+				return
+			}
 		}
 	}
 	ep.printer.Print(printer.Reset, "\n")

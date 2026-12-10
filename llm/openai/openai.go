@@ -46,37 +46,34 @@ func (c *Client) GenerateStream(
 	emit func(models.Event),
 ) {
 	inputItems := toResponsesInput(messages)
-	if len(inputItems) == 0 {
-		provider.EmitError(emit, errors.New("no non-empty messages to send to OpenAI API"))
-		return
-	}
-	respTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
-		fn := &responses.FunctionToolParam{
-			Name:       t.Name,
-			Parameters: params,
-			Strict:     openai.Bool(false),
-		}
-		if t.Description != "" {
-			fn.Description = openai.String(t.Description)
-		}
-		return responses.ToolUnionParam{OfFunction: fn}
-	})
-	if err != nil {
-		provider.EmitError(emit, err)
-		return
-	}
-	params := responses.ResponseNewParams{
-		Model: c.model,
-		Input: responses.ResponseNewParamsInputUnion{
-			OfInputItemList: inputItems,
-		},
-		Tools: respTools,
-	}
-	if joined := provider.JoinInstructions(instructions); joined != "" {
-		params.Instructions = openai.String(joined)
-	}
-
 	provider.Stream(ctx, emit, func(send func(models.Event)) error {
+		if len(inputItems) == 0 {
+			return errors.New("no non-empty messages to send to OpenAI API")
+		}
+		respTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) responses.ToolUnionParam {
+			fn := &responses.FunctionToolParam{
+				Name:       t.Name,
+				Parameters: params,
+				Strict:     openai.Bool(false),
+			}
+			if t.Description != "" {
+				fn.Description = openai.String(t.Description)
+			}
+			return responses.ToolUnionParam{OfFunction: fn}
+		})
+		if err != nil {
+			return err
+		}
+		params := responses.ResponseNewParams{
+			Model: c.model,
+			Input: responses.ResponseNewParamsInputUnion{
+				OfInputItemList: inputItems,
+			},
+			Tools: respTools,
+		}
+		if joined := provider.JoinInstructions(instructions); joined != "" {
+			params.Instructions = openai.String(joined)
+		}
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		var (
 			refusal   string

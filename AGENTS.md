@@ -72,8 +72,8 @@ go build ./... && go vet ./... && go test -race ./...
   structs (`models.go`).
 - `tool/` — `Tool` definition, `NewJSONTool`, and `SortedListFromMap`
   (`tool.go`), and implementations:
-  - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (C Lua bridge in
-    `lua_bridge.h`/`lua_bridge.c`, runner and value decoder in `lua.go`),
+  - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (inline CGo bridge,
+    runner, and value decoder in `lua.go`),
     `compact` (wired via callback; does not import `core`)
   - `tool/mcp/` — MCP server config loader, transport/session client, and tool
     adapters (`client.go`) for `stdio`, `http`, `sse`
@@ -84,8 +84,8 @@ go build ./... && go vet ./... && go test -race ./...
     accessor, and instruction builder (`skill.go`)
 - `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
   card path constant used by `tool/a2a` and `a2aserver`.
-- `setting/` — Settings struct, defaults, and CLI/env parsing (`setting.go`),
-  plus stdlib `flag.FlagSet` registration (`flags.go`).
+- `setting/` — Settings struct, stdlib `flag.FlagSet` registration, defaults,
+  and CLI/env parsing (`setting.go`).
 - `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
   CGo required) for snapshot conversation contexts, session key mappings, and
   interactive prompt history, with `ErrContextNotFound` sentinel.
@@ -101,7 +101,7 @@ go build ./... && go vet ./... && go test -race ./...
   third-party type that requires v1 semantics (such as `a2a-go` types).
 - **CGo mandatory**: Compilation requires `CGO_ENABLED=1` (there are no `!cgo`
   fallbacks). `store/` (`github.com/mattn/go-sqlite3`), `readline/` (GNU
-  `readline`), and `tool/builtin/lua*.{go,c,h}` (C `lua`) all require CGo
+  `readline`), and `tool/builtin/lua.go` (C `lua`) all require CGo
   (`//go:build cgo`).
 - **Explicit dependency wiring**: `core.Agent` receives its `Model`, optional
   `ContextStore`, `Tools`, `Instructions`, and step/message limits directly as
@@ -136,4 +136,4 @@ go build ./... && go vet ./... && go test -race ./...
   their parent's permissions.
 - **Settings & CLI flags**: Uses stdlib `flag.FlagSet` with automatic `AG_*`
   environment variable fallback (CLI flags override env vars). Register new
-  options in `(*Settings).flagSet` in `setting/flags.go`.
+  options in `(*Settings).flagSet` in `setting/setting.go`.

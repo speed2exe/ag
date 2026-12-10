@@ -154,9 +154,6 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	}
 
 	trimmed := strings.TrimSpace(target)
-	if trimmed == "" {
-		return nil, fmt.Errorf("unknown A2A agent %q; available agents: %s", target, c.summary())
-	}
 	key := normalizeURL(trimmed)
 
 	var ifaceMatch, nameMatch *agent
@@ -316,7 +313,11 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 		rawURL = "grpc://" + rawURL
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" {
+	if err != nil {
+		return "", "", false, false
+	}
+	host = u.Hostname()
+	if host == "" {
 		return "", "", false, false
 	}
 	if schemelessGRPC {
@@ -324,23 +325,18 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || err != nil || port == 0 {
 			return "", "", false, false
 		}
-		host = u.Hostname()
 		addr, addrErr := netip.ParseAddr(host)
 		loopback := strings.EqualFold(host, "localhost") || (addrErr == nil && addr.IsLoopback())
 		return host, u.Host, !loopback, true
 	}
 	var defaultPort string
-	switch u.Scheme {
-	case "https", "grpcs":
+	switch {
+	case u.Scheme == "https", u.Scheme == "grpcs" && protocol == a2acore.TransportProtocolGRPC:
 		useTLS, defaultPort = true, "443"
-	case "http", "grpc":
+	case u.Scheme == "http", u.Scheme == "grpc" && protocol == a2acore.TransportProtocolGRPC:
 		useTLS, defaultPort = false, "80"
 	default:
 		return "", "", false, false
 	}
-	if (u.Scheme == "grpc" || u.Scheme == "grpcs") && protocol != a2acore.TransportProtocolGRPC {
-		return "", "", false, false
-	}
-	host = u.Hostname()
 	return host, net.JoinHostPort(host, cmp.Or(u.Port(), defaultPort)), useTLS, true
 }

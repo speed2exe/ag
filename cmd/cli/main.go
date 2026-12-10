@@ -35,7 +35,7 @@ func main() {
 }
 
 func mainErr(ctx context.Context, p *printer.Printer) error {
-	settings, err := setting.Init()
+	settings, err := setting.Init(false)
 	if err != nil {
 		return err
 	}
@@ -55,9 +55,8 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
 
-		nextCtxId := subObs.runRoot(func(onEvent func(models.Event)) string {
-			return agent.Run(turnCtx, ctxId, userPrompt, onEvent)
-		})
+		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, subObs.eventFn(subObs.root))
+		subObs.finishRoot(nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
 		}
@@ -164,16 +163,18 @@ func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
 	}
 }
 
-func (o *subagentObserver) runRoot(run func(onEvent func(models.Event)) string) string {
-	nextCtxId := run(func(ev models.Event) {
+func (o *subagentObserver) eventFn(ep *render.EventPrinter) func(models.Event) {
+	return func(ev models.Event) {
 		o.mu.Lock()
-		o.root.Print(ev)
-		o.mu.Unlock()
-	})
+		defer o.mu.Unlock()
+		ep.Print(ev)
+	}
+}
+
+func (o *subagentObserver) finishRoot(ctxID string) {
 	o.mu.Lock()
-	o.finishLocked(o.root, nextCtxId)
-	o.mu.Unlock()
-	return nextCtxId
+	defer o.mu.Unlock()
+	o.finishLocked(o.root, ctxID)
 }
 
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
@@ -185,20 +186,17 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	o.active = ep
 	o.mu.Unlock()
 
-	var once sync.Once
-	onEvent := func(ev models.Event) {
+	done := false
+	onDone := func(ctxID string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		ep.Print(ev)
+		if done {
+			return
+		}
+		done = true
+		o.finishLocked(ep, ctxID)
+		o.p.UnIndent()
+		o.active = prev
 	}
-	onDone := func(ctxID string) {
-		once.Do(func() {
-			o.mu.Lock()
-			defer o.mu.Unlock()
-			o.finishLocked(ep, ctxID)
-			o.p.UnIndent()
-			o.active = prev
-		})
-	}
-	return onEvent, onDone
+	return o.eventFn(ep), onDone
 }

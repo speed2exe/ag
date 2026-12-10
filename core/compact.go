@@ -46,10 +46,10 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		return true
 	}
 
-	summary, ok := r.trySummarize(ctx,
+	summary, ok := r.summarize(ctx,
 		promptBeforeLastUserPrompt,
-		"summarize", "summarizing",
-		"Summarizing messages before last user prompt to reduce context length...")
+		"Summarizing messages before last user prompt to reduce context length...",
+		false)
 	if !ok {
 		return false
 	}
@@ -94,17 +94,17 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 		return true
 	}
 
-	action, verb, prompt := "summarize", "summarizing", promptAfterLastUserPrompt
+	prompt := promptAfterLastUserPrompt
 	startLog := "Summarizing messages after last user prompt to reduce context length..."
 	if requested {
-		action, verb, prompt = "compact", "compacting", promptCompact
+		prompt = promptCompact
 		startLog = "Compacting conversation messages..."
 		if len(notes) > 0 {
 			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + strings.Join(notes, "\n")
 		}
 	}
 
-	summary, ok := r.trySummarize(ctx, prompt, action, verb, startLog)
+	summary, ok := r.summarize(ctx, prompt, startLog, requested)
 	if !ok {
 		return false
 	}
@@ -160,67 +160,60 @@ func lastMessageIndex(messages []models.Message, match func(models.Message) bool
 	return -1
 }
 
-func (r *turnRunner) trySummarize(ctx context.Context, summaryPrompt, action, verb, startLog string) (*models.Summary, bool) {
-	summary, err := r.summarizeMessagesWithPrompt(ctx, summaryPrompt, verb, startLog)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, false
-		}
-		r.warnf(ctx, "failed to %s messages: %v", action, err)
-		return nil, true
-	}
-	return summary, true
-}
-
-func (r *turnRunner) summarizeMessagesWithPrompt(
-	ctx context.Context,
-	summaryPrompt, verb, startLog string,
-) (summary *models.Summary, retErr error) {
+func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog string, compact bool) (*models.Summary, bool) {
 	if !r.emit(ctx, &models.Log{Text: startLog, Kind: models.LogSummaryStart}) {
-		return nil, ctx.Err()
+		return nil, false
 	}
-	defer func() {
-		status := "Finished"
-		switch {
-		case retErr == nil:
-		case ctx.Err() != nil:
-			status = "Cancelled"
-		default:
-			status = "Failed"
-		}
-		r.emitAlways(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
-	}()
-	if !r.emit(ctx, &models.Spin{}) {
-		return nil, ctx.Err()
+	action, verb := "summarize", "summarizing"
+	if compact {
+		action, verb = "compact", "compacting"
 	}
 
-	// Pass the active instructions and tools alongside the cloned history so
-	// provider prompt caches remain warm instead of re-prefilling from scratch.
-	request := append(slices.Clip(r.messages), &models.UserPrompt{Text: summaryPrompt})
 	var (
 		sb     strings.Builder
 		sumErr error
 	)
-	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request, func(e models.Event) {
-		if sumErr != nil || ctx.Err() != nil {
-			return
-		}
-		switch ev := e.(type) {
-		case *models.OutputText:
-			if r.emit(ctx, ev) {
-				sb.WriteString(ev.Text)
+	if r.emit(ctx, &models.Spin{}) {
+		// Pass the active instructions and tools alongside the cloned history so
+		// provider prompt caches remain warm instead of re-prefilling from scratch.
+		request := append(slices.Clip(r.messages), &models.UserPrompt{Text: summaryPrompt})
+		r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request, func(e models.Event) {
+			if sumErr != nil || ctx.Err() != nil {
+				return
 			}
-		case *models.TokenUsage, *models.OutputReasoning:
-			r.emit(ctx, ev)
-		case *models.OutputErr:
-			sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
-		}
-	})
-	if err := cmp.Or(ctx.Err(), sumErr); err != nil {
-		return nil, err
+			switch ev := e.(type) {
+			case *models.OutputText:
+				if r.emit(ctx, ev) {
+					sb.WriteString(ev.Text)
+				}
+			case *models.TokenUsage, *models.OutputReasoning:
+				r.emit(ctx, ev)
+			case *models.OutputErr:
+				sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
+			}
+		})
 	}
-	if strings.TrimSpace(sb.String()) == "" {
-		return nil, errors.New("summarization produced empty output")
+
+	err := cmp.Or(ctx.Err(), sumErr)
+	if err == nil && strings.TrimSpace(sb.String()) == "" {
+		err = errors.New("summarization produced empty output")
 	}
-	return &models.Summary{Text: sb.String()}, nil
+	status := "Finished"
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		status = "Cancelled"
+	default:
+		status = "Failed"
+	}
+	r.emitAlways(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
+
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	if err != nil {
+		r.warnf(ctx, "failed to %s messages: %v", action, err)
+		return nil, true
+	}
+	return &models.Summary{Text: sb.String()}, true
 }

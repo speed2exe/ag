@@ -99,21 +99,26 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		}
 		defer cleanupRun()
 
-		var yieldStopped, finished bool
-		taskSubmitted := execCtx.StoredTask != nil
-		emit := func(ev a2a.Event, err error) bool {
-			if !yieldStopped && yield(ev, err) {
-				return true
-			}
-			yieldStopped = true
-			return false
+		streamCtx, cancelStream := context.WithCancel(runCtx)
+		defer cancelStream()
+		var inputReq atomic.Pointer[requestInputInput]
+		sink := &artifactSink{
+			runCtx:          runCtx,
+			cancelStream:    cancelStream,
+			execCtx:         execCtx,
+			outputMediaType: outputMediaType,
+			inputReq:        &inputReq,
+			yield:           yield,
 		}
+
+		var finished bool
+		taskSubmitted := execCtx.StoredTask != nil
 		defer func() {
 			if !finished && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
 				if taskSubmitted {
-					emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+					sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
 				} else {
-					emit(nil, errServerShuttingDown)
+					sink.emit(nil, errServerShuttingDown)
 				}
 			}
 		}()
@@ -124,7 +129,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			}
 			submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
 			submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
-			if !emit(submitted, nil) {
+			if !sink.emit(submitted, nil) {
 				return
 			}
 			taskSubmitted = true
@@ -138,14 +143,9 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 		defer unlock()
-		if runCtx.Err() != nil || !emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+		if runCtx.Err() != nil || !sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
 			return
 		}
-
-		streamCtx, cancelStream := context.WithCancel(runCtx)
-		defer cancelStream()
-		var inputReq atomic.Pointer[requestInputInput]
-		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
 
 		var prevAgCtxID string
 		if e.store != nil {
@@ -154,33 +154,22 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			}
 		}
 
-		sink := &artifactSink{
-			execCtx:         execCtx,
-			outputMediaType: outputMediaType,
-			yield:           emit,
-		}
-
-		consumer := &eventConsumer{
-			runCtx:       runCtx,
-			cancelStream: cancelStream,
-			sink:         sink,
-			inputReq:     &inputReq,
-		}
-		nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, consumer.handle)
-		if runCtx.Err() != nil || consumer.stopped {
+		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &inputReq)
+		nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
+		if runCtx.Err() != nil || sink.stopped {
 			return
 		}
 
 		finish := func(ev a2a.Event) {
 			finished = true
-			emit(ev, nil)
+			sink.emit(ev, nil)
 		}
 
-		if consumer.err != nil {
-			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", consumer.err)
+		if sink.err != nil {
+			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", sink.err)
 			clientMsg := genericFailureMessage
-			if errors.Is(consumer.err, errJSONResponseTooLarge) {
-				clientMsg = consumer.err.Error()
+			if errors.Is(sink.err, errJSONResponseTooLarge) {
+				clientMsg = sink.err.Error()
 			}
 			if !sink.finish(true) {
 				return
@@ -213,61 +202,6 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 		finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
-	}
-}
-
-type eventConsumer struct {
-	runCtx       context.Context
-	cancelStream context.CancelFunc
-	sink         *artifactSink
-	inputReq     *atomic.Pointer[requestInputInput]
-	inSummary    bool
-	err          error
-	stopped      bool
-}
-
-func (c *eventConsumer) emitHeartbeat() bool {
-	return c.sink.yield(a2a.NewStatusUpdateEvent(c.sink.execCtx, a2a.TaskStateWorking, nil), nil)
-}
-
-func (c *eventConsumer) handle(rawEv models.Event) {
-	if c.stopped || c.err != nil || c.runCtx.Err() != nil {
-		return
-	}
-	switch ev := rawEv.(type) {
-	case *models.Log:
-		if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
-			c.inSummary = ev.Kind == models.LogSummaryStart
-			if !c.emitHeartbeat() {
-				c.stopped = true
-				c.cancelStream()
-			}
-		}
-	case *models.OutputText:
-		if c.inSummary || ev.Text == "" {
-			return
-		}
-		if c.sink.artifactID == "" && c.inputReq != nil && c.inputReq.Load() != nil {
-			return
-		}
-		if ok, err := c.sink.writeText(ev.Text); err != nil {
-			c.err = err
-			c.cancelStream()
-		} else if !ok {
-			c.stopped = true
-			c.cancelStream()
-		}
-	case *models.ToolCalls:
-		c.inSummary = false
-		c.sink.onToolCalls()
-		// Emit a lightweight working heartbeat (nil message avoids polluting
-		// task.History) to keep long tool loops alive under inactivity timeouts.
-		if !c.emitHeartbeat() {
-			c.stopped = true
-			c.cancelStream()
-		}
-	case *models.OutputErr:
-		c.err = errors.New(ev.Err)
 	}
 }
 
@@ -343,44 +277,89 @@ func scopedContextKey(ctx context.Context, contextID string) string {
 	return contextID
 }
 
-// artifactSink streams text chunks with 1-chunk lookahead so LastChunk=true is
+// artifactSink bridges streaming models.Event output to A2A status and artifact
+// events: it streams text chunks with 1-chunk lookahead so LastChunk=true is
 // set cleanly on the final chunk, or collects the final step's text for a
 // single JSON artifact.
 type artifactSink struct {
+	runCtx          context.Context
+	cancelStream    context.CancelFunc
 	execCtx         *a2asrv.ExecutorContext
 	outputMediaType string
+	inputReq        *atomic.Pointer[requestInputInput]
 	yield           func(a2a.Event, error) bool
 
 	pending      string
 	buf          strings.Builder
 	fallbackText string
 	artifactID   a2a.ArtifactID
+	inSummary    bool
+	err          error
+	stopped      bool
 }
 
-func (a *artifactSink) onToolCalls() {
-	// In JSON mode, discard intermediate preamble text before tool calls so it
-	// does not corrupt the final step's JSON payload.
-	if a.outputMediaType == jsonOutputMimeType && a.buf.Len() > 0 {
-		if text := a.buf.String(); strings.TrimSpace(text) != "" {
-			a.fallbackText = text
+func (a *artifactSink) emit(ev a2a.Event, err error) bool {
+	if !a.stopped && a.yield(ev, err) {
+		return true
+	}
+	a.stopped = true
+	if a.cancelStream != nil {
+		a.cancelStream()
+	}
+	return false
+}
+
+func (a *artifactSink) handle(rawEv models.Event) {
+	if a.stopped || a.err != nil || (a.runCtx != nil && a.runCtx.Err() != nil) {
+		return
+	}
+	switch ev := rawEv.(type) {
+	case *models.Log:
+		if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
+			a.inSummary = ev.Kind == models.LogSummaryStart
+			a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil), nil)
 		}
-		a.buf.Reset()
+	case *models.OutputText:
+		if a.inSummary || ev.Text == "" || (a.artifactID == "" && a.inputReq != nil && a.inputReq.Load() != nil) {
+			return
+		}
+		if err := a.writeText(ev.Text); err != nil {
+			a.err = err
+			if a.cancelStream != nil {
+				a.cancelStream()
+			}
+		}
+	case *models.ToolCalls:
+		a.inSummary = false
+		// In JSON mode, discard intermediate preamble text before tool calls so it
+		// does not corrupt the final step's JSON payload.
+		if a.outputMediaType == jsonOutputMimeType && a.buf.Len() > 0 {
+			if text := a.buf.String(); strings.TrimSpace(text) != "" {
+				a.fallbackText = text
+			}
+			a.buf.Reset()
+		}
+		// Emit a lightweight working heartbeat (nil message avoids polluting
+		// task.History) to keep long tool loops alive under inactivity timeouts.
+		a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil), nil)
+	case *models.OutputErr:
+		a.err = errors.New(ev.Err)
 	}
 }
 
-func (a *artifactSink) writeText(chunk string) (bool, error) {
+func (a *artifactSink) writeText(chunk string) error {
 	if a.outputMediaType == jsonOutputMimeType {
 		if a.buf.Len()+len(chunk) > maxJSONBufferBytes {
-			return false, errJSONResponseTooLarge
+			return errJSONResponseTooLarge
 		}
 		a.buf.WriteString(chunk)
-		return true, nil
+		return nil
 	}
 	if a.pending != "" && !a.emitArtifactPart(&a2a.Part{Content: a2a.Text(a.pending), MediaType: a.outputMediaType}, false) {
-		return false, nil
+		return nil
 	}
 	a.pending = chunk
-	return true, nil
+	return nil
 }
 
 func (a *artifactSink) finish(failed bool) bool {
@@ -419,7 +398,7 @@ func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
 		ev = a2a.NewArtifactUpdateEvent(a.execCtx, a.artifactID, part)
 	}
 	ev.LastChunk = last
-	return a.yield(ev, nil)
+	return a.emit(ev, nil)
 }
 
 type lockEntry struct {

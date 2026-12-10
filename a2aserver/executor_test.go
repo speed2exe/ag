@@ -242,14 +242,14 @@ func newRecordingArtifactSink(mediaType string) (*artifactSink, *[]*a2a.TaskArti
 func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 	sink, emittedPtr := newRecordingArtifactSink(defaultOutputMimeType)
 
-	if ok, err := sink.writeText("hello "); !ok || err != nil {
-		t.Fatalf("writeText 1 = (%v, %v), want (true, nil)", ok, err)
+	if err := sink.writeText("hello "); err != nil || sink.stopped {
+		t.Fatalf("writeText 1: err=%v stopped=%v", err, sink.stopped)
 	}
 	if len(*emittedPtr) != 0 {
 		t.Fatalf("emitted %d chunks after first write, want 0 (1-chunk lookahead)", len(*emittedPtr))
 	}
-	if ok, err := sink.writeText("world"); !ok || err != nil {
-		t.Fatalf("writeText 2 = (%v, %v), want (true, nil)", ok, err)
+	if err := sink.writeText("world"); err != nil || sink.stopped {
+		t.Fatalf("writeText 2: err=%v stopped=%v", err, sink.stopped)
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
@@ -266,10 +266,10 @@ func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
 
-	_, _ = sink.writeText(`{"answer":42}`)
-	sink.onToolCalls()
-	_, _ = sink.writeText("  \n\t ")
-	sink.onToolCalls()
+	_ = sink.writeText(`{"answer":42}`)
+	sink.handle(&models.ToolCalls{})
+	_ = sink.writeText("  \n\t ")
+	sink.handle(&models.ToolCalls{})
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")
 	}
@@ -379,11 +379,11 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 			inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
 
 			sink, artifacts := newRecordingArtifactSink(mediaType)
-			consumer := &eventConsumer{runCtx: t.Context(), cancelStream: func() {}, sink: sink, inputReq: &inputReq}
-			consumer.handle(&models.OutputText{Text: `{"ignored": true}`})
-			consumer.handle(&models.OutputText{Text: "more ignored text"})
-			if consumer.err != nil || consumer.stopped {
-				t.Fatalf("err=%v stopped=%v", consumer.err, consumer.stopped)
+			sink.runCtx, sink.inputReq = t.Context(), &inputReq
+			sink.handle(&models.OutputText{Text: `{"ignored": true}`})
+			sink.handle(&models.OutputText{Text: "more ignored text"})
+			if sink.err != nil || sink.stopped {
+				t.Fatalf("err=%v stopped=%v", sink.err, sink.stopped)
 			}
 			if len(*artifacts) != 0 || sink.artifactID != "" {
 				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(*artifacts), sink.artifactID)

@@ -142,16 +142,17 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 	defer cancelStream()
 
 	sink := &artifactSink{
+		runCtx:          t.Context(),
+		cancelStream:    cancelStream,
 		outputMediaType: jsonOutputMimeType,
 		yield:           func(a2a.Event, error) bool { return true },
 	}
-	consumer := &eventConsumer{runCtx: t.Context(), cancelStream: cancelStream, sink: sink}
-	consumer.handle(&models.OutputText{Text: strings.Repeat("a", maxJSONBufferBytes+1)})
-	if consumer.stopped {
+	sink.handle(&models.OutputText{Text: strings.Repeat("a", maxJSONBufferBytes+1)})
+	if sink.stopped {
 		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
 	}
-	if !errors.Is(consumer.err, errJSONResponseTooLarge) {
-		t.Fatalf("err=%v, want errJSONResponseTooLarge", consumer.err)
+	if !errors.Is(sink.err, errJSONResponseTooLarge) {
+		t.Fatalf("err=%v, want errJSONResponseTooLarge", sink.err)
 	}
 	if streamCtx.Err() == nil {
 		t.Fatalf("expected streamCtx to be cancelled on overflow")
@@ -160,12 +161,11 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 
 func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
 	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
-	consumer := &eventConsumer{runCtx: t.Context(), cancelStream: func() {}, sink: sink}
-	consumer.handle(&models.OutputText{Text: "Checking files..."})
-	consumer.handle(&models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}})
-	consumer.handle(&models.OutputText{Text: `{"ok":true}`})
-	if consumer.err != nil || consumer.stopped {
-		t.Fatalf("err=%v stopped=%v", consumer.err, consumer.stopped)
+	sink.handle(&models.OutputText{Text: "Checking files..."})
+	sink.handle(&models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}})
+	sink.handle(&models.OutputText{Text: `{"ok":true}`})
+	if sink.err != nil || sink.stopped {
+		t.Fatalf("err=%v stopped=%v", sink.err, sink.stopped)
 	}
 	if !sink.finish(false) {
 		t.Fatal("finish returned false")

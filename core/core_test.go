@@ -122,14 +122,9 @@ func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 		onEvent:  func(models.Event) {},
 		messages: history,
 	}
-	summary, err := runner.summarizeMessagesWithPrompt(
-		t.Context(),
-		"summarize now",
-		"start",
-		"end",
-	)
-	if err != nil {
-		t.Fatalf("summarizeMessagesWithPrompt returned unexpected error: %v", err)
+	summary, ok := runner.summarize(t.Context(), "summarize now", "start", false)
+	if !ok || summary == nil {
+		t.Fatalf("summarize = (%v, %v), want non-nil summary and ok=true", summary, ok)
 	}
 	if summary.Text != "# Summary\nDone." {
 		t.Fatalf("summary.Text = %q, want %q", summary.Text, "# Summary\nDone.")
@@ -162,14 +157,9 @@ func TestSummarizeMessagesWithPromptRejectsEmptyOutput(t *testing.T) {
 		onEvent:  func(models.Event) {},
 		messages: []models.Message{&models.UserPrompt{Text: "hello"}},
 	}
-	_, err := runner.summarizeMessagesWithPrompt(
-		t.Context(),
-		"summarize now",
-		"start",
-		"end",
-	)
-	if err == nil {
-		t.Fatal("expected error for empty summarization output, got nil")
+	summary, ok := runner.summarize(t.Context(), "summarize now", "start", false)
+	if !ok || summary != nil {
+		t.Fatalf("summarize = (%v, %v), want (nil, true) for empty output", summary, ok)
 	}
 }
 

@@ -46,18 +46,6 @@ func TestStreamEmitsErrorOnlyWhenActive(t *testing.T) {
 	}
 }
 
-func TestEmitError(t *testing.T) {
-	var got []models.Event
-	EmitError(func(ev models.Event) { got = append(got, ev) }, errors.New("sync error"))
-	if len(got) != 1 {
-		t.Fatalf("got %d events, want 1", len(got))
-	}
-	outErr, ok := got[0].(*models.OutputErr)
-	if !ok || outErr.Err != "sync error" {
-		t.Fatalf("got %#v, want OutputErr{Err: sync error}", got[0])
-	}
-}
-
 func TestParseToolArgsMapAlwaysNonNilAndDropsTruncatedJSON(t *testing.T) {
 	for _, raw := range []string{
 		"",

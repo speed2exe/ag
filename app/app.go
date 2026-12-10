@@ -136,7 +136,11 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 		return nil, err
 	}
 
-	rt.Instructions = rt.buildInstructions()
+	rt.Instructions = slices.DeleteFunc(slices.Concat(
+		[]string{rt.loadInstructionFile(rt.Settings.InstructionPath), rt.loadAgentsMD()},
+		rt.Skills.BuildInstructions(),
+		[]string{rt.A2aClients.BuildInstructions()},
+	), func(s string) bool { return s == "" })
 
 	return rt, nil
 }
@@ -171,13 +175,13 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 
 	instructions := slices.Concat(r.Instructions, opts.ExtraInstructions)
 
-	return r.buildCoreAgent(tool.SortedListFromMap(toolsByName), instructions)
+	return r.buildCoreAgent(toolsByName, instructions)
 }
 
-func (r *Runtime) buildCoreAgent(tools []*tool.Tool, instructions []string) *core.Agent {
+func (r *Runtime) buildCoreAgent(toolsByName map[string]*tool.Tool, instructions []string) *core.Agent {
 	agent := &core.Agent{
 		Model:        r.Model,
-		Tools:        tools,
+		Tools:        tool.SortedListFromMap(toolsByName),
 		Instructions: instructions,
 	}
 	if r.Settings != nil {
@@ -212,16 +216,6 @@ func (r *Runtime) Close() {
 		_ = r.logFile.Close()
 		r.logFile = nil
 	}
-}
-
-// buildInstructions assembles the ordered system prompt sections from the user
-// instruction file, discovered AGENTS.md files, skills, and A2A agent cards.
-func (r *Runtime) buildInstructions() []string {
-	return slices.DeleteFunc(slices.Concat(
-		[]string{r.loadInstructionFile(r.Settings.InstructionPath), r.loadAgentsMD()},
-		r.Skills.BuildInstructions(),
-		[]string{r.A2aClients.BuildInstructions()},
-	), func(s string) bool { return s == "" })
 }
 
 func (r *Runtime) loadInstructionFile(path string) string {
@@ -312,7 +306,7 @@ func (r *Runtime) newAgentTool(
 			}
 		}
 
-		subAgent := r.buildCoreAgent(tool.SortedListFromMap(subTools), instructions)
+		subAgent := r.buildCoreAgent(subTools, instructions)
 		return subAgent.Run(ctx, contextId, prompt, onEvent), nil
 	}, observer)
 }

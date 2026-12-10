@@ -67,7 +67,8 @@ func Open(dbPath string) (_ *Store, retErr error) {
 		return nil, errors.New("sqlite database path must not be empty")
 	}
 
-	dsn := "file::memory:?_busy_timeout=5000&_foreign_keys=on"
+	const baseParams = "_busy_timeout=5000&_foreign_keys=on"
+	dsn := "file::memory:?" + baseParams
 	var absPath string
 	if dbPath != ":memory:" {
 		var err error
@@ -90,7 +91,7 @@ func Open(dbPath string) (_ *Store, retErr error) {
 		dsn = (&url.URL{
 			Scheme:   "file",
 			Path:     filepath.ToSlash(absPath),
-			RawQuery: "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL",
+			RawQuery: baseParams + "&_journal_mode=WAL",
 		}).String()
 	}
 
@@ -263,11 +264,7 @@ func (s *Store) SaveSession(key, contextId string) error {
 	if key == "" {
 		return errors.New("session key must not be empty")
 	}
-	if _, err := s.db.Exec(
-		`INSERT INTO sessions (key, context_id) VALUES (?, ?)
-		 ON CONFLICT(key) DO UPDATE SET context_id = excluded.context_id`,
-		key, contextId,
-	); err != nil {
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO sessions (key, context_id) VALUES (?, ?)`, key, contextId); err != nil {
 		return fmt.Errorf("failed to save session %q: %w", key, err)
 	}
 	return nil

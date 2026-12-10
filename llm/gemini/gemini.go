@@ -126,41 +126,38 @@ func (c *Client) GenerateStream(
 	emit func(models.Event),
 ) {
 	steps := c.toSteps(messages)
-	if len(steps) == 0 {
-		provider.EmitError(emit, errors.New("no non-empty messages to send to Gemini API"))
-		return
-	}
-	geminiTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
-		fn := interactions.Function{
-			Name:       new(t.Name),
-			Parameters: params,
-		}
-		if t.Description != "" {
-			fn.Description = new(t.Description)
-		}
-		return interactions.NewTool(fn)
-	})
-	if err != nil {
-		provider.EmitError(emit, err)
-		return
-	}
-	body := interactions.CreateModelInteraction{
-		Model:  interactions.Model(c.model),
-		Input:  new(interactions.NewInteractionsInput(steps)),
-		Tools:  geminiTools,
-		Stream: new(true),
-		GenerationConfig: &interactions.GenerationConfig{
-			ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
-		},
-	}
-	if joined := provider.JoinInstructions(instructions); joined != "" {
-		body.SystemInstruction = new(joined)
-	}
-	req := operations.CreateInteractionRequest{
-		Body: operations.NewCreateInteractionRequestBody(body),
-	}
-
 	provider.Stream(ctx, emit, func(send func(models.Event)) error {
+		if len(steps) == 0 {
+			return errors.New("no non-empty messages to send to Gemini API")
+		}
+		geminiTools, err := provider.MapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
+			fn := interactions.Function{
+				Name:       new(t.Name),
+				Parameters: params,
+			}
+			if t.Description != "" {
+				fn.Description = new(t.Description)
+			}
+			return interactions.NewTool(fn)
+		})
+		if err != nil {
+			return err
+		}
+		body := interactions.CreateModelInteraction{
+			Model:  interactions.Model(c.model),
+			Input:  new(interactions.NewInteractionsInput(steps)),
+			Tools:  geminiTools,
+			Stream: new(true),
+			GenerationConfig: &interactions.GenerationConfig{
+				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
+			},
+		}
+		if joined := provider.JoinInstructions(instructions); joined != "" {
+			body.SystemInstruction = new(joined)
+		}
+		req := operations.CreateInteractionRequest{
+			Body: operations.NewCreateInteractionRequestBody(body),
+		}
 		res, err := c.client.Interactions.Create(ctx, req)
 		if err != nil {
 			return fmt.Errorf("interaction error: %w", err)
@@ -223,10 +220,12 @@ func (s *streamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent)
 }
 
 func (s *streamState) handleStepStart(start *interactions.StepStart) error {
+	if start.Step.FunctionCallStep == nil || s.fnCallIndex(start.Index) >= 0 {
+		s.flushAllFnCalls()
+	}
 	switch {
 	case start.Step.ThoughtStep != nil:
 		thought := start.Step.ThoughtStep
-		s.flushAllFnCalls()
 		s.addThoughtSignature(thought.Signature)
 		for _, item := range thought.Summary {
 			if item.TextContent != nil && item.TextContent.Text != "" {
@@ -234,16 +233,12 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 			}
 		}
 	case start.Step.ModelOutputStep != nil:
-		s.flushAllFnCalls()
 		for _, item := range start.Step.ModelOutputStep.Content {
 			if item.TextContent != nil && item.TextContent.Text != "" {
 				s.emit(&models.OutputText{Text: item.TextContent.Text})
 			}
 		}
 	case start.Step.FunctionCallStep != nil:
-		if s.fnCallIndex(start.Index) >= 0 {
-			s.flushAllFnCalls()
-		}
 		fc := start.Step.FunctionCallStep
 		if fc.ID == "" || fc.Name == "" {
 			return nil
@@ -264,8 +259,6 @@ func (s *streamState) handleStepStart(start *interactions.StepStart) error {
 			name:      fc.Name,
 			startArgs: startArgs,
 		})
-	default:
-		s.flushAllFnCalls()
 	}
 	return nil
 }

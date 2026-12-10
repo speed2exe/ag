@@ -34,13 +34,6 @@ func Stream(ctx context.Context, emit func(models.Event), run func(send func(mod
 	}
 }
 
-// EmitError emits err as a *models.OutputErr when emit and err are non-nil.
-func EmitError(emit func(models.Event), err error) {
-	if emit != nil && err != nil {
-		emit(&models.OutputErr{Err: err.Error()})
-	}
-}
-
 type rawStream interface {
 	Next() bool
 	Err() error
