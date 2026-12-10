@@ -422,22 +422,23 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 	defer C.lua_settop(d.state, top)
 	C.lua_pushnil(d.state)
 	for C.lua_next(d.state, absoluteIndex) != 0 {
-		var (
-			strKey string
-			intKey int
-		)
 		switch C.lua_type(d.state, -2) {
 		case C.LUA_TSTRING:
 			if arr != nil {
 				return nil, errLuaMixedTable
 			}
-			var err error
-			if strKey, err = d.readString(-2); err != nil {
+			key, err := d.readString(-2)
+			if err != nil {
+				return nil, err
+			}
+			val, err := d.readValue(-1, depth+1)
+			if err != nil {
 				return nil, err
 			}
 			if obj == nil {
 				obj = make(map[string]any)
 			}
+			obj[key] = val
 		case C.LUA_TNUMBER:
 			var isInt C.int
 			n := int64(C.lua_tointegerx(d.state, -2, &isInt))
@@ -447,21 +448,16 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 			if obj != nil {
 				return nil, errLuaMixedTable
 			}
-			intKey = int(n)
+			val, err := d.readValue(-1, depth+1)
+			if err != nil {
+				return nil, err
+			}
 			if arr == nil {
 				arr = make(map[int]any)
 			}
+			arr[int(n)] = val
 		default:
 			return nil, errLuaInvalidKey
-		}
-		value, err := d.readValue(-1, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		if arr != nil {
-			arr[intKey] = value
-		} else {
-			obj[strKey] = value
 		}
 		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
 	}

@@ -177,13 +177,7 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 
-		finish := func(ev a2a.Event) {
-			if !sink.stopped {
-				sink.stopped = true
-				yield(ev, nil)
-			}
-		}
-
+		var finalEv a2a.Event
 		if sink.err != nil {
 			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", sink.err)
 			clientMsg := genericFailureMessage
@@ -194,33 +188,33 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 				return
 			}
 			errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
-			finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
-			return
-		}
-
-		if nextAgCtxID != "" && e.store != nil {
-			if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
-				slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
+			finalEv = a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg)
+		} else {
+			if nextAgCtxID != "" && e.store != nil {
+				if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
+					slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
+				}
 			}
-		}
-
-		if runCtx.Err() != nil {
-			return
-		}
-		if req := sink.inputReq.Load(); req != nil {
-			// Avoid duplicating the clarification question as a separate "response"
-			// artifact if nothing has been streamed out yet; if an artifact was
-			// already started, finalize it cleanly with LastChunk=true.
-			if sink.artifactID != "" && !sink.finish(false) {
+			if runCtx.Err() != nil {
 				return
 			}
-			finish(buildInputRequiredEvent(execCtx, outputMediaType, req))
-			return
+			if req := sink.inputReq.Load(); req != nil {
+				// Avoid duplicating the clarification question as a separate "response"
+				// artifact if nothing has been streamed out yet; if an artifact was
+				// already started, finalize it cleanly with LastChunk=true.
+				if sink.artifactID != "" && !sink.finish(false) {
+					return
+				}
+				finalEv = buildInputRequiredEvent(execCtx, outputMediaType, req)
+			} else {
+				if !sink.finish(false) {
+					return
+				}
+				finalEv = a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil)
+			}
 		}
-		if !sink.finish(false) {
-			return
-		}
-		finish(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
+		sink.stopped = true
+		yield(finalEv, nil)
 	}
 }
 

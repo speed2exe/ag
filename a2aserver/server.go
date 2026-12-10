@@ -34,11 +34,8 @@ import (
 )
 
 const (
-	pathJSONRPC   = "/jsonrpc"
-	pathV0JSONRPC = "/v0/jsonrpc"
-)
-
-const (
+	pathJSONRPC             = "/jsonrpc"
+	pathV0JSONRPC           = "/v0/jsonrpc"
 	httpReadHeaderTimeout   = 30 * time.Second
 	httpIdleTimeout         = 120 * time.Second
 	shutdownTimeout         = 10 * time.Second

@@ -60,7 +60,7 @@ func sanitizeANSI(s string, keepSGR bool) string {
 			body = i + size
 		}
 
-		var end int
+		end := body
 		switch code {
 		case '[': // CSI (7-bit or C1 0x9b); only 7-bit SGR is preserved when keepSGR is true.
 			var isSGR bool
@@ -83,8 +83,6 @@ func sanitizeANSI(s string, keepSGR bool) string {
 				if end < len(s) && s[end] >= 0x30 && s[end] <= 0x7e {
 					end++
 				}
-			} else {
-				end = body
 			}
 		}
 		drop(i, end)

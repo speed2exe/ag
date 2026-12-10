@@ -42,7 +42,7 @@ func (c *openaiClient) GenerateStream(
 	emit func(models.Event),
 ) {
 	inputItems := toResponsesInput(messages)
-	runStream(ctx, emit, func(send func(models.Event)) error {
+	runStream(ctx, emit, func(send eventSender) error {
 		if len(inputItems) == 0 {
 			return errors.New("no non-empty messages to send to OpenAI API")
 		}
@@ -77,7 +77,7 @@ func (c *openaiClient) GenerateStream(
 			usage     responses.ResponseUsage
 		)
 		defer func() {
-			emitUsage(send, models.TokenUsage{
+			send.usage(models.TokenUsage{
 				InputTokens:           int(usage.InputTokens),
 				InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
 				OutputTokens:          int(usage.OutputTokens),
@@ -88,21 +88,14 @@ func (c *openaiClient) GenerateStream(
 			ev := stream.Current()
 			switch ev.Type {
 			case "response.output_text.delta":
-				if ev.Delta.OfString != "" {
-					send(&models.OutputText{Text: ev.Delta.OfString})
-				}
+				send.text(ev.Delta.OfString)
 			case "response.refusal.done":
 				refusal = ev.Refusal
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-				if ev.Delta.OfString != "" {
-					send(&models.OutputReasoning{Reasoning: ev.Delta.OfString})
-				}
+				send.reasoning(ev.Delta.OfString)
 			case "response.output_item.done":
-				if ev.Item.Type == "function_call" && ev.Item.CallID != "" && ev.Item.Name != "" {
-					send(&models.OutputFnCall{CallId: ev.Item.CallID, Name: ev.Item.Name})
-					if ev.Item.Arguments != "" {
-						send(&models.OutputFnArgs{Args: ev.Item.Arguments})
-					}
+				if ev.Item.Type == "function_call" {
+					send.fnCall(ev.Item.CallID, ev.Item.Name, ev.Item.Arguments)
 				}
 			case "response.completed":
 				completed = true

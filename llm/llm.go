@@ -50,11 +50,46 @@ func New(s *setting.Settings) (Model, error) {
 	}
 }
 
+// eventSender emits guarded streaming events, suppressing empty chunks and
+// zero-valued token usage counts.
+type eventSender func(models.Event)
+
+func (s eventSender) text(text string) {
+	if text != "" {
+		s(&models.OutputText{Text: text})
+	}
+}
+
+func (s eventSender) reasoning(text string) {
+	if text != "" {
+		s(&models.OutputReasoning{Reasoning: text})
+	}
+}
+
+func (s eventSender) fnArgs(args string) {
+	if args != "" {
+		s(&models.OutputFnArgs{Args: args})
+	}
+}
+
+func (s eventSender) fnCall(callID, name, args string) {
+	if callID != "" && name != "" {
+		s(&models.OutputFnCall{CallId: callID, Name: name})
+		s.fnArgs(args)
+	}
+}
+
+func (s eventSender) usage(u models.TokenUsage) {
+	if u != (models.TokenUsage{}) {
+		s(&u)
+	}
+}
+
 // runStream executes a provider streaming function synchronously, forwarding
 // events to emit while ctx is active. If run returns a non-nil error (or
 // panics) while ctx is still active, the error is emitted as a *models.OutputErr.
-func runStream(ctx context.Context, emit func(models.Event), run func(send func(models.Event)) error) {
-	send := func(ev models.Event) {
+func runStream(ctx context.Context, emit func(models.Event), run func(send eventSender) error) {
+	var send eventSender = func(ev models.Event) {
 		if ctx.Err() == nil && emit != nil {
 			emit(ev)
 		}
@@ -112,13 +147,6 @@ func mapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, sche
 		res[i] = build(t, schema)
 	}
 	return res, nil
-}
-
-// emitUsage emits u when it contains at least one non-zero count.
-func emitUsage(emit func(models.Event), u models.TokenUsage) {
-	if u != (models.TokenUsage{}) {
-		emit(&u)
-	}
 }
 
 // parseToolArgsMap unmarshals a raw JSON tool-arguments string into a non-nil

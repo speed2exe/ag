@@ -305,20 +305,16 @@ func (s *Store) LoadHistory(maxCount int) ([]string, error) {
 // AddHistory appends prompt to the interactive history table and prunes older
 // rows if maxCount >= 0 so at most maxCount entries remain.
 func (s *Store) AddHistory(prompt string, maxCount int) error {
-	if maxCount == 0 {
-		if _, err := s.db.Exec(`DELETE FROM history`); err != nil {
-			return fmt.Errorf("failed to clear history: %w", err)
-		}
-		return nil
-	}
 	return s.withTx(func(tx *sql.Tx) error {
-		if _, err := tx.Exec(
-			`INSERT INTO history (prompt, created_at) VALUES (?, ?)`,
-			prompt, time.Now().UnixNano(),
-		); err != nil {
-			return fmt.Errorf("failed to insert history prompt: %w", err)
+		if maxCount != 0 {
+			if _, err := tx.Exec(
+				`INSERT INTO history (prompt, created_at) VALUES (?, ?)`,
+				prompt, time.Now().UnixNano(),
+			); err != nil {
+				return fmt.Errorf("failed to insert history prompt: %w", err)
+			}
 		}
-		if maxCount > 0 {
+		if maxCount >= 0 {
 			if _, err := tx.Exec(
 				`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
 				maxCount,

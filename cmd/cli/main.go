@@ -47,7 +47,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	defer rt.Close()
 
 	subObs := newSubagentObserver(p)
-	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: subObs.Observe})
+	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: subObs.observe})
 	ctxId := resolveInitialContextId(rt.Store, settings)
 
 	processPrompt := func(userPrompt string, bellOnDone bool) {
@@ -158,7 +158,7 @@ func (o *subagentObserver) finish(ep *render.EventPrinter, ctxID string) {
 	}
 }
 
-func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
+func (o *subagentObserver) observe() (func(models.Event), func(string)) {
 	prev := o.active
 	prev.FinishCurrentOutput()
 	o.p.Indent()

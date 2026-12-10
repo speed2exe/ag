@@ -110,11 +110,11 @@ func (ep *EventPrinter) appendRewrite(s string) {
 	ep.rewriteOverflow = true
 }
 
-func (ep *EventPrinter) takeRewrite() (string, bool) {
-	text, ok := ep.rewriteBuf.String(), ep.printer.IsTTY() && !ep.rewriteOverflow
+func (ep *EventPrinter) takeRewrite() string {
+	text := ep.rewriteBuf.String()
 	ep.rewriteBuf.Reset()
 	ep.rewriteOverflow = false
-	return text, ok
+	return text
 }
 
 func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
@@ -130,7 +130,7 @@ func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 			ep.printer.Print(printer.Reset, "\n")
 		}
 	case outputText:
-		if text, ok := ep.takeRewrite(); !ok || !ep.rewriteTTY(text, text, 0, false, "markdown", badge(printer.BgWhite)) {
+		if text := ep.takeRewrite(); text == "" || !ep.rewriteTTY(text, text, 0, false, "markdown", badge(printer.BgWhite)) {
 			ep.printer.Print("\n")
 		}
 	case outputFnArgs:
@@ -321,10 +321,10 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 }
 
 func (ep *EventPrinter) rewriteFnArgs() bool {
-	rawArgs, ok := ep.takeRewrite()
+	rawArgs := ep.takeRewrite()
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
-	if !ok || rawArgs == "" {
+	if rawArgs == "" {
 		return false
 	}
 	type codeArgs struct {

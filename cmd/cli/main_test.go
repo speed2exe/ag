@@ -16,14 +16,14 @@ func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
 	p := printer.New(&buf)
 	obs := newSubagentObserver(p)
 
-	onEvent1, onDone1 := obs.Observe()
+	onEvent1, onDone1 := obs.observe()
 	if p.IndentWidth() != 2 {
 		t.Fatalf("indent = %d, want 2", p.IndentWidth())
 	}
 	onEvent1(&models.OutputText{Text: "sub1-active"})
 
 	// Nested subagent increases indent and restores it on completion.
-	onEvent2, onDone2 := obs.Observe()
+	onEvent2, onDone2 := obs.observe()
 	if p.IndentWidth() != 4 {
 		t.Fatalf("nested indent = %d, want 4", p.IndentWidth())
 	}
@@ -56,7 +56,7 @@ func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
 	p := printer.New(&buf)
 	obs := newSubagentObserver(p)
 
-	_, onDone := obs.Observe()
+	_, onDone := obs.observe()
 	onDone("")
 
 	if strings.Contains(buf.String(), "--context-id") {

@@ -45,7 +45,7 @@ type pendingFnCall struct {
 
 type geminiStreamState struct {
 	thoughts          *thoughtCache[interactions.Step]
-	emit              func(models.Event)
+	emit              eventSender
 	pendingThoughts   []interactions.Step
 	committedUsage    models.TokenUsage
 	hopUsage          models.TokenUsage
@@ -65,20 +65,13 @@ func (s *geminiStreamState) addThoughtSignature(sig *string) {
 	}
 }
 
-func (s *geminiStreamState) emitFnCall(c *pendingFnCall) {
-	s.emit(&models.OutputFnCall{CallId: c.callID, Name: c.name})
-	if args := cmp.Or(c.deltaArgs.String(), c.startArgs); args != "" {
-		s.emit(&models.OutputFnArgs{Args: args})
-	}
-}
-
 func (s *geminiStreamState) fnCallIndex(index int) int {
 	return slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
 }
 
 func (s *geminiStreamState) flushAllFnCalls() {
-	for _, call := range s.fnCalls {
-		s.emitFnCall(call)
+	for _, c := range s.fnCalls {
+		s.emit.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
 	}
 	s.fnCalls = nil
 }
@@ -126,7 +119,7 @@ func (c *geminiClient) GenerateStream(
 	emit func(models.Event),
 ) {
 	steps := c.toSteps(messages)
-	runStream(ctx, emit, func(send func(models.Event)) error {
+	runStream(ctx, emit, func(send eventSender) error {
 		if len(steps) == 0 {
 			return errors.New("no non-empty messages to send to Gemini API")
 		}
@@ -168,7 +161,7 @@ func (c *geminiClient) GenerateStream(
 
 		state := geminiStreamState{thoughts: &c.thoughts, emit: send}
 		defer func() {
-			emitUsage(send, state.totalUsage())
+			send.usage(state.totalUsage())
 		}()
 		if err := drainStream(ctx, stream, func() error {
 			return state.handleSSEEvent(stream.Value())
@@ -198,24 +191,24 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 	case d.StepDelta != nil:
 		delta := d.StepDelta.Delta
 		switch {
-		case delta.TextDelta != nil && delta.TextDelta.Text != "":
-			s.emit(&models.OutputText{Text: delta.TextDelta.Text})
+		case delta.TextDelta != nil:
+			s.emit.text(delta.TextDelta.Text)
 		case delta.ThoughtSummaryDelta != nil:
-			if thought := delta.ThoughtSummaryDelta.GetContentText(); thought != nil && thought.Text != "" {
-				s.emit(&models.OutputReasoning{Reasoning: thought.Text})
+			if thought := delta.ThoughtSummaryDelta.GetContentText(); thought != nil {
+				s.emit.reasoning(thought.Text)
 			}
 		case delta.ThoughtSignatureDelta != nil:
 			s.addThoughtSignature(delta.ThoughtSignatureDelta.Signature)
 		case delta.ArgumentsDelta != nil:
-			if args, i := deref(delta.ArgumentsDelta.Arguments), s.fnCallIndex(d.StepDelta.Index); args != "" && i >= 0 {
-				s.fnCalls[i].deltaArgs.WriteString(args)
+			if i := s.fnCallIndex(d.StepDelta.Index); i >= 0 {
+				s.fnCalls[i].deltaArgs.WriteString(deref(delta.ArgumentsDelta.Arguments))
 			}
 		}
 	case d.StepStop != nil:
 		if i := s.fnCallIndex(d.StepStop.Index); i >= 0 {
-			call := s.fnCalls[i]
+			c := s.fnCalls[i]
 			s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
-			s.emitFnCall(call)
+			s.emit.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
 		}
 	case d.InteractionCompletedEvent != nil:
 		interaction := d.InteractionCompletedEvent.Interaction
@@ -240,14 +233,14 @@ func (s *geminiStreamState) handleStepStart(start *interactions.StepStart) error
 		thought := start.Step.ThoughtStep
 		s.addThoughtSignature(thought.Signature)
 		for _, item := range thought.Summary {
-			if item.TextContent != nil && item.TextContent.Text != "" {
-				s.emit(&models.OutputReasoning{Reasoning: item.TextContent.Text})
+			if item.TextContent != nil {
+				s.emit.reasoning(item.TextContent.Text)
 			}
 		}
 	case start.Step.ModelOutputStep != nil:
 		for _, item := range start.Step.ModelOutputStep.Content {
-			if item.TextContent != nil && item.TextContent.Text != "" {
-				s.emit(&models.OutputText{Text: item.TextContent.Text})
+			if item.TextContent != nil {
+				s.emit.text(item.TextContent.Text)
 			}
 		}
 	case start.Step.FunctionCallStep != nil:

@@ -46,7 +46,7 @@ func (c *anthropicClient) GenerateStream(
 	emit func(models.Event),
 ) {
 	anthropicMsgs := c.toAnthropicMessages(messages, len(tools) > 0)
-	runStream(ctx, emit, func(send func(models.Event)) error {
+	runStream(ctx, emit, func(send eventSender) error {
 		if len(anthropicMsgs) == 0 {
 			return errors.New("no non-empty messages to send to Anthropic API")
 		}
@@ -104,7 +104,7 @@ func (c *anthropicClient) GenerateStream(
 
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer func() {
-			emitUsage(send, models.TokenUsage{
+			send.usage(models.TokenUsage{
 				InputTokens:           int(inputTok + cacheCreateTok + cacheReadTok),
 				InputTokensCached:     int(cacheReadTok),
 				OutputTokens:          int(outputTok),
@@ -126,13 +126,9 @@ func (c *anthropicClient) GenerateStream(
 					blockType = "thinking"
 					thinking.WriteString(cb.Thinking)
 					signature.WriteString(cb.Signature)
-					if cb.Thinking != "" {
-						send(&models.OutputReasoning{Reasoning: cb.Thinking})
-					}
+					send.reasoning(cb.Thinking)
 				case "text":
-					if cb.Text != "" {
-						send(&models.OutputText{Text: cb.Text})
-					}
+					send.text(cb.Text)
 				case "redacted_thinking":
 					if cb.Data != "" {
 						pendingThoughts = append(pendingThoughts, anthropic.NewRedactedThinkingBlock(cb.Data))
@@ -142,31 +138,30 @@ func (c *anthropicClient) GenerateStream(
 						blockType = "tool_use"
 						c.thoughts.put(cb.ID, pendingThoughts)
 						pendingThoughts = nil
-						send(&models.OutputFnCall{CallId: cb.ID, Name: cb.Name})
+						send.fnCall(cb.ID, cb.Name, "")
 					}
 				}
 			case "content_block_delta":
 				delta := anEvent.Delta
-				sameBlock := anEvent.Index == activeBlock
+				activeType := ""
+				if anEvent.Index == activeBlock {
+					activeType = blockType
+				}
 				switch delta.Type {
 				case "thinking_delta":
-					if sameBlock && blockType == "thinking" {
+					if activeType == "thinking" {
 						thinking.WriteString(delta.Thinking)
 					}
-					if delta.Thinking != "" {
-						send(&models.OutputReasoning{Reasoning: delta.Thinking})
-					}
+					send.reasoning(delta.Thinking)
 				case "signature_delta":
-					if sameBlock && blockType == "thinking" {
+					if activeType == "thinking" {
 						signature.WriteString(delta.Signature)
 					}
 				case "text_delta":
-					if delta.Text != "" {
-						send(&models.OutputText{Text: delta.Text})
-					}
+					send.text(delta.Text)
 				case "input_json_delta":
-					if sameBlock && blockType == "tool_use" && delta.PartialJSON != "" {
-						send(&models.OutputFnArgs{Args: delta.PartialJSON})
+					if activeType == "tool_use" {
+						send.fnArgs(delta.PartialJSON)
 					}
 				}
 			case "content_block_stop":
