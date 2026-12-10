@@ -182,9 +182,8 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 			}
 			switch ev := e.(type) {
 			case *models.OutputText:
-				if r.emit(ctx, ev) {
-					sb.WriteString(ev.Text)
-				}
+				r.emit(ctx, ev)
+				sb.WriteString(ev.Text)
 			case *models.TokenUsage, *models.OutputReasoning:
 				r.emit(ctx, ev)
 			case *models.OutputErr:

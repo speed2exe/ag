@@ -457,10 +457,11 @@ func TestRunModelStepCanceledStreamDiscardsPartial(t *testing.T) {
 	})
 
 	runner := &turnRunner{
-		agent:   &Agent{Model: model},
-		onEvent: func(models.Event) { cancel() },
+		agent:    &Agent{Model: model},
+		onEvent:  func(models.Event) { cancel() },
+		messages: []models.Message{&models.UserPrompt{Text: "hi"}},
 	}
-	if msgs, _, ok := runner.runModelStep(ctx, []models.Message{&models.UserPrompt{Text: "hi"}}); ok {
+	if msgs, _, ok := runner.runModelStep(ctx); ok {
 		t.Fatalf("runModelStep returned ok=true after cancellation (messages=%+v)", msgs)
 	}
 }

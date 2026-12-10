@@ -14,10 +14,9 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-// SubagentRunner executes an isolated subagent turn scoped to the requested
-// tool names and skill paths, optionally continuing from contextId, invoking
+// SubagentRunner executes an isolated subagent turn for input, invoking
 // onEvent for each streaming event and returning the persisted context ID.
-type SubagentRunner func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error)
+type SubagentRunner func(ctx context.Context, input *models.AgentInput, onEvent func(models.Event)) (string, error)
 
 // TurnObserver optionally observes a subagent turn's streaming events
 // (for example, to render indented terminal output in CLI mode).
@@ -53,8 +52,9 @@ func Agent(run SubagentRunner, observe TurnObserver) *tool.Tool {
 				}
 			}
 
+			input.ContextId = strings.TrimSpace(input.ContextId)
 			var err error
-			persistedCtxId, err = run(ctx, strings.TrimSpace(input.ContextId), input.ToolNames, input.SkillPaths, input.Prompts, func(event models.Event) {
+			persistedCtxId, err = run(ctx, input, func(event models.Event) {
 				if obsEvent != nil {
 					obsEvent(event)
 				}

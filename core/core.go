@@ -177,7 +177,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 		}
 
 		r.step++
-		msgs, calls, ok := r.runModelStep(ctx, slices.Clip(r.messages))
+		msgs, calls, ok := r.runModelStep(ctx)
 		if !ok {
 			return
 		}
@@ -201,7 +201,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 	}
 }
 
-func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Message) (messages []models.Message, toolCalls []*models.ToolCall, ok bool) {
+func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, ok bool) {
 	var (
 		buf         strings.Builder
 		isReasoning bool
@@ -240,7 +240,7 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 		buf.WriteString(text)
 	}
 
-	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, callMessages, func(ev models.Event) {
+	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), func(ev models.Event) {
 		if !r.emit(ctx, ev) {
 			return
 		}
@@ -261,8 +261,6 @@ func (r *turnRunner) runModelStep(ctx context.Context, callMessages []models.Mes
 			writeOutput(false, e.Text)
 		case *models.OutputErr:
 			flushBuf()
-			currentTool = nil
-			currentArgs.Reset()
 			messages = append(messages, e)
 			hasErr = true
 		}

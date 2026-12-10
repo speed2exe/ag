@@ -108,8 +108,8 @@ func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
 		t.Fatalf("events[3] = %#v, want hop 2 start args", events[3])
 	}
 
-	got := stateTotalUsage(state)
-	if got == nil || got.InputTokens != 300 || got.InputTokensCached != 60 || got.OutputTokens != 80 || got.OutputTokensReasoning != 15 {
+	got := state.totalUsage()
+	if got.InputTokens != 300 || got.InputTokensCached != 60 || got.OutputTokens != 80 || got.OutputTokensReasoning != 15 {
 		t.Fatalf("unexpected accumulated usage: %+v", got)
 	}
 }
@@ -237,8 +237,8 @@ func TestGeminiStatusUpdateRequiresContinuationUsageAndReset(t *testing.T) {
 	if events[2].(*models.OutputFnCall).CallId != "c2" || events[3].(*models.OutputFnArgs).Args != `{"cmd":"echo 2"}` {
 		t.Fatalf("unexpected hop 2 events: %#v", events[2:4])
 	}
-	usage := stateTotalUsage(state)
-	if usage == nil || usage.InputTokens != 200 || usage.InputTokensCached != 15 || usage.OutputTokens != 40 || usage.OutputTokensReasoning != 10 {
+	usage := state.totalUsage()
+	if usage.InputTokens != 200 || usage.InputTokensCached != 15 || usage.OutputTokens != 40 || usage.OutputTokensReasoning != 10 {
 		t.Fatalf("unexpected usage: %+v", usage)
 	}
 }
@@ -448,8 +448,8 @@ func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T
 		}),
 	}
 	_, state := runSSE(t, c, stream)
-	got := stateTotalUsage(state)
-	if got == nil || got.InputTokens != 150 || got.InputTokensCached != 20 || got.OutputTokens != 40 || got.OutputTokensReasoning != 5 {
+	got := state.totalUsage()
+	if got.InputTokens != 150 || got.InputTokensCached != 20 || got.OutputTokens != 40 || got.OutputTokensReasoning != 5 {
 		t.Fatalf("got usage %+v, want in=150 cached=20 out=40 reasoning=5", got)
 	}
 }
@@ -508,8 +508,8 @@ func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T
 
 func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
 	var zero geminiStreamState
-	if got := stateTotalUsage(&zero); got != nil {
-		t.Fatalf("initial totalUsage = %+v, want nil", got)
+	if got := zero.totalUsage(); got != (models.TokenUsage{}) {
+		t.Fatalf("initial totalUsage = %+v, want zero", got)
 	}
 
 	c := &geminiClient{}
@@ -556,17 +556,8 @@ func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
 	}
 
 	_, state := runSSE(t, c, stream)
-	got := stateTotalUsage(state)
-	if got == nil || got.InputTokens != 200 || got.OutputTokens != 40 {
+	got := state.totalUsage()
+	if got.InputTokens != 200 || got.OutputTokens != 40 {
 		t.Fatalf("got usage %+v, want Input=200 Output=40", got)
 	}
-}
-
-func stateTotalUsage(s *geminiStreamState) *models.TokenUsage {
-	tot := s.committedUsage
-	tot.Add(s.hopUsage)
-	if tot == (models.TokenUsage{}) {
-		return nil
-	}
-	return &tot
 }

@@ -159,7 +159,7 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	var observedEvents int
 	var observedCtxID string
 	agentTool := Agent(
-		func(_ context.Context, _ string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error) {
+		func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
 			onEvent(&models.OutputText{Text: "first"})
 			onEvent(&models.ToolCalls{Items: []*models.ToolCall{
 				{CallId: "1", Name: models.AgentToolName, Result: string(nestedOut)},
@@ -193,7 +193,7 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 	t.Run("sandbox disables dangerous globals and C loaders", func(t *testing.T) {
 		out := mustCallLua(t, t.Context(), "sandbox.lua", `
 			return {
-				debug = debug == nil,
+				debug = debug == nil and not pcall(require, 'debug'),
 				exec = os.execute == nil,
 				exit = os.exit == nil,
 				locale = os.setlocale == nil,
@@ -264,7 +264,7 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 }
 
 func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
-	agentTool := Agent(func(ctx context.Context, _ string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error) {
+	agentTool := Agent(func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
 		onEvent(&models.Log{Text: "Compacting...", Kind: models.LogSummaryStart})
 		onEvent(&models.OutputText{Text: "internal summary text"})
 		onEvent(&models.Log{Text: "Done", Kind: models.LogSummaryEnd})
@@ -359,8 +359,8 @@ func TestLuaSandboxHardening(t *testing.T) {
 
 func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
 	var gotCtxIDs []string
-	agentTool := Agent(func(_ context.Context, contextId string, _, _ []string, _ string, onEvent func(models.Event)) (string, error) {
-		gotCtxIDs = append(gotCtxIDs, contextId)
+	agentTool := Agent(func(_ context.Context, in *models.AgentInput, onEvent func(models.Event)) (string, error) {
+		gotCtxIDs = append(gotCtxIDs, in.ContextId)
 		onEvent(&models.OutputText{Text: "ok"})
 		return fmt.Sprintf("ctx-%d", len(gotCtxIDs)), nil
 	}, nil)
@@ -394,7 +394,7 @@ func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
 func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 	observedCtxID := "sentinel"
 	agentTool := Agent(
-		func(_ context.Context, _ string, _, _ []string, _ string, onEvent func(models.Event)) (string, error) {
+		func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
 			onEvent(&models.OutputText{Text: "ok"})
 			return "", nil
 		},
@@ -418,7 +418,7 @@ func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 func TestAgentToolCallsOnDoneOnObserverPanic(t *testing.T) {
 	onDoneCalled := false
 	agentTool := Agent(
-		func(_ context.Context, _ string, _, _ []string, _ string, onEvent func(models.Event)) (string, error) {
+		func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
 			onEvent(&models.OutputText{Text: "first"})
 			return "ctx-1", nil
 		},

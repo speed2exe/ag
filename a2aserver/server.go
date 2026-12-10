@@ -140,25 +140,17 @@ func New(rt *app.Runtime, logFn func(string)) (srv *Server, err error) {
 		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
 		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
+		a2asrv.WithAgentInactivityTimeout(s.A2aServerInactivityTimeout),
+		a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{MaxExecutions: s.A2aServerMaxConcurrent}),
 	}
 	if extendedCard != nil {
 		handlerOpts = append(handlerOpts, a2asrv.WithExtendedAgentCard(extendedCard))
-	}
-	if s.A2aServerInactivityTimeout > 0 {
-		handlerOpts = append(handlerOpts, a2asrv.WithAgentInactivityTimeout(s.A2aServerInactivityTimeout))
-	}
-	if s.A2aServerMaxConcurrent > 0 {
-		handlerOpts = append(handlerOpts, a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{
-			MaxExecutions: s.A2aServerMaxConcurrent,
-		}))
 	}
 	reqHandler := a2asrv.NewHandler(executor, handlerOpts...)
 
 	transportOpts := []a2asrv.TransportOption{
 		a2asrv.WithTransportPanicHandler(recoverPanic),
-	}
-	if s.A2aServerKeepAlive > 0 {
-		transportOpts = append(transportOpts, a2asrv.WithTransportKeepAlive(s.A2aServerKeepAlive))
+		a2asrv.WithTransportKeepAlive(s.A2aServerKeepAlive),
 	}
 
 	httpSrv := &http.Server{

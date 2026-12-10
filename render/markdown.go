@@ -95,11 +95,9 @@ func trimANSISpace(s string, trimLeft bool) string {
 	for i := 0; i < len(s); {
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
 			end, _ := scanCSI(s, i+2)
-			if lastEnd == -1 {
-				if trimLeft {
-					leadingANSI.WriteString(s[i:end])
-				}
-			} else {
+			if start == -1 {
+				leadingANSI.WriteString(s[i:end])
+			} else if lastEnd != -1 {
 				trailingANSI.WriteString(s[i:end])
 			}
 			i = end

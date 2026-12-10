@@ -50,25 +50,6 @@ static int ag_lua_install_hook(lua_State *state) {
 	return 0;
 }
 
-static void ag_open_safe_libs(lua_State *state) {
-	static const luaL_Reg safe_libs[] = {
-		{LUA_GNAME, luaopen_base},
-		{LUA_LOADLIBNAME, luaopen_package},
-		{LUA_COLIBNAME, luaopen_coroutine},
-		{LUA_TABLIBNAME, luaopen_table},
-		{LUA_IOLIBNAME, luaopen_io},
-		{LUA_OSLIBNAME, luaopen_os},
-		{LUA_STRLIBNAME, luaopen_string},
-		{LUA_MATHLIBNAME, luaopen_math},
-		{LUA_UTF8LIBNAME, luaopen_utf8},
-		{NULL, NULL}
-	};
-	for (const luaL_Reg *lib = safe_libs; lib->func != NULL; lib++) {
-		luaL_requiref(state, lib->name, lib->func, 1);
-		lua_pop(state, 1);
-	}
-}
-
 static long ag_lua_file_len(FILE *file) {
 	if (fflush(file) != 0 || fseek(file, 0, SEEK_END) != 0) {
 		return -1;
@@ -111,7 +92,7 @@ static const char *ag_lua_run(
 	const char *err = NULL;
 	*(atomic_int **)lua_getextraspace(sess->state) = &sess->cancel_flag;
 
-	ag_open_safe_libs(sess->state);
+	luaL_openlibs(sess->state);
 	lua_getglobal(sess->state, "io");
 	for (int i = 0; i < AG_STREAM_COUNT; i++) {
 		sess->streams[i] = tmpfile();
@@ -183,7 +164,7 @@ func Lua() *tool.Tool {
 const luaSandboxScript = `
 local install_hook = ...
 local stdout, select, tostring, concat, error, type = io.stdout, select, tostring, table.concat, error, type
-os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil
+debug, package.loaded.debug, os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil
 package.cpath = ''
 package.searchers[3], package.searchers[4] = nil
 
@@ -249,26 +230,22 @@ type luaOutput struct {
 	Result any    `json:"result,omitempty"`
 }
 
+var errLuaReadOutput = errors.New("failed to execute Lua script: failed to read Lua output buffers")
+
 func readLuaFile(file *C.FILE) (string, error) {
 	n := int64(C.ag_lua_file_len(file))
 	if n < 0 {
-		return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
+		return "", errLuaReadOutput
 	}
 	if n == 0 {
 		return "", nil
 	}
-	truncated := n > maxOutputBytes
-	readLen := int(min(n, maxOutputBytes))
-	capLen := readLen
-	if truncated {
-		capLen += len(outputTruncatedSuffix)
+	buf := make([]byte, min(n, maxOutputBytes))
+	if C.fread(unsafe.Pointer(unsafe.SliceData(buf)), 1, C.size_t(len(buf)), file) != C.size_t(len(buf)) || C.ferror(file) != 0 {
+		return "", errLuaReadOutput
 	}
-	buf := make([]byte, readLen, capLen)
-	if C.fread(unsafe.Pointer(unsafe.SliceData(buf)), 1, C.size_t(readLen), file) != C.size_t(readLen) || C.ferror(file) != 0 {
-		return "", errors.New("failed to execute Lua script: failed to read Lua output buffers")
-	}
-	if truncated {
-		buf = append(buf, outputTruncatedSuffix...)
+	if n > maxOutputBytes {
+		return string(buf) + outputTruncatedSuffix, nil
 	}
 	return string(buf), nil
 }
@@ -284,10 +261,7 @@ func executeLua(ctx context.Context, input *luaInput) (*luaOutput, error) {
 
 	var sess C.ag_lua_session
 	defer C.ag_lua_close(&sess)
-	if ctx.Done() != nil {
-		stop := context.AfterFunc(ctx, func() { C.ag_lua_cancel(&sess) })
-		defer stop()
-	}
+	defer context.AfterFunc(ctx, func() { C.ag_lua_cancel(&sess) })()
 
 	name := C.CString(input.Name)
 	defer C.free(unsafe.Pointer(name))

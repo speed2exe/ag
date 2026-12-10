@@ -295,7 +295,7 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	}
 	isFileCard, baseHost, requireTLS := baseURL.Scheme == "file", baseURL.Hostname(), baseURL.Scheme == "https"
 	card.SupportedInterfaces = slices.DeleteFunc(card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
-		if iface == nil || iface.URL == "" {
+		if iface == nil {
 			return true
 		}
 		host, _, useTLS, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
@@ -313,13 +313,10 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 		rawURL = "grpc://" + rawURL
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || u.Hostname() == "" {
 		return "", "", false, false
 	}
 	host = u.Hostname()
-	if host == "" {
-		return "", "", false, false
-	}
 	if schemelessGRPC {
 		port, err := strconv.ParseUint(u.Port(), 10, 16)
 		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || err != nil || port == 0 {

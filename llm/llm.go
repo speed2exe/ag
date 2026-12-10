@@ -44,11 +44,7 @@ func New(s *setting.Settings) (Model, error) {
 	case setting.LlmProviderOpenAI:
 		return newOpenAIClient(s), nil
 	case setting.LlmProviderGemini:
-		c, err := newGeminiClient(s)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create gemini client: %w", err)
-		}
-		return c, nil
+		return newGeminiClient(s)
 	default:
 		return nil, fmt.Errorf("unsupported llm provider: %s", s.LlmProvider)
 	}

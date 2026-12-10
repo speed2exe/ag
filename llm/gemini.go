@@ -32,7 +32,7 @@ func newGeminiClient(s *setting.Settings) (*geminiClient, error) {
 		HTTPOptions: genai.HTTPOptions{BaseURL: s.GeminiBaseURL},
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create gemini client: %w", err)
 	}
 	return &geminiClient{client: client, model: s.GeminiModel}, nil
 }
@@ -81,6 +81,12 @@ func (s *geminiStreamState) flushAllFnCalls() {
 		s.emitFnCall(call)
 	}
 	s.fnCalls = nil
+}
+
+func (s *geminiStreamState) totalUsage() models.TokenUsage {
+	tot := s.committedUsage
+	tot.Add(s.hopUsage)
+	return tot
 }
 
 func (s *geminiStreamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
@@ -166,8 +172,7 @@ func (c *geminiClient) GenerateStream(
 
 		state := geminiStreamState{thoughts: &c.thoughts, emit: send}
 		defer func() {
-			state.committedUsage.Add(state.hopUsage)
-			emitUsage(send, state.committedUsage)
+			emitUsage(send, state.totalUsage())
 		}()
 		if err := drainStream(ctx, stream, func() error {
 			return state.handleSSEEvent(stream.Value())
@@ -195,7 +200,23 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 	case d.StepStart != nil:
 		return s.handleStepStart(d.StepStart)
 	case d.StepDelta != nil:
-		s.handleStepDelta(d.StepDelta)
+		delta := d.StepDelta.Delta
+		switch {
+		case delta.TextDelta != nil && delta.TextDelta.Text != "":
+			s.emit(&models.OutputText{Text: delta.TextDelta.Text})
+		case delta.ThoughtSummaryDelta != nil:
+			if thought := delta.ThoughtSummaryDelta.GetContentText(); thought != nil && thought.Text != "" {
+				s.emit(&models.OutputReasoning{Reasoning: thought.Text})
+			}
+		case delta.ThoughtSignatureDelta != nil:
+			s.addThoughtSignature(delta.ThoughtSignatureDelta.Signature)
+		case delta.ArgumentsDelta != nil:
+			if args := deref(delta.ArgumentsDelta.Arguments); args != "" {
+				if i := s.fnCallIndex(d.StepDelta.Index); i >= 0 {
+					s.fnCalls[i].deltaArgs.WriteString(args)
+				}
+			}
+		}
 	case d.StepStop != nil:
 		if i := s.fnCallIndex(d.StepStop.Index); i >= 0 {
 			call := s.fnCalls[i]
@@ -258,26 +279,6 @@ func (s *geminiStreamState) handleStepStart(start *interactions.StepStart) error
 		})
 	}
 	return nil
-}
-
-func (s *geminiStreamState) handleStepDelta(delta *interactions.StepDelta) {
-	d := delta.Delta
-	switch {
-	case d.TextDelta != nil && d.TextDelta.Text != "":
-		s.emit(&models.OutputText{Text: d.TextDelta.Text})
-	case d.ThoughtSummaryDelta != nil:
-		if thought := d.ThoughtSummaryDelta.GetContentText(); thought != nil && thought.Text != "" {
-			s.emit(&models.OutputReasoning{Reasoning: thought.Text})
-		}
-	case d.ThoughtSignatureDelta != nil:
-		s.addThoughtSignature(d.ThoughtSignatureDelta.Signature)
-	case d.ArgumentsDelta != nil:
-		if args := deref(d.ArgumentsDelta.Arguments); args != "" {
-			if i := s.fnCallIndex(delta.Index); i >= 0 {
-				s.fnCalls[i].deltaArgs.WriteString(args)
-			}
-		}
-	}
 }
 
 func textContent(text string) []interactions.Content {

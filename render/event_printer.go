@@ -323,7 +323,7 @@ func (ep *EventPrinter) finishFnArgs() {
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
 
-	if ok && (toolName == models.BashToolName || toolName == models.LuaToolName) {
+	if ok && rawArgs != "" {
 		type codeArgs struct {
 			Command string `json:"command"`
 			Name    string `json:"name"`

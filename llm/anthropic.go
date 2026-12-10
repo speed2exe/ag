@@ -37,123 +37,6 @@ func newAnthropicClient(s *setting.Settings) *anthropicClient {
 	}
 }
 
-// usageAccumulator tracks Anthropic's separate uncached, cache-creation, and
-// cache-read input counters across message_start and message_delta events so
-// TokenUsage.InputTokens reports total input tokens consistently with OpenAI
-// and Gemini.
-type usageAccumulator struct {
-	input, cacheCreate, cacheRead, output, reasoning int64
-}
-
-func (u *usageAccumulator) update(input, cacheCreate, cacheRead, output, reasoning int64) {
-	u.input = cmp.Or(max(input, 0), u.input)
-	u.cacheCreate = cmp.Or(max(cacheCreate, 0), u.cacheCreate)
-	u.cacheRead = cmp.Or(max(cacheRead, 0), u.cacheRead)
-	u.output = cmp.Or(max(output, 0), u.output)
-	u.reasoning = cmp.Or(max(reasoning, 0), u.reasoning)
-}
-
-func (u *usageAccumulator) toModel() models.TokenUsage {
-	return models.TokenUsage{
-		InputTokens:           int(u.input + u.cacheCreate + u.cacheRead),
-		InputTokensCached:     int(u.cacheRead),
-		OutputTokens:          int(u.output),
-		OutputTokensReasoning: int(u.reasoning),
-	}
-}
-
-type anthropicStreamState struct {
-	thoughts        *thoughtCache[anthropic.ContentBlockParamUnion]
-	usage           usageAccumulator
-	stopReason      anthropic.StopReason
-	sawMessageStop  bool
-	activeBlock     int64
-	blockType       string
-	thinking        strings.Builder
-	signature       strings.Builder
-	pendingThoughts []anthropic.ContentBlockParamUnion
-}
-
-func (s *anthropicStreamState) resetBlock() {
-	s.blockType = ""
-	s.thinking.Reset()
-	s.signature.Reset()
-}
-
-func (s *anthropicStreamState) handleEvent(anEvent anthropic.MessageStreamEventUnion) models.Event {
-	switch anEvent.Type {
-	case "message_start":
-		u := anEvent.Message.Usage
-		s.usage.update(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, 0)
-	case "content_block_start":
-		cb := anEvent.ContentBlock
-		s.activeBlock = anEvent.Index
-		s.resetBlock()
-		switch cb.Type {
-		case "thinking":
-			s.blockType = "thinking"
-			s.thinking.WriteString(cb.Thinking)
-			s.signature.WriteString(cb.Signature)
-			if cb.Thinking != "" {
-				return &models.OutputReasoning{Reasoning: cb.Thinking}
-			}
-		case "text":
-			if cb.Text != "" {
-				return &models.OutputText{Text: cb.Text}
-			}
-		case "redacted_thinking":
-			if cb.Data != "" {
-				s.pendingThoughts = append(s.pendingThoughts, anthropic.NewRedactedThinkingBlock(cb.Data))
-			}
-		case "tool_use":
-			if cb.ID != "" && cb.Name != "" {
-				s.blockType = "tool_use"
-				s.thoughts.put(cb.ID, s.pendingThoughts)
-				s.pendingThoughts = nil
-				return &models.OutputFnCall{CallId: cb.ID, Name: cb.Name}
-			}
-		}
-	case "content_block_delta":
-		delta := anEvent.Delta
-		sameBlock := anEvent.Index == s.activeBlock
-		switch delta.Type {
-		case "thinking_delta":
-			if sameBlock && s.blockType == "thinking" {
-				s.thinking.WriteString(delta.Thinking)
-			}
-			if delta.Thinking != "" {
-				return &models.OutputReasoning{Reasoning: delta.Thinking}
-			}
-		case "signature_delta":
-			if sameBlock && s.blockType == "thinking" {
-				s.signature.WriteString(delta.Signature)
-			}
-		case "text_delta":
-			if delta.Text != "" {
-				return &models.OutputText{Text: delta.Text}
-			}
-		case "input_json_delta":
-			if sameBlock && s.blockType == "tool_use" && delta.PartialJSON != "" {
-				return &models.OutputFnArgs{Args: delta.PartialJSON}
-			}
-		}
-	case "content_block_stop":
-		if anEvent.Index == s.activeBlock {
-			if s.blockType == "thinking" && s.signature.Len() > 0 {
-				s.pendingThoughts = append(s.pendingThoughts, anthropic.NewThinkingBlock(s.signature.String(), s.thinking.String()))
-			}
-			s.resetBlock()
-		}
-	case "message_delta":
-		u := anEvent.Usage
-		s.usage.update(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, u.OutputTokensDetails.ThinkingTokens)
-		s.stopReason = cmp.Or(anEvent.Delta.StopReason, s.stopReason)
-	case "message_stop":
-		s.sawMessageStop = true
-	}
-	return nil
-}
-
 // GenerateStream streams a Messages API response as models.Event values.
 func (c *anthropicClient) GenerateStream(
 	ctx context.Context,
@@ -196,27 +79,122 @@ func (c *anthropicClient) GenerateStream(
 		if canEnableThinking(anthropicMsgs) {
 			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
 		}
+
+		var (
+			inputTok, cacheCreateTok, cacheReadTok, outputTok, reasoningTok int64
+			stopReason                                                      anthropic.StopReason
+			sawMessageStop                                                  bool
+			activeBlock                                                     int64
+			blockType                                                       string
+			thinking, signature                                             strings.Builder
+			pendingThoughts                                                 []anthropic.ContentBlockParamUnion
+		)
+		updateUsage := func(in, cacheCreate, cacheRead, out, reasoning int64) {
+			inputTok = cmp.Or(max(in, 0), inputTok)
+			cacheCreateTok = cmp.Or(max(cacheCreate, 0), cacheCreateTok)
+			cacheReadTok = cmp.Or(max(cacheRead, 0), cacheReadTok)
+			outputTok = cmp.Or(max(out, 0), outputTok)
+			reasoningTok = cmp.Or(max(reasoning, 0), reasoningTok)
+		}
+		resetBlock := func() {
+			blockType = ""
+			thinking.Reset()
+			signature.Reset()
+		}
+
 		stream := c.client.Messages.NewStreaming(ctx, params)
-		state := anthropicStreamState{thoughts: &c.thoughts}
 		defer func() {
-			emitUsage(send, state.usage.toModel())
+			emitUsage(send, models.TokenUsage{
+				InputTokens:           int(inputTok + cacheCreateTok + cacheReadTok),
+				InputTokensCached:     int(cacheReadTok),
+				OutputTokens:          int(outputTok),
+				OutputTokensReasoning: int(reasoningTok),
+			})
 		}()
 		if err := drainStream(ctx, stream, func() error {
-			if out := state.handleEvent(stream.Current()); out != nil {
-				send(out)
+			anEvent := stream.Current()
+			switch anEvent.Type {
+			case "message_start":
+				u := anEvent.Message.Usage
+				updateUsage(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, 0)
+			case "content_block_start":
+				cb := anEvent.ContentBlock
+				activeBlock = anEvent.Index
+				resetBlock()
+				switch cb.Type {
+				case "thinking":
+					blockType = "thinking"
+					thinking.WriteString(cb.Thinking)
+					signature.WriteString(cb.Signature)
+					if cb.Thinking != "" {
+						send(&models.OutputReasoning{Reasoning: cb.Thinking})
+					}
+				case "text":
+					if cb.Text != "" {
+						send(&models.OutputText{Text: cb.Text})
+					}
+				case "redacted_thinking":
+					if cb.Data != "" {
+						pendingThoughts = append(pendingThoughts, anthropic.NewRedactedThinkingBlock(cb.Data))
+					}
+				case "tool_use":
+					if cb.ID != "" && cb.Name != "" {
+						blockType = "tool_use"
+						c.thoughts.put(cb.ID, pendingThoughts)
+						pendingThoughts = nil
+						send(&models.OutputFnCall{CallId: cb.ID, Name: cb.Name})
+					}
+				}
+			case "content_block_delta":
+				delta := anEvent.Delta
+				sameBlock := anEvent.Index == activeBlock
+				switch delta.Type {
+				case "thinking_delta":
+					if sameBlock && blockType == "thinking" {
+						thinking.WriteString(delta.Thinking)
+					}
+					if delta.Thinking != "" {
+						send(&models.OutputReasoning{Reasoning: delta.Thinking})
+					}
+				case "signature_delta":
+					if sameBlock && blockType == "thinking" {
+						signature.WriteString(delta.Signature)
+					}
+				case "text_delta":
+					if delta.Text != "" {
+						send(&models.OutputText{Text: delta.Text})
+					}
+				case "input_json_delta":
+					if sameBlock && blockType == "tool_use" && delta.PartialJSON != "" {
+						send(&models.OutputFnArgs{Args: delta.PartialJSON})
+					}
+				}
+			case "content_block_stop":
+				if anEvent.Index == activeBlock {
+					if blockType == "thinking" && signature.Len() > 0 {
+						pendingThoughts = append(pendingThoughts, anthropic.NewThinkingBlock(signature.String(), thinking.String()))
+					}
+					resetBlock()
+				}
+			case "message_delta":
+				u := anEvent.Usage
+				updateUsage(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, u.OutputTokensDetails.ThinkingTokens)
+				stopReason = cmp.Or(anEvent.Delta.StopReason, stopReason)
+			case "message_stop":
+				sawMessageStop = true
 			}
 			return nil
 		}); err != nil {
 			return err
 		}
-		if !state.sawMessageStop && state.stopReason == "" {
+		if !sawMessageStop && stopReason == "" {
 			return errors.New("stream truncated: ended before message completion")
 		}
-		switch state.stopReason {
+		switch stopReason {
 		case anthropic.StopReasonMaxTokens,
 			anthropic.StopReasonRefusal,
 			anthropic.StopReasonModelContextWindowExceeded:
-			return fmt.Errorf("response stopped: %s", state.stopReason)
+			return fmt.Errorf("response stopped: %s", stopReason)
 		}
 		return nil
 	})

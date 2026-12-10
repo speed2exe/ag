@@ -48,18 +48,6 @@ func TestToAnthropicMessagesToolRolesAndCoalescing(t *testing.T) {
 	}
 }
 
-func TestUsageAccumulatorIncludesCacheTokens(t *testing.T) {
-	var u usageAccumulator
-	u.update(100, 200, 300, 1, 0)
-	// Simulate message_delta with 0 input counters and updated output tokens.
-	u.update(0, 0, 0, 50, 10)
-
-	got := u.toModel()
-	if got.InputTokens != 600 || got.InputTokensCached != 300 || got.OutputTokens != 50 || got.OutputTokensReasoning != 10 {
-		t.Fatalf("got %+v, want Input=600 Cached=300 Out=50 Reasoning=10", got)
-	}
-}
-
 func TestToAnthropicMessagesSkipsAssistantAfterEmptyLeadingUser(t *testing.T) {
 	msgs := (&anthropicClient{}).toAnthropicMessages([]models.Message{
 		&models.UserPrompt{Text: ""},
@@ -155,7 +143,7 @@ func TestGenerateStreamSSE(t *testing.T) {
 		{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}`},
 		{"content_block_delta", `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}`},
 		{"content_block_stop", `{"type":"content_block_stop","index":2}`},
-		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}`},
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42,"output_tokens_details":{"thinking_tokens":10}}}`},
 		{"message_stop", `{"type":"message_stop"}`},
 	})
 	c := newAnthropicTestClient(srv.URL)
@@ -210,8 +198,8 @@ func TestGenerateStreamSSE(t *testing.T) {
 	if fnArgs.String() != `{"cmd":"ls"}` {
 		t.Fatalf("fnArgs = %q, want {\"cmd\":\"ls\"}", fnArgs.String())
 	}
-	if usage == nil || usage.InputTokens != 175 || usage.InputTokensCached != 25 || usage.OutputTokens != 42 {
-		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42", usage)
+	if usage == nil || usage.InputTokens != 175 || usage.InputTokensCached != 25 || usage.OutputTokens != 42 || usage.OutputTokensReasoning != 10 {
+		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42 Reasoning=10", usage)
 	}
 	// Verify thinking block was cached for call_1 so next turn preserves it.
 	if cached := c.thoughts.get("call_1"); len(cached) != 1 || cached[0].OfThinking == nil {

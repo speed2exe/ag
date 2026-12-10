@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/speed2exe/ag/app"
@@ -47,7 +46,6 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	defer rt.Close()
 
 	subObs := newSubagentObserver(p)
-	onRootEvent := subObs.eventFn(subObs.root)
 	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: subObs.Observe})
 	ctxId := resolveInitialContextId(rt.Store, settings)
 
@@ -56,8 +54,8 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
 
-		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, onRootEvent)
-		subObs.finishRoot(nextCtxId)
+		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, subObs.active.Print)
+		subObs.finish(subObs.active, nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
 		}
@@ -90,10 +88,10 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		}
 	}
 
-	for {
-		userPrompt, ok := getUserPrompt(ctx)
+	for ctx.Err() == nil {
+		userPrompt, ok := getUserPrompt()
 		if !ok || ctx.Err() != nil {
-			return nil
+			break
 		}
 		if settings.HistoryMaxCount != 0 {
 			readline.AddHistory(userPrompt)
@@ -103,14 +101,12 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		}
 		processPrompt(userPrompt, settings.BellOnDone)
 	}
+	return nil
 }
 
-func getUserPrompt(ctx context.Context) (string, bool) {
+func getUserPrompt() (string, bool) {
 	var sb strings.Builder
 	for {
-		if ctx.Err() != nil {
-			return "", false
-		}
 		line, err := readline.ReadLine("> ")
 		if err != nil {
 			if errors.Is(err, readline.ErrInterrupt) {
@@ -147,55 +143,35 @@ func resolveInitialContextId(st *store.Store, settings *setting.Settings) string
 // root agent and any nested subagents running during a turn.
 type subagentObserver struct {
 	p      *printer.Printer
-	mu     sync.Mutex
-	root   *render.EventPrinter
 	active *render.EventPrinter
 }
 
 func newSubagentObserver(p *printer.Printer) *subagentObserver {
-	root := render.NewEventPrinter(p)
-	return &subagentObserver{p: p, root: root, active: root}
+	return &subagentObserver{p: p, active: render.NewEventPrinter(p)}
 }
 
-func (o *subagentObserver) finishLocked(ep *render.EventPrinter, ctxID string) {
+func (o *subagentObserver) finish(ep *render.EventPrinter, ctxID string) {
 	ep.FinishCurrentOutput()
 	if ctxID != "" {
 		o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
 	}
 }
 
-func (o *subagentObserver) eventFn(ep *render.EventPrinter) func(models.Event) {
-	return func(ev models.Event) {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		ep.Print(ev)
-	}
-}
-
-func (o *subagentObserver) finishRoot(ctxID string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.finishLocked(o.root, ctxID)
-}
-
 func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
-	o.mu.Lock()
 	prev := o.active
 	prev.FinishCurrentOutput()
 	o.p.Indent()
 	ep := render.NewEventPrinter(o.p)
 	o.active = ep
-	o.mu.Unlock()
 
-	var once sync.Once
-	onDone := func(ctxID string) {
-		once.Do(func() {
-			o.mu.Lock()
-			defer o.mu.Unlock()
-			o.finishLocked(ep, ctxID)
-			o.p.UnIndent()
-			o.active = prev
-		})
+	done := false
+	return ep.Print, func(ctxID string) {
+		if done {
+			return
+		}
+		done = true
+		o.finish(ep, ctxID)
+		o.p.UnIndent()
+		o.active = prev
 	}
-	return o.eventFn(ep), onDone
 }

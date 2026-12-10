@@ -273,13 +273,13 @@ func (r *Runtime) newAgentTool(
 	observer builtin.TurnObserver,
 	restrictContexts bool,
 ) *tool.Tool {
-	return builtin.Agent(func(ctx context.Context, contextId string, toolNames, skillPaths []string, prompt string, onEvent func(models.Event)) (string, error) {
-		if err := r.validateSubagentContext(ctx, contextId, restrictContexts); err != nil {
+	return builtin.Agent(func(ctx context.Context, in *models.AgentInput, onEvent func(models.Event)) (string, error) {
+		if err := r.validateSubagentContext(ctx, in.ContextId, restrictContexts); err != nil {
 			return "", err
 		}
 
-		subTools := make(map[string]*tool.Tool, len(toolNames))
-		for _, name := range toolNames {
+		subTools := make(map[string]*tool.Tool, len(in.ToolNames))
+		for _, name := range in.ToolNames {
 			subTool, ok := allowedTools[name]
 			if !ok {
 				return "", fmt.Errorf("tool %s not found", name)
@@ -287,7 +287,7 @@ func (r *Runtime) newAgentTool(
 			subTools[name] = subTool
 		}
 
-		subSkills, err := allowedSkills.Subset(skillPaths)
+		subSkills, err := allowedSkills.Subset(in.SkillPaths)
 		if err != nil {
 			return "", err
 		}
@@ -300,14 +300,14 @@ func (r *Runtime) newAgentTool(
 		}
 
 		instructions := subSkills.BuildInstructions()
-		if slices.ContainsFunc(toolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
+		if slices.ContainsFunc(in.ToolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
 			if s := r.A2aClients.BuildInstructions(); s != "" {
 				instructions = append(instructions, s)
 			}
 		}
 
 		subAgent := r.buildCoreAgent(subTools, instructions)
-		return subAgent.Run(ctx, contextId, prompt, onEvent), nil
+		return subAgent.Run(ctx, in.ContextId, in.Prompts, onEvent), nil
 	}, observer)
 }
 
