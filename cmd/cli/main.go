@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/speed2exe/ag/app"
@@ -164,14 +165,12 @@ func (o *subagentObserver) Observe() (func(models.Event), func(string)) {
 	ep := render.NewEventPrinter(o.p)
 	o.active = ep
 
-	done := false
+	var once sync.Once
 	return ep.Print, func(ctxID string) {
-		if done {
-			return
-		}
-		done = true
-		o.finish(ep, ctxID)
-		o.p.UnIndent()
-		o.active = prev
+		once.Do(func() {
+			o.finish(ep, ctxID)
+			o.p.UnIndent()
+			o.active = prev
+		})
 	}
 }

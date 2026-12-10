@@ -234,6 +234,10 @@ func buildHTTPMux(
 	var cardHandler http.Handler
 	if compatV0 {
 		cardHandler = a2asrv.NewAgentCardHandler(a2av0.NewStaticAgentCardProducer(publicCard))
+		mux.Handle(a2acompat.LegacyAgentCardPath, cardHandler)
+		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
+		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
+		mux.Handle(a2av0.RESTPathPrefix+"/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
 	} else {
 		cardHandler = a2asrv.NewStaticAgentCardHandler(publicCard)
 	}
@@ -243,13 +247,6 @@ func buildHTTPMux(
 	mux.Handle(pathJSONRPC, v1JSONRPC)
 	// Also accept JSON-RPC POSTs at root "/" for clients expecting the canonical root URL.
 	mux.Handle("POST /{$}", v1JSONRPC)
-
-	if compatV0 {
-		mux.Handle(a2acompat.LegacyAgentCardPath, cardHandler)
-		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
-		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
-		mux.Handle(a2av0.RESTPathPrefix+"/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
-	}
 
 	// Fallback to v1.0 HTTP+JSON REST routes.
 	mux.Handle("/", a2asrv.NewRESTHandler(reqHandler, transportOpts...))

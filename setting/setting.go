@@ -144,7 +144,8 @@ func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string
 
 	var envErr error
 	fs.VisitAll(func(f *flag.Flag) {
-		if envErr != nil || len(f.Name) == 1 {
+		cv, isCSV := f.Value.(*csvValue)
+		if envErr != nil || len(f.Name) == 1 || (!isCSV && cliSet[f.Value]) {
 			return
 		}
 		envName := "AG_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
@@ -152,14 +153,9 @@ func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string
 		if !ok {
 			return
 		}
-		if cv, isCSV := f.Value.(*csvValue); isCSV {
+		if isCSV {
 			*cv = append(parseCSV(value), *cv...)
-			return
-		}
-		if cliSet[f.Value] {
-			return
-		}
-		if err := f.Value.Set(value); err != nil {
+		} else if err := f.Value.Set(value); err != nil {
 			envErr = fmt.Errorf("error parsing environment variable %s: %w", envName, err)
 		}
 	})

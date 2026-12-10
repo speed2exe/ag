@@ -19,11 +19,14 @@ const (
 	maxRelatedTasksBytes  = 256 << 10 // 256 KiB cap across all referenced tasks
 )
 
-func prepareSend(supportedOutputModes, acceptedOutputModes []string, parts a2a.ContentParts) (outputMediaType, msgText string, err error) {
+func prepareSend(supportedOutputModes, acceptedOutputModes []string, msg *a2a.Message) (outputMediaType, msgText string, err error) {
+	if msg == nil {
+		return "", "", fmt.Errorf("missing message: %w", a2a.ErrInvalidParams)
+	}
 	if outputMediaType, err = negotiateOutputMode(supportedOutputModes, acceptedOutputModes); err != nil {
 		return "", "", err
 	}
-	if msgText, err = formatMessageParts(parts); err != nil {
+	if msgText, err = formatMessageParts(msg.Parts); err != nil {
 		return "", "", err
 	}
 	return outputMediaType, msgText, nil
@@ -114,14 +117,14 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("parts[%d]: failed to encode data part (%w): %w", i, err, a2a.ErrInvalidParams)
 			}
-			chunks = append(chunks, formatAnnotatedBlock("Data", p.Filename, p.MediaType, string(bs)))
+			chunks = append(chunks, formatAnnotatedBlock("Data", p, string(bs)))
 		case a2a.URL:
-			chunks = append(chunks, formatAnnotatedBlock("URL", p.Filename, p.MediaType, string(content)))
+			chunks = append(chunks, formatAnnotatedBlock("URL", p, string(content)))
 		case a2a.Raw:
 			if isTextualMediaType(p.MediaType) && len(content) <= maxInlineRawBytes && utf8.Valid(content) {
-				chunks = append(chunks, formatAnnotatedBlock("File", p.Filename, p.MediaType, string(content)))
+				chunks = append(chunks, formatAnnotatedBlock("File", p, string(content)))
 			} else {
-				chunks = append(chunks, formatAnnotatedBlock("Binary", p.Filename, p.MediaType, fmt.Sprintf("binary payload (%d bytes)", len(content))))
+				chunks = append(chunks, formatAnnotatedBlock("Binary", p, fmt.Sprintf("binary payload (%d bytes)", len(content))))
 			}
 		default:
 			return "", fmt.Errorf("parts[%d]: unsupported content type %T: %w", i, p.Content, a2a.ErrInvalidParams)
@@ -130,13 +133,13 @@ func formatMessageParts(parts a2a.ContentParts) (string, error) {
 	return strings.Join(chunks, "\n\n"), nil
 }
 
-func formatAnnotatedBlock(kind, filename, mediaType, body string) string {
+func formatAnnotatedBlock(kind string, p *a2a.Part, body string) string {
 	var attrs []string
-	if filename != "" {
-		attrs = append(attrs, "filename="+filename)
+	if p.Filename != "" {
+		attrs = append(attrs, "filename="+p.Filename)
 	}
-	if mediaType != "" {
-		attrs = append(attrs, "mediaType="+mediaType)
+	if p.MediaType != "" {
+		attrs = append(attrs, "mediaType="+p.MediaType)
 	}
 	if len(attrs) > 0 {
 		return fmt.Sprintf("[%s (%s)]\n%s", kind, strings.Join(attrs, ", "), body)

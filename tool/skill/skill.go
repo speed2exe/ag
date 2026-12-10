@@ -75,10 +75,9 @@ func frontmatterStringSlice(m map[string]any, key string) []string {
 	list, _ := m[key].([]any)
 	var out []string
 	for _, item := range list {
-		if s, ok := item.(string); ok {
-			if t := strings.TrimSpace(s); t != "" {
-				out = append(out, t)
-			}
+		s, _ := item.(string)
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
 		}
 	}
 	return out

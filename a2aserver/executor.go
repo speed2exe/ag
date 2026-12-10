@@ -83,14 +83,11 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 	if sendReq == nil {
 		return ctx, nil, nil
 	}
-	if sendReq.Message == nil {
-		return ctx, nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams)
-	}
 	var accepted []string
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message.Parts)
+	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -105,11 +102,7 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 // and status update events.
 func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		if execCtx.Message == nil {
-			yield(nil, fmt.Errorf("missing message: %w", a2a.ErrInvalidParams))
-			return
-		}
-		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message.Parts)
+		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -137,10 +130,9 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			yield:           yield,
 		}
 
-		var finished bool
 		taskSubmitted := execCtx.StoredTask != nil
 		defer func() {
-			if !finished && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
+			if !sink.stopped && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
 				if taskSubmitted {
 					sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
 				} else {
@@ -162,9 +154,8 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		}
 
 		// Serialize turns per context before transitioning from submitted to working.
-		contextKey := scopedContextKey(ctx, execCtx.ContextID)
-		sessionKey := a2aSessionPrefix + contextKey
-		unlock, err := e.ctxLocks.lock(runCtx, contextKey)
+		sessionKey := a2aSessionPrefix + scopedContextKey(ctx, execCtx.ContextID)
+		unlock, err := e.ctxLocks.lock(runCtx, sessionKey)
 		if err != nil {
 			return
 		}
@@ -187,8 +178,10 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		}
 
 		finish := func(ev a2a.Event) {
-			finished = true
-			sink.emit(ev)
+			if !sink.stopped {
+				sink.stopped = true
+				yield(ev, nil)
+			}
 		}
 
 		if sink.err != nil {
@@ -360,7 +353,7 @@ func (a *artifactSink) handle(rawEv models.Event) {
 			a.buf.WriteString(ev.Text)
 			return
 		}
-		if a.pending != "" && !a.emitArtifactPart(&a2a.Part{Content: a2a.Text(a.pending), MediaType: a.outputMediaType}, false) {
+		if a.pending != "" && !a.emitArtifactPart(a2a.Text(a.pending), false) {
 			return
 		}
 		a.pending = ev.Text
@@ -398,17 +391,18 @@ func (a *artifactSink) finish(failed bool) bool {
 		if json.Unmarshal([]byte(text), &payload) != nil {
 			payload = map[string]any{"text": text}
 		}
-		return a.emitArtifactPart(&a2a.Part{Content: a2a.Data{Value: payload}, MediaType: jsonOutputMimeType}, true)
+		return a.emitArtifactPart(a2a.Data{Value: payload}, true)
 	}
 	if a.pending == "" {
 		return true
 	}
 	chunk := a.pending
 	a.pending = ""
-	return a.emitArtifactPart(&a2a.Part{Content: a2a.Text(chunk), MediaType: a.outputMediaType}, true)
+	return a.emitArtifactPart(a2a.Text(chunk), true)
 }
 
-func (a *artifactSink) emitArtifactPart(part *a2a.Part, last bool) bool {
+func (a *artifactSink) emitArtifactPart(content a2a.PartContent, last bool) bool {
+	part := &a2a.Part{Content: content, MediaType: a.outputMediaType}
 	var ev *a2a.TaskArtifactUpdateEvent
 	if a.artifactID == "" {
 		ev = a2a.NewArtifactEvent(a.execCtx, part)

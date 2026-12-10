@@ -60,7 +60,7 @@ type geminiStreamState struct {
 }
 
 func (s *geminiStreamState) addThoughtSignature(sig *string) {
-	if sig != nil && *sig != "" {
+	if deref(sig) != "" {
 		s.pendingThoughts = append(s.pendingThoughts, interactions.NewStep(interactions.ThoughtStep{Signature: sig}))
 	}
 }
@@ -91,15 +91,12 @@ func (s *geminiStreamState) totalUsage() models.TokenUsage {
 
 func (s *geminiStreamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
 	if u != nil {
-		tu := models.TokenUsage{
+		s.hopUsage = cmp.Or(models.TokenUsage{
 			InputTokens:           deref(u.TotalInputTokens),
 			InputTokensCached:     deref(u.TotalCachedTokens),
 			OutputTokens:          deref(u.TotalOutputTokens),
 			OutputTokensReasoning: deref(u.TotalThoughtTokens),
-		}
-		if tu != (models.TokenUsage{}) {
-			s.hopUsage = tu
-		}
+		}, s.hopUsage)
 	}
 	switch status {
 	case interactions.InteractionSseEventInteractionStatusRequiresContinuation:
@@ -158,10 +155,9 @@ func (c *geminiClient) GenerateStream(
 		if joined := joinInstructions(instructions); joined != "" {
 			body.SystemInstruction = new(joined)
 		}
-		req := operations.CreateInteractionRequest{
+		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
 			Body: operations.NewCreateInteractionRequestBody(body),
-		}
-		res, err := c.client.Interactions.Create(ctx, req)
+		})
 		if err != nil {
 			return fmt.Errorf("interaction error: %w", err)
 		}
@@ -211,10 +207,8 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 		case delta.ThoughtSignatureDelta != nil:
 			s.addThoughtSignature(delta.ThoughtSignatureDelta.Signature)
 		case delta.ArgumentsDelta != nil:
-			if args := deref(delta.ArgumentsDelta.Arguments); args != "" {
-				if i := s.fnCallIndex(d.StepDelta.Index); i >= 0 {
-					s.fnCalls[i].deltaArgs.WriteString(args)
-				}
+			if args, i := deref(delta.ArgumentsDelta.Arguments), s.fnCallIndex(d.StepDelta.Index); args != "" && i >= 0 {
+				s.fnCalls[i].deltaArgs.WriteString(args)
 			}
 		}
 	case d.StepStop != nil:

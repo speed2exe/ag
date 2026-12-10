@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	defaultMaxTokens            = int64(32000) // model-safe output limit across Claude 3.7/4/4.5/4.6
-	defaultThinkingBudgetTokens = int64(16000) // must be strictly less than defaultMaxTokens
+	defaultMaxTokens            = 32000 // model-safe output limit across Claude 3.7/4/4.5/4.6
+	defaultThinkingBudgetTokens = 16000 // must be strictly less than defaultMaxTokens
 )
 
 type anthropicClient struct {

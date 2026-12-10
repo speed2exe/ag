@@ -159,13 +159,15 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	var ifaceMatch, nameMatch *agent
 	nameMatches := 0
 	for _, a := range c.agents {
-		if normalizeURL(a.URL) == key {
-			return a.client, nil
-		}
-		if ifaceMatch == nil && slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
-			return iface != nil && iface.URL != "" && normalizeURL(iface.URL) == key
-		}) {
-			ifaceMatch = a
+		if key != "" {
+			if normalizeURL(a.URL) == key {
+				return a.client, nil
+			}
+			if ifaceMatch == nil && slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+				return iface != nil && normalizeURL(iface.URL) == key
+			}) {
+				ifaceMatch = a
+			}
 		}
 		if name := strings.TrimSpace(a.Card.Name); name != "" && name == trimmed {
 			nameMatch = a

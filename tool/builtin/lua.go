@@ -435,6 +435,9 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 			if strKey, err = d.readString(-2); err != nil {
 				return nil, err
 			}
+			if obj == nil {
+				obj = make(map[string]any)
+			}
 		case C.LUA_TNUMBER:
 			var isInt C.int
 			n := int64(C.lua_tointegerx(d.state, -2, &isInt))
@@ -445,6 +448,9 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 				return nil, errLuaMixedTable
 			}
 			intKey = int(n)
+			if arr == nil {
+				arr = make(map[int]any)
+			}
 		default:
 			return nil, errLuaInvalidKey
 		}
@@ -452,21 +458,15 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if intKey > 0 {
-			if arr == nil {
-				arr = make(map[int]any)
-			}
+		if arr != nil {
 			arr[intKey] = value
 		} else {
-			if obj == nil {
-				obj = make(map[string]any)
-			}
 			obj[strKey] = value
 		}
 		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
 	}
 
-	if len(arr) == 0 {
+	if arr == nil {
 		if obj == nil {
 			return map[string]any{}, nil
 		}

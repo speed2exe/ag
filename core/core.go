@@ -221,13 +221,14 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		buf.Reset()
 	}
 	flushTool := func() {
-		if currentTool != nil {
-			// Some models (e.g. GLM) emit an empty arguments string for tools that
-			// take no parameters instead of "{}". Default to an empty JSON object so
-			// downstream JSON decoding does not fail and the call is not dropped.
-			currentTool.Args = cmp.Or(strings.TrimSpace(currentArgs.String()), "{}")
-			toolCalls = append(toolCalls, currentTool)
+		if currentTool == nil {
+			return
 		}
+		// Some models (e.g. GLM) emit an empty arguments string for tools that
+		// take no parameters instead of "{}". Default to an empty JSON object so
+		// downstream JSON decoding does not fail and the call is not dropped.
+		currentTool.Args = cmp.Or(strings.TrimSpace(currentArgs.String()), "{}")
+		toolCalls = append(toolCalls, currentTool)
 		currentTool = nil
 		currentArgs.Reset()
 	}
@@ -281,13 +282,12 @@ func executeToolCall(ctx context.Context, tools []*tool.Tool, tc *models.ToolCal
 	if idx < 0 || tools[idx].Call == nil {
 		return fmt.Sprintf("tool %s not found", tc.Name)
 	}
-	t := tools[idx]
 	defer func() {
 		if rec := recover(); rec != nil {
 			result = fmt.Sprintf("failed to call tool %s: panic: %v", tc.Name, rec)
 		}
 	}()
-	output, err := t.Call(ctx, []byte(tc.Args))
+	output, err := tools[idx].Call(ctx, []byte(tc.Args))
 	if err != nil {
 		return fmt.Sprintf("failed to call tool %s: %v", tc.Name, err)
 	}

@@ -137,7 +137,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	}
 
 	rt.Instructions = slices.DeleteFunc(slices.Concat(
-		[]string{rt.loadInstructionFile(rt.Settings.InstructionPath), rt.loadAgentsMD()},
+		[]string{rt.loadInstructionFile(settings.InstructionPath), rt.loadAgentsMD()},
 		rt.Skills.BuildInstructions(),
 		[]string{rt.A2aClients.BuildInstructions()},
 	), func(s string) bool { return s == "" })
@@ -173,9 +173,7 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	}
 	toolsByName[models.AgentToolName] = r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
 
-	instructions := slices.Concat(r.Instructions, opts.ExtraInstructions)
-
-	return r.buildCoreAgent(toolsByName, instructions)
+	return r.buildCoreAgent(toolsByName, slices.Concat(r.Instructions, opts.ExtraInstructions))
 }
 
 func (r *Runtime) buildCoreAgent(toolsByName map[string]*tool.Tool, instructions []string) *core.Agent {

@@ -2,6 +2,8 @@ package a2a
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"reflect"
@@ -65,9 +67,9 @@ func (c *Clients) buildTools() []*tool.Tool {
 	}
 }
 
-type a2aInput[Req any] struct {
-	AgentURL string `json:"agent_url"`
-	Req      Req    `json:",embed"`
+type a2aInput struct {
+	AgentURL string         `json:"agent_url"`
+	Rest     jsontext.Value `json:",embed"`
 }
 
 func newTool[Req, Out any](
@@ -86,12 +88,18 @@ func newTool[Req, Out any](
 	}
 	s.Required = slices.Insert(s.Required, 0, "agent_url")
 
-	return tool.NewJSONToolWithSchema(fullName, desc, s, func(ctx context.Context, in *a2aInput[Req]) (*Out, error) {
+	return tool.NewJSONToolWithSchema(fullName, desc, s, func(ctx context.Context, in *a2aInput) (*Out, error) {
 		client, err := c.resolveClient(in.AgentURL)
 		if err != nil {
 			return nil, err
 		}
-		return fn(client, ctx, &in.Req)
+		var req Req
+		if len(in.Rest) > 0 {
+			if err := json.Unmarshal(in.Rest, &req); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal tool input: %w", err)
+			}
+		}
+		return fn(client, ctx, &req)
 	})
 }
 

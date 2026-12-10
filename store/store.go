@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -210,11 +211,11 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 		if !kind.Valid {
 			continue
 		}
-		newMsg, ok := messageFactories[kind.String]
+		typ, ok := messageTypes[kind.String]
 		if !ok {
 			return nil, fmt.Errorf("unsupported message kind: %q", kind.String)
 		}
-		msg := newMsg()
+		msg := reflect.New(typ.Elem()).Interface().(models.Message)
 		if err := json.Unmarshal(payload, msg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
 		}
@@ -329,30 +330,23 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 	})
 }
 
-func messageKind(msg models.Message) (string, error) {
-	switch msg.(type) {
-	case *models.Summary:
-		return "summary", nil
-	case *models.UserPrompt:
-		return "user", nil
-	case *models.AgentReasoning:
-		return "agent_reasoning", nil
-	case *models.AgentResponse:
-		return "agent_response", nil
-	case *models.ToolCalls:
-		return "tools", nil
-	case *models.OutputErr:
-		return "error", nil
-	default:
-		return "", fmt.Errorf("unsupported message type: %T", msg)
-	}
+func msgType[T models.Message]() reflect.Type { return reflect.TypeFor[T]() }
+
+var messageTypes = map[string]reflect.Type{
+	"summary":         msgType[*models.Summary](),
+	"user":            msgType[*models.UserPrompt](),
+	"agent_reasoning": msgType[*models.AgentReasoning](),
+	"agent_response":  msgType[*models.AgentResponse](),
+	"tools":           msgType[*models.ToolCalls](),
+	"error":           msgType[*models.OutputErr](),
 }
 
-var messageFactories = map[string]func() models.Message{
-	"summary":         func() models.Message { return new(models.Summary) },
-	"user":            func() models.Message { return new(models.UserPrompt) },
-	"agent_reasoning": func() models.Message { return new(models.AgentReasoning) },
-	"agent_response":  func() models.Message { return new(models.AgentResponse) },
-	"tools":           func() models.Message { return new(models.ToolCalls) },
-	"error":           func() models.Message { return new(models.OutputErr) },
+func messageKind(msg models.Message) (string, error) {
+	typ := reflect.TypeOf(msg)
+	for kind, want := range messageTypes {
+		if typ == want {
+			return kind, nil
+		}
+	}
+	return "", fmt.Errorf("unsupported message type: %T", msg)
 }

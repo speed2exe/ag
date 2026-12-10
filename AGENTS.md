@@ -110,7 +110,7 @@ go build ./... && go vet ./... && go test -race ./...
   injected via `app.AgentOptions.SubagentObserver`.
 - **Adding `models.Message` or `models.Event` types**:
   - New `models.Message` types must be registered in `store/store.go`
-    (`messageKind` and `messageFactories`) and handled in `llm.walkMessages`
+    (`messageTypes`) and handled in `llm.walkMessages`
     (`llm/llm.go`) — providers panic and `SaveContext` returns an error on
     unknown message types.
   - New `models.Event` types should be checked against `core/core.go`

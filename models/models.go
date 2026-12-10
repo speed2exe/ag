@@ -20,12 +20,8 @@ type Message interface{ isMessage() }
 // OutputText is an incremental chunk of assistant response text.
 type OutputText struct{ Text string }
 
-func (*OutputText) isEvent() {}
-
 // OutputReasoning is an incremental chunk of model reasoning/thinking text.
 type OutputReasoning struct{ Reasoning string }
-
-func (*OutputReasoning) isEvent() {}
 
 // OutputFnCall announces the start of a tool call with its call ID and name.
 type OutputFnCall struct {
@@ -33,19 +29,12 @@ type OutputFnCall struct {
 	Name   string
 }
 
-func (*OutputFnCall) isEvent() {}
-
 // OutputFnArgs is an incremental JSON argument chunk for the active tool call.
 type OutputFnArgs struct{ Args string }
-
-func (*OutputFnArgs) isEvent() {}
 
 // OutputErr reports an error from the LLM stream or runtime. It also implements
 // Message so stream errors are preserved in conversation history.
 type OutputErr struct{ Err string }
-
-func (*OutputErr) isEvent()   {}
-func (*OutputErr) isMessage() {}
 
 // TokenUsage reports token consumption for a single model generation call.
 type TokenUsage struct {
@@ -54,8 +43,6 @@ type TokenUsage struct {
 	OutputTokens          int `json:"total_output_tokens"`
 	OutputTokensReasoning int `json:"total_output_tokens_reasoning"`
 }
-
-func (*TokenUsage) isEvent() {}
 
 // Add accumulates other into u.
 func (u *TokenUsage) Add(other TokenUsage) {
@@ -83,28 +70,18 @@ type Log struct {
 	Kind LogKind
 }
 
-func (*Log) isEvent() {}
-
 // Spin instructs terminal renderers to show an elapsed-time spinner while
 // waiting for model or tool activity.
 type Spin struct{}
 
-func (*Spin) isEvent() {}
-
 // UserPrompt is a prompt submitted by the user.
 type UserPrompt struct{ Text string }
-
-func (*UserPrompt) isMessage() {}
 
 // AgentReasoning is the accumulated reasoning/thinking text from a model turn.
 type AgentReasoning struct{ Reasoning string }
 
-func (*AgentReasoning) isMessage() {}
-
 // AgentResponse is the accumulated response text from a model turn.
 type AgentResponse struct{ Text string }
-
-func (*AgentResponse) isMessage() {}
 
 // ToolCall holds a single tool invocation and its JSON-encoded result.
 type ToolCall struct {
@@ -118,13 +95,25 @@ type ToolCall struct {
 // It implements both Event (for streaming results) and Message (for history).
 type ToolCalls struct{ Items []*ToolCall }
 
-func (*ToolCalls) isMessage() {}
-func (*ToolCalls) isEvent()   {}
-
 // Summary is a condensed handoff summary replacing older conversation history.
 type Summary struct{ Text string }
 
-func (*Summary) isMessage() {}
+func (*OutputText) isEvent()      {}
+func (*OutputReasoning) isEvent() {}
+func (*OutputFnCall) isEvent()    {}
+func (*OutputFnArgs) isEvent()    {}
+func (*OutputErr) isEvent()       {}
+func (*TokenUsage) isEvent()      {}
+func (*Log) isEvent()             {}
+func (*Spin) isEvent()            {}
+func (*ToolCalls) isEvent()       {}
+
+func (*OutputErr) isMessage()      {}
+func (*UserPrompt) isMessage()     {}
+func (*AgentReasoning) isMessage() {}
+func (*AgentResponse) isMessage()  {}
+func (*ToolCalls) isMessage()      {}
+func (*Summary) isMessage()        {}
 
 // Built-in tool names registered with the agent runtime.
 const (

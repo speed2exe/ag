@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"testing"
@@ -202,6 +203,32 @@ func TestResolveClient(t *testing.T) {
 	clients.agents[1].Card.Name = "Alpha"
 	if _, err := clients.resolveClient("Alpha"); err == nil {
 		t.Fatal("expected ambiguity error for duplicate agent name, got nil")
+	}
+	if _, err := clients.resolveClient("   "); err == nil {
+		t.Fatal("expected error for blank target, got nil")
+	}
+}
+
+func TestNewToolListTasksUnmarshal(t *testing.T) {
+	clients := &Clients{
+		agents: []*agent{{
+			URL:    "https://agent.example.com",
+			Card:   &a2acore.AgentCard{Name: "Test"},
+			client: new(a2aclient.Client),
+		}},
+	}
+	var gotReq a2acore.ListTasksRequest
+	tl := newTool(clients, "list_tasks", "list tasks",
+		func(_ *a2aclient.Client, _ context.Context, req *a2acore.ListTasksRequest) (*a2acore.ListTasksResponse, error) {
+			gotReq = *req
+			return &a2acore.ListTasksResponse{}, nil
+		})
+
+	if _, err := tl.Call(context.Background(), []byte(`{"agent_url":"https://agent.example.com","contextId":"ctx-1","status":"TASK_STATE_WORKING","pageSize":10}`)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotReq.ContextID != "ctx-1" || gotReq.Status != a2acore.TaskStateWorking || gotReq.PageSize != 10 {
+		t.Fatalf("got req %+v, want contextId=ctx-1 status=TASK_STATE_WORKING pageSize=10", gotReq)
 	}
 }
 

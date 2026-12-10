@@ -134,7 +134,9 @@ func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 			ep.printer.Print("\n")
 		}
 	case outputFnArgs:
-		ep.finishFnArgs()
+		if !ep.rewriteFnArgs() {
+			ep.printer.Print(printer.Reset, "\n")
+		}
 	case outputReasoning, outputErr:
 		ep.printer.Print(printer.Reset, "\n")
 	}
@@ -242,10 +244,10 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 		state = nextState
 		rest = rest[max(size, 1):]
 		switch seq {
-		case "\n", "\r":
-			if seq == "\n" {
-				lines++
-			}
+		case "\n":
+			lines++
+			fallthrough
+		case "\r":
 			col = leftOffset
 			normalize()
 		case "\t":
@@ -318,30 +320,29 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 	printResult(sanitizeTerminal(toolCall.Result))
 }
 
-func (ep *EventPrinter) finishFnArgs() {
+func (ep *EventPrinter) rewriteFnArgs() bool {
 	rawArgs, ok := ep.takeRewrite()
 	toolName := ep.toolCallName
 	ep.toolCallName = ""
-
-	if ok && rawArgs != "" {
-		type codeArgs struct {
-			Command string `json:"command"`
-			Name    string `json:"name"`
-			Script  string `json:"script"`
-		}
-		if in, parsed := unmarshalJSON[codeArgs](rawArgs, toolName+" input"); parsed {
-			code, header := in.Command, printer.ColorBlue+"$ "+printer.Reset
-			if toolName == models.LuaToolName {
-				code, header = in.Script, printer.ColorPurple+"$ "+sanitizeTerminal(in.Name)+printer.Reset+"\n"
-			}
-			if ep.rewriteTTY(
-				sanitizeTerminal(rawArgs),
-				fencedCodeBlock(toolName, sanitizeTerminal(code)),
-				len(toolName), true, toolName+" code block", header,
-			) {
-				return
-			}
-		}
+	if !ok || rawArgs == "" {
+		return false
 	}
-	ep.printer.Print(printer.Reset, "\n")
+	type codeArgs struct {
+		Command string `json:"command"`
+		Name    string `json:"name"`
+		Script  string `json:"script"`
+	}
+	in, parsed := unmarshalJSON[codeArgs](rawArgs, toolName+" input")
+	if !parsed {
+		return false
+	}
+	code, header := in.Command, printer.ColorBlue+"$ "+printer.Reset
+	if toolName == models.LuaToolName {
+		code, header = in.Script, printer.ColorPurple+"$ "+sanitizeTerminal(in.Name)+printer.Reset+"\n"
+	}
+	return ep.rewriteTTY(
+		sanitizeTerminal(rawArgs),
+		fencedCodeBlock(toolName, sanitizeTerminal(code)),
+		len(toolName), true, toolName+" code block", header,
+	)
 }

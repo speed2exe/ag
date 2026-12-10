@@ -1,11 +1,11 @@
 package builtin
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/speed2exe/ag/models"
@@ -18,7 +18,7 @@ const (
 )
 
 type cappedBuffer struct {
-	buf       bytes.Buffer
+	buf       strings.Builder
 	truncated bool
 }
 
