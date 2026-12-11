@@ -2,8 +2,6 @@ package llm
 
 import (
 	"encoding/json/v2"
-	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -14,6 +12,62 @@ import (
 
 func sseEvent[T interactions.InteractionSSEEventMember](ev T) *interactions.InteractionSSEStreamEvent {
 	return &interactions.InteractionSSEStreamEvent{Data: interactions.NewInteractionSSEEvent(ev)}
+}
+
+func geminiUsage(in, cached, out, thought int) *interactions.Usage {
+	u := &interactions.Usage{TotalInputTokens: new(in), TotalOutputTokens: new(out)}
+	if cached != 0 {
+		u.TotalCachedTokens = new(cached)
+	}
+	if thought != 0 {
+		u.TotalThoughtTokens = new(thought)
+	}
+	return u
+}
+
+func fnCallStart(idx int, id, name string, args map[string]any) *interactions.InteractionSSEStreamEvent {
+	return sseEvent(interactions.StepStart{
+		Index: idx,
+		Step:  interactions.NewStep(interactions.FunctionCallStep{ID: id, Name: name, Arguments: args}),
+	})
+}
+
+func fnArgsDelta(idx int, args string) *interactions.InteractionSSEStreamEvent {
+	return sseEvent(interactions.StepDelta{
+		Index: idx,
+		Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(args)}),
+	})
+}
+
+func stepStop(idx int) *interactions.InteractionSSEStreamEvent {
+	return sseEvent(interactions.StepStop{Index: idx})
+}
+
+func textStepStart(idx int, texts ...string) *interactions.InteractionSSEStreamEvent {
+	content := make([]interactions.Content, len(texts))
+	for i, s := range texts {
+		content[i] = interactions.NewContent(interactions.TextContent{Text: s})
+	}
+	return sseEvent(interactions.StepStart{
+		Index: idx,
+		Step:  interactions.NewStep(interactions.ModelOutputStep{Content: content}),
+	})
+}
+
+func interactionCompleted(id string, status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage) *interactions.InteractionSSEStreamEvent {
+	return sseEvent(interactions.InteractionCompletedEvent{
+		Interaction: interactions.InteractionSseEventInteraction{ID: id, Status: status, Usage: u},
+	})
+}
+
+func statusUpdate(id string, status interactions.InteractionStatusUpdateStatus, u *interactions.Usage) *interactions.InteractionSSEStreamEvent {
+	return sseEvent(interactions.InteractionStatusUpdate{InteractionID: id, Status: status, Usage: u})
+}
+
+func interactionCreated(id string) *interactions.InteractionSSEStreamEvent {
+	return sseEvent(interactions.InteractionCreatedEvent{
+		Interaction: interactions.InteractionSseEventInteraction{ID: id},
+	})
 }
 
 func runSSE(t *testing.T, c *geminiClient, stream []*interactions.InteractionSSEStreamEvent) ([]models.Event, *geminiStreamState) {
@@ -31,289 +85,168 @@ func runSSE(t *testing.T, c *geminiClient, stream []*interactions.InteractionSSE
 	return events, &state
 }
 
-func TestGeminiMultiHopStepStartDeltaAndContinuation(t *testing.T) {
-	c := &geminiClient{}
-	stream := []*interactions.InteractionSSEStreamEvent{
-		nil, // Nil event should not panic.
-		// Hop 1: index 0 has both start args and arguments_delta.
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step: interactions.NewStep(interactions.FunctionCallStep{
-				ID:        "c1",
-				Name:      "bash",
-				Arguments: map[string]any{"cmd": "ignored-by-delta"},
-			}),
-		}),
-		sseEvent(interactions.StepDelta{
-			Index: 0,
-			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{
-				Arguments: new(`{"cmd":"ls"}`),
-			}),
-		}),
-		sseEvent(interactions.StepStop{Index: 0}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_1",
-				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
-				Usage: &interactions.Usage{
-					TotalInputTokens:   new(100),
-					TotalCachedTokens:  new(20),
-					TotalOutputTokens:  new(30),
-					TotalThoughtTokens: new(5),
-				},
-			},
-		}),
-		// Hop 2: reuses index 0 with start args ONLY (no arguments_delta).
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step: interactions.NewStep(interactions.FunctionCallStep{
-				ID:        "c2",
-				Name:      "bash",
-				Arguments: map[string]any{"cmd": "pwd"},
-			}),
-		}),
-		sseEvent(interactions.StepStop{Index: 0}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_1",
-				Status: interactions.InteractionSseEventInteractionStatusCompleted,
-				Usage: &interactions.Usage{
-					TotalInputTokens:   new(200),
-					TotalCachedTokens:  new(40),
-					TotalOutputTokens:  new(50),
-					TotalThoughtTokens: new(10),
-				},
-			},
-		}),
+func serveGeminiSSE(t *testing.T, stream []*interactions.InteractionSSEStreamEvent) (*httptest.Server, *int) {
+	t.Helper()
+	raw := make([]string, 0, len(stream)+1)
+	for i, ev := range stream {
+		bs, err := json.Marshal(ev.Data)
+		if err != nil {
+			t.Fatalf("marshal SSE event %d: %v", i, err)
+		}
+		raw = append(raw, string(bs))
 	}
-
-	events, state := runSSE(t, c, stream)
-
-	if !state.terminalCompleted {
-		t.Fatal("expected terminalCompleted=true")
-	}
-	if len(events) != 4 {
-		t.Fatalf("got %d events (%#v), want 4", len(events), events)
-	}
-	if fc, ok := events[0].(*models.OutputFnCall); !ok || fc.CallId != "c1" || fc.Name != "bash" {
-		t.Fatalf("events[0] = %#v, want c1/bash", events[0])
-	}
-	if args, ok := events[1].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("events[1] = %#v, want delta args", events[1])
-	}
-	if fc, ok := events[2].(*models.OutputFnCall); !ok || fc.CallId != "c2" || fc.Name != "bash" {
-		t.Fatalf("events[2] = %#v, want c2/bash", events[2])
-	}
-	if args, ok := events[3].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"pwd"}` {
-		t.Fatalf("events[3] = %#v, want hop 2 start args", events[3])
-	}
-
-	got := state.totalUsage()
-	if got.InputTokens != 300 || got.InputTokensCached != 60 || got.OutputTokens != 80 || got.OutputTokensReasoning != 15 {
-		t.Fatalf("unexpected accumulated usage: %+v", got)
-	}
+	raw = append(raw, "[DONE]")
+	return serveSSEData(t, raw)
 }
 
-func TestGeminiParallelInterleavedFnCalls(t *testing.T) {
-	c := &geminiClient{}
-	stream := []*interactions.InteractionSSEStreamEvent{
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "c1", Name: "bash"}),
-		}),
-		sseEvent(interactions.StepStart{
-			Index: 1,
-			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "c2", Name: "lua"}),
-		}),
-		sseEvent(interactions.StepDelta{
-			Index: 1,
-			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`{"code":`)}),
-		}),
-		sseEvent(interactions.StepDelta{
-			Index: 0,
-			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`{"cmd":"ls"}`)}),
-		}),
-		sseEvent(interactions.StepDelta{
-			Index: 1,
-			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`"1+1"}`)}),
-		}),
-		sseEvent(interactions.StepStop{Index: 1}),
-		sseEvent(interactions.StepStop{Index: 0}),
-	}
+func TestGeminiSSEStateMachine(t *testing.T) {
+	const (
+		doneCont   = interactions.InteractionSseEventInteractionStatusRequiresContinuation
+		doneOK     = interactions.InteractionSseEventInteractionStatusCompleted
+		updateCont = interactions.InteractionStatusUpdateStatusRequiresContinuation
+	)
 
-	events, _ := runSSE(t, c, stream)
-
-	if len(events) != 4 {
-		t.Fatalf("got %d events (%#v), want 4", len(events), events)
-	}
-	if fc := events[0].(*models.OutputFnCall); fc.CallId != "c2" {
-		t.Fatalf("events[0] = %+v, want c2", fc)
-	}
-	if args := events[1].(*models.OutputFnArgs); args.Args != `{"code":"1+1"}` {
-		t.Fatalf("events[1] = %+v", args)
-	}
-	if fc := events[2].(*models.OutputFnCall); fc.CallId != "c1" {
-		t.Fatalf("events[2] = %+v, want c1", fc)
-	}
-	if args := events[3].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("events[3] = %+v", args)
-	}
-}
-
-func TestGeminiModelOutputStepOnStepStart(t *testing.T) {
-	events, _ := runSSE(t, &geminiClient{}, []*interactions.InteractionSSEStreamEvent{
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step: interactions.NewStep(interactions.ModelOutputStep{
-				Content: []interactions.Content{
-					interactions.NewContent(interactions.TextContent{Text: ""}),
-					interactions.NewContent(interactions.TextContent{Text: "hello "}),
-					interactions.NewContent(interactions.TextContent{Text: "world"}),
-				},
-			}),
-		}),
-	})
-	if len(events) != 2 {
-		t.Fatalf("got %d events (%#v), want 2", len(events), events)
-	}
-	if events[0].(*models.OutputText).Text != "hello " || events[1].(*models.OutputText).Text != "world" {
-		t.Fatalf("unexpected text events: %#v", events)
-	}
-}
-
-func TestGeminiStatusUpdateRequiresContinuationUsageAndReset(t *testing.T) {
-	c := &geminiClient{}
-	stream := []*interactions.InteractionSSEStreamEvent{
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "c1", Name: "bash"}),
-		}),
-		sseEvent(interactions.StepDelta{
-			Index: 0,
-			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`{"cmd":"echo 1"}`)}),
-		}),
-		// Intentionally omit step.stop before status_update continuation to verify flush + reset.
-		sseEvent(interactions.InteractionStatusUpdate{
-			InteractionID: "int_1",
-			Status:        interactions.InteractionStatusUpdateStatusRequiresContinuation,
-			Usage: &interactions.Usage{
-				TotalInputTokens:   new(120),
-				TotalCachedTokens:  new(10),
-				TotalOutputTokens:  new(25),
-				TotalThoughtTokens: new(7),
+	hop1Usage := geminiUsage(100, 20, 30, 5)
+	tests := []struct {
+		name         string
+		stream       []*interactions.InteractionSSEStreamEvent
+		wantEvents   []models.Event
+		wantUsage    models.TokenUsage
+		wantTerminal bool
+	}{
+		{
+			name: "empty stream zero usage",
+		},
+		{
+			name: "multi-hop step start delta and continuation",
+			stream: []*interactions.InteractionSSEStreamEvent{
+				nil, // Nil event should not panic.
+				// Hop 1: index 0 has both start args and arguments_delta.
+				fnCallStart(0, "c1", "bash", map[string]any{"cmd": "ignored-by-delta"}),
+				fnArgsDelta(0, `{"cmd":"ls"}`),
+				stepStop(0),
+				interactionCompleted("int_1", doneCont, hop1Usage),
+				// Hop 2: reuses index 0 with start args only (no arguments_delta).
+				fnCallStart(0, "c2", "bash", map[string]any{"cmd": "pwd"}),
+				stepStop(0),
+				interactionCompleted("int_1", doneOK, geminiUsage(200, 40, 50, 10)),
 			},
-		}),
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step: interactions.NewStep(interactions.FunctionCallStep{
-				ID:        "c2",
-				Name:      "bash",
-				Arguments: map[string]any{"cmd": "echo 2"},
-			}),
-		}),
-		sseEvent(interactions.StepStop{Index: 0}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_1",
-				Status: interactions.InteractionSseEventInteractionStatusCompleted,
-				Usage: &interactions.Usage{
-					TotalInputTokens:   new(80),
-					TotalCachedTokens:  new(5),
-					TotalOutputTokens:  new(15),
-					TotalThoughtTokens: new(3),
-				},
+			wantEvents: []models.Event{
+				&models.OutputFnCall{CallId: "c1", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
+				&models.OutputFnCall{CallId: "c2", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"pwd"}`},
 			},
-		}),
+			wantUsage:    models.TokenUsage{InputTokens: 300, InputTokensCached: 60, OutputTokens: 80, OutputTokensReasoning: 15},
+			wantTerminal: true,
+		},
+		{
+			name: "parallel interleaved function calls",
+			stream: []*interactions.InteractionSSEStreamEvent{
+				fnCallStart(0, "c1", "bash", nil),
+				fnCallStart(1, "c2", "lua", nil),
+				fnArgsDelta(1, `{"code":`),
+				fnArgsDelta(0, `{"cmd":"ls"}`),
+				fnArgsDelta(1, `"1+1"}`),
+				stepStop(1),
+				stepStop(0),
+			},
+			wantEvents: []models.Event{
+				&models.OutputFnCall{CallId: "c2", Name: "lua"},
+				&models.OutputFnArgs{Args: `{"code":"1+1"}`},
+				&models.OutputFnCall{CallId: "c1", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
+			},
+		},
+		{
+			name:   "model output step on step start skips empty text",
+			stream: []*interactions.InteractionSSEStreamEvent{textStepStart(0, "", "hello ", "world")},
+			wantEvents: []models.Event{
+				&models.OutputText{Text: "hello "},
+				&models.OutputText{Text: "world"},
+			},
+		},
+		{
+			name: "status_update requires_continuation flushes calls and resets hop usage",
+			stream: []*interactions.InteractionSSEStreamEvent{
+				fnCallStart(0, "c1", "bash", nil),
+				fnArgsDelta(0, `{"cmd":"echo 1"}`),
+				// Intentionally omit step.stop before status_update continuation to verify flush + reset.
+				statusUpdate("int_1", updateCont, geminiUsage(120, 10, 25, 7)),
+				fnCallStart(0, "c2", "bash", map[string]any{"cmd": "echo 2"}),
+				stepStop(0),
+				interactionCompleted("int_1", doneOK, geminiUsage(80, 5, 15, 3)),
+			},
+			wantEvents: []models.Event{
+				&models.OutputFnCall{CallId: "c1", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"echo 1"}`},
+				&models.OutputFnCall{CallId: "c2", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"echo 2"}`},
+			},
+			wantUsage:    models.TokenUsage{InputTokens: 200, InputTokensCached: 15, OutputTokens: 40, OutputTokensReasoning: 10},
+			wantTerminal: true,
+		},
+		{
+			name: "requires_continuation status then completed does not double count",
+			stream: []*interactions.InteractionSSEStreamEvent{
+				textStepStart(0, "part1"),
+				statusUpdate("int_1", updateCont, hop1Usage),
+				interactionCompleted("int_1", doneCont, hop1Usage),
+				textStepStart(0, "part2"),
+				interactionCompleted("int_1", doneOK, geminiUsage(50, 0, 10, 0)),
+			},
+			wantEvents: []models.Event{
+				&models.OutputText{Text: "part1"},
+				&models.OutputText{Text: "part2"},
+			},
+			wantUsage:    models.TokenUsage{InputTokens: 150, InputTokensCached: 20, OutputTokens: 40, OutputTokensReasoning: 5},
+			wantTerminal: true,
+		},
+		{
+			name: "continuation hop usage latest wins and stepless hops",
+			stream: []*interactions.InteractionSSEStreamEvent{
+				// Hop 1: status_update reports partial usage, then completed updates it (latest wins).
+				textStepStart(0, "hop1"),
+				statusUpdate("int_1", updateCont, geminiUsage(10, 0, 2, 0)),
+				interactionCompleted("int_1", doneCont, geminiUsage(100, 0, 20, 0)),
+				// Hop 2: no step.* events, delimited by interaction.created -> requires_continuation.
+				interactionCreated("int_2"),
+				interactionCompleted("int_2", doneCont, geminiUsage(60, 0, 15, 0)),
+				// Hop 3: terminal completed hop.
+				interactionCreated("int_3"),
+				interactionCompleted("int_3", doneOK, geminiUsage(40, 0, 5, 0)),
+			},
+			wantEvents:   []models.Event{&models.OutputText{Text: "hop1"}},
+			wantUsage:    models.TokenUsage{InputTokens: 200, OutputTokens: 40},
+			wantTerminal: true,
+		},
 	}
 
-	events, state := runSSE(t, c, stream)
-
-	if len(events) != 4 {
-		t.Fatalf("got %d events (%#v), want 4", len(events), events)
-	}
-	if events[0].(*models.OutputFnCall).CallId != "c1" || events[1].(*models.OutputFnArgs).Args != `{"cmd":"echo 1"}` {
-		t.Fatalf("unexpected hop 1 events: %#v", events[:2])
-	}
-	if events[2].(*models.OutputFnCall).CallId != "c2" || events[3].(*models.OutputFnArgs).Args != `{"cmd":"echo 2"}` {
-		t.Fatalf("unexpected hop 2 events: %#v", events[2:4])
-	}
-	usage := state.totalUsage()
-	if usage.InputTokens != 200 || usage.InputTokensCached != 15 || usage.OutputTokens != 40 || usage.OutputTokensReasoning != 10 {
-		t.Fatalf("unexpected usage: %+v", usage)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			events, state := runSSE(t, &geminiClient{}, tc.stream)
+			assertEvents(t, events, tc.wantEvents...)
+			if got := state.totalUsage(); got != tc.wantUsage {
+				t.Fatalf("totalUsage = %+v, want %+v", got, tc.wantUsage)
+			}
+			if state.terminalCompleted != tc.wantTerminal {
+				t.Fatalf("terminalCompleted = %v, want %v", state.terminalCompleted, tc.wantTerminal)
+			}
+		})
 	}
 }
 
 func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher, _ := w.(http.Flusher)
-
-		sseEvents := []interactions.InteractionSSEEvent{
-			interactions.NewInteractionSSEEvent(interactions.StepStart{
-				Index: 0,
-				Step: interactions.NewStep(interactions.ModelOutputStep{
-					Content: []interactions.Content{
-						interactions.NewContent(interactions.TextContent{Text: "starting"}),
-					},
-				}),
-			}),
-			interactions.NewInteractionSSEEvent(interactions.StepStart{
-				Index: 1,
-				Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "c1", Name: "bash"}),
-			}),
-			interactions.NewInteractionSSEEvent(interactions.StepDelta{
-				Index: 1,
-				Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`{"cmd":"ls"}`)}),
-			}),
-			interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 1}),
-			interactions.NewInteractionSSEEvent(interactions.InteractionStatusUpdate{
-				InteractionID: "int_sse",
-				Status:        interactions.InteractionStatusUpdateStatusRequiresContinuation,
-				Usage: &interactions.Usage{
-					TotalInputTokens:  new(50),
-					TotalOutputTokens: new(10),
-				},
-			}),
-			interactions.NewInteractionSSEEvent(interactions.StepStart{
-				Index: 1,
-				Step: interactions.NewStep(interactions.FunctionCallStep{
-					ID:        "c2",
-					Name:      "bash",
-					Arguments: map[string]any{"cmd": "pwd"},
-				}),
-			}),
-			interactions.NewInteractionSSEEvent(interactions.StepStop{Index: 1}),
-			interactions.NewInteractionSSEEvent(interactions.InteractionCompletedEvent{
-				Interaction: interactions.InteractionSseEventInteraction{
-					ID:     "int_sse",
-					Status: interactions.InteractionSseEventInteractionStatusCompleted,
-					Usage: &interactions.Usage{
-						TotalInputTokens:  new(70),
-						TotalOutputTokens: new(20),
-					},
-				},
-			}),
-		}
-
-		for _, ev := range sseEvents {
-			bs, err := json.Marshal(ev)
-			if err != nil {
-				t.Errorf("marshal SSE event: %v", err)
-				return
-			}
-			fmt.Fprintf(w, "data: %s\n\n", bs)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}))
-	defer srv.Close()
+	srv, hits := serveGeminiSSE(t, []*interactions.InteractionSSEStreamEvent{
+		textStepStart(0, "starting"),
+		fnCallStart(1, "c1", "bash", nil),
+		fnArgsDelta(1, `{"cmd":"ls"}`),
+		stepStop(1),
+		statusUpdate("int_sse", interactions.InteractionStatusUpdateStatusRequiresContinuation, geminiUsage(50, 0, 10, 0)),
+		fnCallStart(1, "c2", "bash", map[string]any{"cmd": "pwd"}),
+		stepStop(1),
+		interactionCompleted("int_sse", interactions.InteractionSseEventInteractionStatusCompleted, geminiUsage(70, 0, 20, 0)),
+	})
 
 	c, err := newGeminiClient(&setting.Settings{
 		GeminiApiKey:  "test-key",
@@ -324,240 +257,70 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	// Empty input should synchronously return an OutputErr without making an HTTP call.
-	var emptyErr *models.OutputErr
-	c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}}, func(ev models.Event) {
-		if e, ok := ev.(*models.OutputErr); ok {
-			emptyErr = e
-		}
-	})
-	if emptyErr == nil || hits != 0 {
-		t.Fatalf("empty input: err=%v hits=%d, want error and 0 HTTP hits", emptyErr, hits)
-	}
+	assertEmptyInputError(t, c, hits, &models.UserPrompt{Text: ""})
 
-	var got []models.Event
-	c.GenerateStream(t.Context(), []string{"sys"}, nil, []models.Message{
-		&models.UserPrompt{Text: "go"},
-	}, func(ev models.Event) {
-		got = append(got, ev)
-	})
-	if hits != 1 {
-		t.Fatalf("hits = %d, want 1", hits)
+	got := collectStream(t, c, []string{"sys"}, &models.UserPrompt{Text: "go"})
+	if *hits != 1 {
+		t.Fatalf("hits = %d, want 1", *hits)
 	}
-	if len(got) != 6 {
-		for i, e := range got {
-			t.Logf("got[%d] = %T %+v", i, e, e)
-		}
-		t.Fatalf("got %d events, want 6", len(got))
-	}
-	if txt, ok := got[0].(*models.OutputText); !ok || txt.Text != "starting" {
-		t.Fatalf("got[0] = %#v, want OutputText(starting)", got[0])
-	}
-	if fc, ok := got[1].(*models.OutputFnCall); !ok || fc.CallId != "c1" {
-		t.Fatalf("got[1] = %#v, want c1", got[1])
-	}
-	if args, ok := got[2].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("got[2] = %#v", got[2])
-	}
-	if fc, ok := got[3].(*models.OutputFnCall); !ok || fc.CallId != "c2" {
-		t.Fatalf("got[3] = %#v, want c2", got[3])
-	}
-	if args, ok := got[4].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"pwd"}` {
-		t.Fatalf("got[4] = %#v", got[4])
-	}
-	if u, ok := got[5].(*models.TokenUsage); !ok || u.InputTokens != 120 || u.OutputTokens != 30 {
-		t.Fatalf("got[5] = %#v, want Input=120 Output=30", got[5])
-	}
+	assertEvents(t, got,
+		&models.OutputText{Text: "starting"},
+		&models.OutputFnCall{CallId: "c1", Name: "bash"},
+		&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
+		&models.OutputFnCall{CallId: "c2", Name: "bash"},
+		&models.OutputFnArgs{Args: `{"cmd":"pwd"}`},
+		&models.TokenUsage{InputTokens: 120, OutputTokens: 30},
+	)
 }
 
 func TestGeminiFunctionCallArgumentsDeterministic(t *testing.T) {
 	c := &geminiClient{}
 	want := `{"alpha":2,"nested":{"a":1,"b":2,"c":3},"zeta":1}`
 	stream := []*interactions.InteractionSSEStreamEvent{
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step: interactions.NewStep(interactions.FunctionCallStep{
-				ID:   "call-1",
-				Name: "tool",
-				Arguments: map[string]any{
-					"zeta":  1,
-					"alpha": 2,
-					"nested": map[string]any{
-						"c": 3,
-						"a": 1,
-						"b": 2,
-					},
-				},
-			}),
+		fnCallStart(0, "call-1", "tool", map[string]any{
+			"zeta":   1,
+			"alpha":  2,
+			"nested": map[string]any{"c": 3, "a": 1, "b": 2},
 		}),
-		sseEvent(interactions.StepStop{Index: 0}),
+		stepStop(0),
 	}
 
-	for i := range 50 {
+	for range 50 {
 		events, _ := runSSE(t, c, stream)
-		var gotArgs string
-		for _, ev := range events {
-			if a, ok := ev.(*models.OutputFnArgs); ok {
-				gotArgs = a.Args
-			}
-		}
-		if gotArgs != want {
-			t.Fatalf("iteration %d: got %s, want %s", i, gotArgs, want)
-		}
-	}
-}
-
-func TestGeminiRequiresContinuationStatusThenCompletedNoDoubleCount(t *testing.T) {
-	c := &geminiClient{}
-	hop1Usage := &interactions.Usage{
-		TotalInputTokens:   new(100),
-		TotalCachedTokens:  new(20),
-		TotalOutputTokens:  new(30),
-		TotalThoughtTokens: new(5),
-	}
-	stream := []*interactions.InteractionSSEStreamEvent{
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step:  interactions.NewStep(interactions.ModelOutputStep{Content: textContent("part1")}),
-		}),
-		sseEvent(interactions.InteractionStatusUpdate{
-			InteractionID: "int_1",
-			Status:        interactions.InteractionStatusUpdateStatusRequiresContinuation,
-			Usage:         hop1Usage,
-		}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_1",
-				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
-				Usage:  hop1Usage,
-			},
-		}),
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step:  interactions.NewStep(interactions.ModelOutputStep{Content: textContent("part2")}),
-		}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_1",
-				Status: interactions.InteractionSseEventInteractionStatusCompleted,
-				Usage: &interactions.Usage{
-					TotalInputTokens:  new(50),
-					TotalOutputTokens: new(10),
-				},
-			},
-		}),
-	}
-	_, state := runSSE(t, c, stream)
-	got := state.totalUsage()
-	if got.InputTokens != 150 || got.InputTokensCached != 20 || got.OutputTokens != 40 || got.OutputTokensReasoning != 5 {
-		t.Fatalf("got usage %+v, want in=150 cached=20 out=40 reasoning=5", got)
+		assertEvents(t, events,
+			&models.OutputFnCall{CallId: "call-1", Name: "tool"},
+			&models.OutputFnArgs{Args: want},
+		)
 	}
 }
 
 func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T) {
 	c := &geminiClient{}
-	stream := []*interactions.InteractionSSEStreamEvent{
+	events, _ := runSSE(t, c, []*interactions.InteractionSSEStreamEvent{
 		sseEvent(interactions.StepStart{
 			Index: 0,
 			Step:  interactions.NewStep(interactions.ThoughtStep{Signature: new("sig-keep")}),
 		}),
 		// Missing ID.
-		sseEvent(interactions.StepStart{
-			Index: 1,
-			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "", Name: "bash"}),
-		}),
-		sseEvent(interactions.StepDelta{
-			Index: 1,
-			Delta: interactions.NewStepDeltaData(interactions.ArgumentsDelta{Arguments: new(`{"ignored":1}`)}),
-		}),
-		sseEvent(interactions.StepStop{Index: 1}),
+		fnCallStart(1, "", "bash", nil),
+		fnArgsDelta(1, `{"ignored":1}`),
+		stepStop(1),
 		// Missing Name.
-		sseEvent(interactions.StepStart{
-			Index: 2,
-			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "bad", Name: ""}),
-		}),
-		sseEvent(interactions.StepStop{Index: 2}),
+		fnCallStart(2, "bad", "", nil),
+		stepStop(2),
 		// Valid call should inherit preserved pendingThoughts.
-		sseEvent(interactions.StepStart{
-			Index: 3,
-			Step:  interactions.NewStep(interactions.FunctionCallStep{ID: "c1", Name: "bash", Arguments: map[string]any{"cmd": "ls"}}),
-		}),
-		sseEvent(interactions.StepStop{Index: 3}),
-	}
+		fnCallStart(3, "c1", "bash", map[string]any{"cmd": "ls"}),
+		stepStop(3),
+	})
 
-	events, _ := runSSE(t, c, stream)
-	if len(events) != 2 {
-		t.Fatalf("got %d events (%#v), want 2", len(events), events)
-	}
-	if fc := events[0].(*models.OutputFnCall); fc.CallId != "c1" || fc.Name != "bash" {
-		t.Fatalf("events[0] = %+v, want c1/bash", fc)
-	}
-	if args := events[1].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("events[1] = %+v", args)
-	}
-	if len(c.thoughts.get("")) > 0 {
-		t.Fatal("unexpected thought cached under empty call ID")
-	}
-	if len(c.thoughts.get("bad")) > 0 {
-		t.Fatal("unexpected thought cached under nameless call ID")
+	assertEvents(t, events,
+		&models.OutputFnCall{CallId: "c1", Name: "bash"},
+		&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
+	)
+	if len(c.thoughts.get("")) > 0 || len(c.thoughts.get("bad")) > 0 {
+		t.Fatal("unexpected thought cached under invalid call ID")
 	}
 	if cached := c.thoughts.get("c1"); len(cached) != 1 {
 		t.Fatalf("expected preserved thought cached under c1, got len=%d", len(cached))
-	}
-}
-
-func TestGeminiContinuationHopUsageLatestWinsAndSteplessHops(t *testing.T) {
-	var zero geminiStreamState
-	if got := zero.totalUsage(); got != (models.TokenUsage{}) {
-		t.Fatalf("initial totalUsage = %+v, want zero", got)
-	}
-
-	c := &geminiClient{}
-	stream := []*interactions.InteractionSSEStreamEvent{
-		// Hop 1: status_update reports partial usage, then completed updates it (latest wins).
-		sseEvent(interactions.StepStart{
-			Index: 0,
-			Step:  interactions.NewStep(interactions.ModelOutputStep{Content: textContent("hop1")}),
-		}),
-		sseEvent(interactions.InteractionStatusUpdate{
-			InteractionID: "int_1",
-			Status:        interactions.InteractionStatusUpdateStatusRequiresContinuation,
-			Usage:         &interactions.Usage{TotalInputTokens: new(10), TotalOutputTokens: new(2)},
-		}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_1",
-				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
-				Usage:  &interactions.Usage{TotalInputTokens: new(100), TotalOutputTokens: new(20)},
-			},
-		}),
-		// Hop 2: no step.* events, delimited by interaction.created -> requires_continuation.
-		sseEvent(interactions.InteractionCreatedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{ID: "int_2"},
-		}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_2",
-				Status: interactions.InteractionSseEventInteractionStatusRequiresContinuation,
-				Usage:  &interactions.Usage{TotalInputTokens: new(60), TotalOutputTokens: new(15)},
-			},
-		}),
-		// Hop 3: terminal completed hop.
-		sseEvent(interactions.InteractionCreatedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{ID: "int_3"},
-		}),
-		sseEvent(interactions.InteractionCompletedEvent{
-			Interaction: interactions.InteractionSseEventInteraction{
-				ID:     "int_3",
-				Status: interactions.InteractionSseEventInteractionStatusCompleted,
-				Usage:  &interactions.Usage{TotalInputTokens: new(40), TotalOutputTokens: new(5)},
-			},
-		}),
-	}
-
-	_, state := runSSE(t, c, stream)
-	got := state.totalUsage()
-	if got.InputTokens != 200 || got.OutputTokens != 40 {
-		t.Fatalf("got usage %+v, want Input=200 Output=40", got)
 	}
 }

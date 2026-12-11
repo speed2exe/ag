@@ -8,50 +8,46 @@ import (
 )
 
 func TestParseAgentCard(t *testing.T) {
-	parse := ParseAgentCard
+	tests := []struct {
+		name string
+		body string
+		want a2acore.AgentInterface
+	}{
+		{
+			name: "dual v1.0 and v0.3 card preserves supportedInterfaces without synthesizing",
+			body: `{
+				"name": "dual-agent",
+				"url": "https://example.com/v0/jsonrpc",
+				"supportedInterfaces": [
+					{"url": "https://example.com/jsonrpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+				]
+			}`,
+			want: a2acore.AgentInterface{
+				URL:             "https://example.com/jsonrpc",
+				ProtocolBinding: a2acore.TransportProtocolJSONRPC,
+				ProtocolVersion: a2acore.Version,
+			},
+		},
+		{
+			name: "legacy v0.3 card without preferredTransport synthesizes JSON-RPC interface",
+			body: `{"name": "legacy-agent", "url": "https://example.com/v0/jsonrpc"}`,
+			want: a2acore.AgentInterface{
+				URL:             "https://example.com/v0/jsonrpc",
+				ProtocolBinding: a2acore.TransportProtocolJSONRPC,
+				ProtocolVersion: a2av0.Version,
+			},
+		},
+	}
 
-	t.Run("dual v1.0 and v0.3 card preserves supportedInterfaces without synthesizing", func(t *testing.T) {
-		body := []byte(`{
-			"name": "dual-agent",
-			"url": "https://example.com/v0/jsonrpc",
-			"supportedInterfaces": [
-				{
-					"url": "https://example.com/jsonrpc",
-					"protocolBinding": "JSONRPC",
-					"protocolVersion": "1.0"
-				}
-			]
-		}`)
-		card, err := parse(body)
-		if err != nil {
-			t.Fatalf("parse failed: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 1 {
-			t.Fatalf("SupportedInterfaces len = %d, want 1: %+v", len(card.SupportedInterfaces), card.SupportedInterfaces)
-		}
-		iface := card.SupportedInterfaces[0]
-		if iface.URL != "https://example.com/jsonrpc" || iface.ProtocolVersion != a2acore.Version {
-			t.Fatalf("unexpected interface = %+v", iface)
-		}
-	})
-
-	t.Run("legacy v0.3 card without preferredTransport synthesizes JSON-RPC interface", func(t *testing.T) {
-		body := []byte(`{
-			"name": "legacy-agent",
-			"url": "https://example.com/v0/jsonrpc"
-		}`)
-		card, err := parse(body)
-		if err != nil {
-			t.Fatalf("parse failed: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 1 {
-			t.Fatalf("SupportedInterfaces len = %d, want 1: %+v", len(card.SupportedInterfaces), card.SupportedInterfaces)
-		}
-		iface := card.SupportedInterfaces[0]
-		if iface.URL != "https://example.com/v0/jsonrpc" ||
-			iface.ProtocolBinding != a2acore.TransportProtocolJSONRPC ||
-			iface.ProtocolVersion != a2av0.Version {
-			t.Fatalf("unexpected synthesized interface = %+v", iface)
-		}
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			card, err := ParseAgentCard([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("ParseAgentCard failed: %v", err)
+			}
+			if len(card.SupportedInterfaces) != 1 || *card.SupportedInterfaces[0] != tc.want {
+				t.Fatalf("SupportedInterfaces = %+v, want [%+v]", card.SupportedInterfaces, tc.want)
+			}
+		})
+	}
 }

@@ -11,12 +11,15 @@ import (
 
 func newOpenAITestClient(baseURL string) *openaiClient {
 	return &openaiClient{
-		client: openai.NewClient(
-			option.WithAPIKey("test-key"),
-			option.WithBaseURL(baseURL),
-		),
-		model: "gpt-5",
+		client: openai.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(baseURL)),
+		model:  "gpt-5",
 	}
+}
+
+func runOpenAIStream(t *testing.T, instructions []string, sse []string, prompt string) []models.Event {
+	t.Helper()
+	srv, _ := serveSSEData(t, sse)
+	return collectStream(t, newOpenAITestClient(srv.URL), instructions, &models.UserPrompt{Text: prompt})
 }
 
 func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
@@ -40,198 +43,134 @@ func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
 
 func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
 	srv, hits := serveSSEData(t, nil)
-	c := newOpenAITestClient(srv.URL)
-
-	// Empty input should synchronously return an OutputErr with 0 HTTP requests.
-	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-		&models.AgentReasoning{Reasoning: "omitted"},
-	})
-	if *hits != 0 {
-		t.Fatalf("hits = %d, want 0", *hits)
-	}
-	if len(evs) != 1 {
-		t.Fatalf("got %d events (%#v), want 1 OutputErr", len(evs), evs)
-	}
-	if _, ok := evs[0].(*models.OutputErr); !ok {
-		t.Fatalf("evs[0] = %T, want *models.OutputErr", evs[0])
-	}
-
+	assertEmptyInputError(t, newOpenAITestClient(srv.URL), hits, &models.AgentReasoning{Reasoning: "omitted"})
 }
 
-func TestGenerateStreamInterleavedParallelFunctionCalls(t *testing.T) {
-	srv, _ := serveSSEData(t, []string{
-		`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
-		`{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lua","arguments":""}}`,
-		`{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"{\"code\":"}`,
-		`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"cmd\":\"ls\"}"}`,
-		`{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"\"1+1\"}"}`,
-		`{"type":"response.function_call_arguments.done","item_id":"fc_2","output_index":1,"arguments":"{\"code\":\"1+1\"}"}`,
-		`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"cmd\":\"ls\"}"}`,
-		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}}`,
-		`{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lua","arguments":"{\"code\":\"1+1\"}"}}`,
-		`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":5}}}}`,
-	})
-	c := newOpenAITestClient(srv.URL)
+func TestOpenAIGenerateStreamSSE(t *testing.T) {
+	tests := []struct {
+		name         string
+		instructions []string
+		prompt       string
+		sse          []string
+		want         []models.Event
+	}{
+		{
+			name:         "interleaved parallel function calls",
+			instructions: []string{"sys"},
+			prompt:       "run both",
+			sse: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
+				`{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lua","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"{\"code\":"}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"cmd\":\"ls\"}"}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"\"1+1\"}"}`,
+				`{"type":"response.function_call_arguments.done","item_id":"fc_2","output_index":1,"arguments":"{\"code\":\"1+1\"}"}`,
+				`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"cmd\":\"ls\"}"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"cmd\":\"ls\"}"}}`,
+				`{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lua","arguments":"{\"code\":\"1+1\"}"}}`,
+				`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":5}}}}`,
+			},
+			want: []models.Event{
+				&models.OutputFnCall{CallId: "call_1", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
+				&models.OutputFnCall{CallId: "call_2", Name: "lua"},
+				&models.OutputFnArgs{Args: `{"code":"1+1"}`},
+				&models.TokenUsage{InputTokens: 100, InputTokensCached: 20, OutputTokens: 40, OutputTokensReasoning: 5},
+			},
+		},
+		{
+			name:   "added without item id reconciles with done",
+			prompt: "pwd",
+			sse: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"cmd\":\"pwd\"}"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"cmd\":\"pwd\"}"}}`,
+				`{"type":"response.completed","response":{"id":"resp_1"}}`,
+			},
+			want: []models.Event{
+				&models.OutputFnCall{CallId: "call_1", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"pwd"}`},
+			},
+		},
+		{
+			name:   "orphan delta buffered and backfilled on done",
+			prompt: "hi",
+			sse: []string{
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"{\"cmd\":"}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"\"echo hi\"}"}`,
+				`{"type":"response.function_call_arguments.done","item_id":"fc_orphan","output_index":0,"arguments":"{\"cmd\":\"echo hi\"}"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_orphan","type":"function_call","call_id":"call_orphan","name":"bash","arguments":"{\"cmd\":\"echo hi\"}"}}`,
+				`{"type":"response.completed","response":{"id":"resp_1"}}`,
+			},
+			want: []models.Event{
+				&models.OutputFnCall{CallId: "call_orphan", Name: "bash"},
+				&models.OutputFnArgs{Args: `{"cmd":"echo hi"}`},
+			},
+		},
+		{
+			name:   "zero usage not emitted",
+			prompt: "hi",
+			sse: []string{
+				`{"type":"response.output_text.delta","delta":"hello"}`,
+				`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":0,"output_tokens":0}}}`,
+			},
+			want: []models.Event{
+				&models.OutputText{Text: "hello"},
+			},
+		},
+	}
 
-	evs := collectStream(c, t.Context(), []string{"sys"}, nil, []models.Message{
-		&models.UserPrompt{Text: "run both"},
-	})
-	if len(evs) != 5 {
-		t.Fatalf("got %d events (%#v), want 5", len(evs), evs)
-	}
-	if fc := evs[0].(*models.OutputFnCall); fc.CallId != "call_1" || fc.Name != "bash" {
-		t.Fatalf("evs[0] = %+v", fc)
-	}
-	if args := evs[1].(*models.OutputFnArgs); args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("evs[1] = %+v", args)
-	}
-	if fc := evs[2].(*models.OutputFnCall); fc.CallId != "call_2" || fc.Name != "lua" {
-		t.Fatalf("evs[2] = %+v", fc)
-	}
-	if args := evs[3].(*models.OutputFnArgs); args.Args != `{"code":"1+1"}` {
-		t.Fatalf("evs[3] = %+v", args)
-	}
-	if u := evs[4].(*models.TokenUsage); u.InputTokens != 100 || u.InputTokensCached != 20 || u.OutputTokens != 40 || u.OutputTokensReasoning != 5 {
-		t.Fatalf("evs[4] = %+v", u)
-	}
-}
-
-func TestGenerateStreamAddedWithoutItemIDReconcilesWithDone(t *testing.T) {
-	srv, _ := serveSSEData(t, []string{
-		`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
-		`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"cmd\":\"pwd\"}"}`,
-		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"cmd\":\"pwd\"}"}}`,
-		`{"type":"response.completed","response":{"id":"resp_1"}}`,
-	})
-	c := newOpenAITestClient(srv.URL)
-
-	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-		&models.UserPrompt{Text: "pwd"},
-	})
-	// Expect exactly 1 FnCall + 1 FnArgs (no duplicate tool call, no zero TokenUsage).
-	if len(evs) != 2 {
-		t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
-	}
-	if fc := evs[0].(*models.OutputFnCall); fc.CallId != "call_1" || fc.Name != "bash" {
-		t.Fatalf("evs[0] = %+v", fc)
-	}
-	if args := evs[1].(*models.OutputFnArgs); args.Args != `{"cmd":"pwd"}` {
-		t.Fatalf("evs[1] = %+v", args)
-	}
-}
-
-func TestGenerateStreamOrphanDeltaBufferedAndBackfilledOnDone(t *testing.T) {
-	srv, _ := serveSSEData(t, []string{
-		`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"{\"cmd\":"}`,
-		`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"\"echo hi\"}"}`,
-		`{"type":"response.function_call_arguments.done","item_id":"fc_orphan","output_index":0,"arguments":"{\"cmd\":\"echo hi\"}"}`,
-		`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_orphan","type":"function_call","call_id":"call_orphan","name":"bash","arguments":"{\"cmd\":\"echo hi\"}"}}`,
-		`{"type":"response.completed","response":{"id":"resp_1"}}`,
-	})
-	c := newOpenAITestClient(srv.URL)
-
-	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-		&models.UserPrompt{Text: "hi"},
-	})
-	if len(evs) != 2 {
-		t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
-	}
-	if fc, ok := evs[0].(*models.OutputFnCall); !ok || fc.CallId != "call_orphan" || fc.Name != "bash" {
-		t.Fatalf("evs[0] = %#v, want call_orphan/bash", evs[0])
-	}
-	if args, ok := evs[1].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"echo hi"}` {
-		t.Fatalf("evs[1] = %#v, want buffered delta args", evs[1])
-	}
-}
-
-func TestGenerateStreamZeroUsageNotEmitted(t *testing.T) {
-	srv, _ := serveSSEData(t, []string{
-		`{"type":"response.output_text.delta","delta":"hello"}`,
-		`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":0,"output_tokens":0}}}`,
-	})
-	c := newOpenAITestClient(srv.URL)
-
-	evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-		&models.UserPrompt{Text: "hi"},
-	})
-	if len(evs) != 1 {
-		t.Fatalf("got %d events (%#v), want only OutputText without zero TokenUsage", len(evs), evs)
-	}
-	if txt := evs[0].(*models.OutputText); txt.Text != "hello" {
-		t.Fatalf("evs[0] = %+v", txt)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertEvents(t, runOpenAIStream(t, tc.instructions, tc.sse, tc.prompt), tc.want...)
+		})
 	}
 }
 
 func TestGenerateStreamTruncatedIncompleteAndFailed(t *testing.T) {
-	t.Run("truncated stream", func(t *testing.T) {
-		srv, _ := serveSSEData(t, []string{
-			`{"type":"response.output_text.delta","delta":"partial"}`,
-		})
-		c := newOpenAITestClient(srv.URL)
-		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-			&models.UserPrompt{Text: "hi"},
-		})
-		if len(evs) != 2 {
-			t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
-		}
-		if errEv, ok := evs[1].(*models.OutputErr); !ok || !strings.Contains(errEv.Err, "truncated") {
-			t.Fatalf("evs[1] = %#v, want truncated error", evs[1])
-		}
-	})
+	tests := []struct {
+		name       string
+		sse        []string
+		wantPrefix []models.Event
+		wantErr    string
+	}{
+		{
+			name:       "truncated stream",
+			sse:        []string{`{"type":"response.output_text.delta","delta":"partial"}`},
+			wantPrefix: []models.Event{&models.OutputText{Text: "partial"}},
+			wantErr:    "truncated",
+		},
+		{
+			name:    "response.incomplete without usage",
+			sse:     []string{`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"max_output_tokens"}}}`},
+			wantErr: "max_output_tokens",
+		},
+		{
+			name:       "response.incomplete with usage",
+			sse:        []string{`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":15,"output_tokens":5}}}`},
+			wantPrefix: []models.Event{&models.TokenUsage{InputTokens: 15, OutputTokens: 5}},
+			wantErr:    "content_filter",
+		},
+		{
+			name:       "response.failed",
+			sse:        []string{`{"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error","message":"backend down"},"usage":{"input_tokens":10,"output_tokens":0}}}`},
+			wantPrefix: []models.Event{&models.TokenUsage{InputTokens: 10}},
+			wantErr:    "backend down",
+		},
+	}
 
-	t.Run("response.incomplete without usage", func(t *testing.T) {
-		srv, _ := serveSSEData(t, []string{
-			`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"max_output_tokens"}}}`,
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			evs := runOpenAIStream(t, nil, tc.sse, "hi")
+			if len(evs) != len(tc.wantPrefix)+1 {
+				t.Fatalf("got %d events (%#v), want %d", len(evs), evs, len(tc.wantPrefix)+1)
+			}
+			assertEvents(t, evs[:len(tc.wantPrefix)], tc.wantPrefix...)
+			if errEv, ok := evs[len(evs)-1].(*models.OutputErr); !ok || !strings.Contains(errEv.Err, tc.wantErr) {
+				t.Fatalf("last event = %#v, want OutputErr containing %q", evs[len(evs)-1], tc.wantErr)
+			}
 		})
-		c := newOpenAITestClient(srv.URL)
-		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-			&models.UserPrompt{Text: "hi"},
-		})
-		if len(evs) != 1 {
-			t.Fatalf("got %d events (%#v), want 1 (no zero TokenUsage)", len(evs), evs)
-		}
-		if errEv, ok := evs[0].(*models.OutputErr); !ok || !strings.Contains(errEv.Err, "max_output_tokens") {
-			t.Fatalf("evs[0] = %#v, want max_output_tokens error", evs[0])
-		}
-	})
-
-	t.Run("response.incomplete with usage", func(t *testing.T) {
-		srv, _ := serveSSEData(t, []string{
-			`{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":15,"output_tokens":5}}}`,
-		})
-		c := newOpenAITestClient(srv.URL)
-		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-			&models.UserPrompt{Text: "hi"},
-		})
-		if len(evs) != 2 {
-			t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
-		}
-		if u, ok := evs[0].(*models.TokenUsage); !ok || u.InputTokens != 15 || u.OutputTokens != 5 {
-			t.Fatalf("evs[0] = %#v, want TokenUsage", evs[0])
-		}
-		if errEv, ok := evs[1].(*models.OutputErr); !ok || !strings.Contains(errEv.Err, "content_filter") {
-			t.Fatalf("evs[1] = %#v, want content_filter error", evs[1])
-		}
-	})
-
-	t.Run("response.failed", func(t *testing.T) {
-		srv, _ := serveSSEData(t, []string{
-			`{"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error","message":"backend down"},"usage":{"input_tokens":10,"output_tokens":0}}}`,
-		})
-		c := newOpenAITestClient(srv.URL)
-		evs := collectStream(c, t.Context(), nil, nil, []models.Message{
-			&models.UserPrompt{Text: "hi"},
-		})
-		if len(evs) != 2 {
-			t.Fatalf("got %d events (%#v), want 2", len(evs), evs)
-		}
-		if u, ok := evs[0].(*models.TokenUsage); !ok || u.InputTokens != 10 {
-			t.Fatalf("evs[0] = %#v, want TokenUsage", evs[0])
-		}
-		if errEv, ok := evs[1].(*models.OutputErr); !ok || !strings.Contains(errEv.Err, "backend down") {
-			t.Fatalf("evs[1] = %#v, want backend down error", evs[1])
-		}
-	})
+	}
 }
 
 func TestOpenAISkipsEmptyMessages(t *testing.T) {

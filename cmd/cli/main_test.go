@@ -15,30 +15,28 @@ func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
 	var buf bytes.Buffer
 	p := printer.New(&buf)
 	obs := newSubagentObserver(p)
+	assertIndent := func(want int) {
+		t.Helper()
+		if p.IndentWidth() != want {
+			t.Fatalf("indent = %d, want %d", p.IndentWidth(), want)
+		}
+	}
 
 	onEvent1, onDone1 := obs.observe()
-	if p.IndentWidth() != 2 {
-		t.Fatalf("indent = %d, want 2", p.IndentWidth())
-	}
+	assertIndent(2)
 	onEvent1(&models.OutputText{Text: "sub1-active"})
 
 	// Nested subagent increases indent and restores it on completion.
 	onEvent2, onDone2 := obs.observe()
-	if p.IndentWidth() != 4 {
-		t.Fatalf("nested indent = %d, want 4", p.IndentWidth())
-	}
+	assertIndent(4)
 	onEvent2(&models.OutputText{Text: "sub2-active"})
 	onDone2("ctx-2")
 	onDone2("ctx-2-dup") // idempotent
-	if p.IndentWidth() != 2 {
-		t.Fatalf("indent after nested done = %d, want 2", p.IndentWidth())
-	}
+	assertIndent(2)
 
 	onDone1("ctx-1")
 	onDone1("ctx-1-dup") // idempotent
-	if p.IndentWidth() != 0 {
-		t.Fatalf("indent after done = %d, want 0", p.IndentWidth())
-	}
+	assertIndent(0)
 
 	out := buf.String()
 	for _, want := range []string{"sub1-active", "sub2-active", "--context-id ctx-2", "--context-id ctx-1"} {
@@ -53,8 +51,7 @@ func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
 
 func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
 	var buf bytes.Buffer
-	p := printer.New(&buf)
-	obs := newSubagentObserver(p)
+	obs := newSubagentObserver(printer.New(&buf))
 
 	_, onDone := obs.observe()
 	onDone("")
@@ -69,39 +66,31 @@ func TestResolveInitialContextId(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { _ = st.Close() })
 
 	if err := st.SaveSession("work", "ctx-work"); err != nil {
 		t.Fatalf("SaveSession: %v", err)
 	}
 
-	// No SessionKey returns explicit ContextId.
-	if got := resolveInitialContextId(st, &setting.Settings{
-		ContextId: "ctx-explicit",
-	}); got != "ctx-explicit" {
-		t.Fatalf("got %q, want ctx-explicit", got)
+	tests := []struct {
+		name       string
+		closeStore bool
+		settings   setting.Settings
+		want       string
+	}{
+		{"explicit context id without session", false, setting.Settings{ContextId: "ctx-explicit"}, "ctx-explicit"},
+		{"matching session returns stored context id", false, setting.Settings{SessionKey: "work"}, "ctx-work"},
+		{"missing session returns empty", false, setting.Settings{SessionKey: "missing"}, ""},
+		{"store error falls back to explicit context id", true, setting.Settings{SessionKey: "work", ContextId: "ctx-fallback"}, "ctx-fallback"},
 	}
-
-	// Matching SessionKey returns stored context ID.
-	if got := resolveInitialContextId(st, &setting.Settings{
-		SessionKey: "work",
-	}); got != "ctx-work" {
-		t.Fatalf("got %q, want ctx-work", got)
-	}
-
-	// Missing SessionKey falls back to empty ContextId.
-	if got := resolveInitialContextId(st, &setting.Settings{
-		SessionKey: "missing",
-	}); got != "" {
-		t.Fatalf("got %q, want empty string", got)
-	}
-
-	// Store error falls back cleanly to explicit ContextId.
-	_ = st.Close()
-	if got := resolveInitialContextId(st, &setting.Settings{
-		SessionKey: "work",
-		ContextId:  "ctx-fallback",
-	}); got != "ctx-fallback" {
-		t.Fatalf("got %q, want ctx-fallback", got)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.closeStore {
+				_ = st.Close()
+			}
+			if got := resolveInitialContextId(st, &tc.settings); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

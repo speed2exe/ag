@@ -15,6 +15,13 @@ import (
 	"github.com/speed2exe/ag/tool/skill"
 )
 
+func authCtx(t *testing.T, name string) context.Context {
+	t.Helper()
+	ctx, call := a2asrv.NewCallContext(t.Context(), nil)
+	call.User = &a2asrv.User{Name: name, Authenticated: true}
+	return ctx
+}
+
 func TestKeyedLockCancelAndEviction(t *testing.T) {
 	var locks keyedLock
 
@@ -48,36 +55,26 @@ func TestTaskStoreAuthenticatorAndPagination(t *testing.T) {
 		t.Fatalf("Create unauth = %v, want ErrUnauthenticated", err)
 	}
 
-	authCtx, authCall := a2asrv.NewCallContext(t.Context(), nil)
-	authCall.User = &a2asrv.User{Name: "alice", Authenticated: true}
+	aliceCtx := authCtx(t, "alice")
 	for _, id := range []a2a.TaskID{"t1", "t2", "t3"} {
-		if _, err := ts.Create(authCtx, &a2a.Task{ID: id, ContextID: "c1"}); err != nil {
+		if _, err := ts.Create(aliceCtx, &a2a.Task{ID: id, ContextID: "c1"}); err != nil {
 			t.Fatalf("Create %s: %v", id, err)
 		}
 	}
 	if _, err := ts.Get(unauthCtx, "t1"); !errors.Is(err, a2a.ErrUnauthenticated) {
 		t.Fatalf("Get unauth = %v, want ErrUnauthenticated", err)
 	}
-	bobCtx, bobCall := a2asrv.NewCallContext(t.Context(), nil)
-	bobCall.User = &a2asrv.User{Name: "bob", Authenticated: true}
-	if _, err := ts.Get(bobCtx, "t1"); !errors.Is(err, a2a.ErrTaskNotFound) {
+	if _, err := ts.Get(authCtx(t, "bob"), "t1"); !errors.Is(err, a2a.ErrTaskNotFound) {
 		t.Fatalf("Get other user = %v, want ErrTaskNotFound", err)
 	}
 
-	resp1, err := ts.List(authCtx, &a2a.ListTasksRequest{PageSize: 2})
-	if err != nil {
-		t.Fatalf("List page 1: %v", err)
+	resp1, err := ts.List(aliceCtx, &a2a.ListTasksRequest{PageSize: 2})
+	if err != nil || len(resp1.Tasks) != 2 || resp1.NextPageToken == "" {
+		t.Fatalf("List page 1 = (%+v, %v), want 2 tasks + NextPageToken", resp1, err)
 	}
-	if len(resp1.Tasks) != 2 || resp1.NextPageToken == "" {
-		t.Fatalf("unexpected page 1: %+v", resp1)
-	}
-
-	resp2, err := ts.List(authCtx, &a2a.ListTasksRequest{PageSize: 2, PageToken: resp1.NextPageToken})
-	if err != nil {
-		t.Fatalf("List page 2: %v", err)
-	}
-	if len(resp2.Tasks) != 1 || resp2.NextPageToken != "" {
-		t.Fatalf("unexpected page 2: %+v", resp2)
+	resp2, err := ts.List(aliceCtx, &a2a.ListTasksRequest{PageSize: 2, PageToken: resp1.NextPageToken})
+	if err != nil || len(resp2.Tasks) != 1 || resp2.NextPageToken != "" {
+		t.Fatalf("List page 2 = (%+v, %v), want 1 task + empty NextPageToken", resp2, err)
 	}
 }
 
@@ -100,15 +97,8 @@ func TestSkillsFromLoadedDeduplicatesIDs(t *testing.T) {
 }
 
 func TestValidatePushConfigRejectsNonHTTP(t *testing.T) {
-	bad := []string{
-		"",
-		"file:///etc/passwd",
-		"gopher://127.0.0.1:70/",
-		"http://",
-		"javascript:alert(1)",
-	}
 	store := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
-	for _, u := range bad {
+	for _, u := range []string{"", "file:///etc/passwd", "gopher://127.0.0.1:70/", "http://", "javascript:alert(1)"} {
 		if _, err := store.Save(t.Context(), "t1", &a2a.PushConfig{URL: u}); !errors.Is(err, a2a.ErrInvalidParams) {
 			t.Fatalf("Save(%q) = %v, want ErrInvalidParams", u, err)
 		}
@@ -124,14 +114,8 @@ func TestScopedContextKey(t *testing.T) {
 	if got := scopedContextKey(t.Context(), "ctx-1"); got != "ctx-1" {
 		t.Fatalf("unauthenticated key = %q, want ctx-1", got)
 	}
-
-	ctxA, callA := a2asrv.NewCallContext(t.Context(), nil)
-	callA.User = &a2asrv.User{Name: "bearer", Authenticated: true}
-	ctxB, callB := a2asrv.NewCallContext(t.Context(), nil)
-	callB.User = &a2asrv.User{Name: "apikey", Authenticated: true}
-
-	keyA := scopedContextKey(ctxA, "ctx-1")
-	keyB := scopedContextKey(ctxB, "ctx-1")
+	keyA := scopedContextKey(authCtx(t, "bearer"), "ctx-1")
+	keyB := scopedContextKey(authCtx(t, "apikey"), "ctx-1")
 	if keyA == keyB || keyA == "ctx-1" || keyB == "ctx-1" {
 		t.Fatalf("expected isolated principal keys, got A=%q B=%q", keyA, keyB)
 	}
@@ -148,79 +132,13 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 		yield:           func(a2a.Event, error) bool { return true },
 	}
 	sink.handle(&models.OutputText{Text: strings.Repeat("a", maxJSONBufferBytes+1)})
-	if sink.stopped {
-		t.Fatalf("stopped = true, want false so caller emits TaskStateFailed")
-	}
-	if !errors.Is(sink.err, errJSONResponseTooLarge) {
-		t.Fatalf("err=%v, want errJSONResponseTooLarge", sink.err)
-	}
-	if streamCtx.Err() == nil {
-		t.Fatalf("expected streamCtx to be cancelled on overflow")
-	}
-}
-
-func TestJSONModeDiscardsToolLoopPreamble(t *testing.T) {
-	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
-	sink.handle(&models.OutputText{Text: "Checking files..."})
-	sink.handle(&models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}})
-	sink.handle(&models.OutputText{Text: `{"ok":true}`})
-	if sink.err != nil || sink.stopped {
-		t.Fatalf("err=%v stopped=%v", sink.err, sink.stopped)
-	}
-	if !sink.finish(false) {
-		t.Fatal("finish returned false")
-	}
-	artifacts := *artifactsPtr
-	if len(artifacts) != 1 || len(artifacts[0].Artifact.Parts) != 1 {
-		t.Fatalf("unexpected artifacts: %+v", artifacts)
-	}
-	data, ok := artifacts[0].Artifact.Parts[0].Content.(a2a.Data)
-	if !ok {
-		t.Fatalf("content type = %T, want a2a.Data", artifacts[0].Artifact.Parts[0].Content)
-	}
-	m, ok := data.Value.(map[string]any)
-	if !ok || m["ok"] != true {
-		t.Fatalf("parsed JSON payload = %#v, want {ok:true}", data.Value)
+	if sink.stopped || !errors.Is(sink.err, errJSONResponseTooLarge) || streamCtx.Err() == nil {
+		t.Fatalf("unexpected overflow state: stopped=%v err=%v streamCtxErr=%v", sink.stopped, sink.err, streamCtx.Err())
 	}
 }
 
 func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *testing.T) {
 	v := &agentExecutor{outputModes: parseOutputModes([]string{"text/plain"})}
-	badMode := &a2a.SendMessageRequest{
-		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
-		Config:  &a2a.SendMessageConfig{AcceptedOutputModes: []string{"application/pdf"}},
-	}
-	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: badMode}); err == nil {
-		t.Fatal("expected error for unsupported output mode")
-	}
-
-	emptyText := &a2a.SendMessageRequest{
-		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("")),
-	}
-	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: emptyText}); !errors.Is(err, a2a.ErrInvalidParams) {
-		t.Fatalf("empty text part err = %v, want ErrInvalidParams", err)
-	}
-
-	emptyRefOnly := &a2a.SendMessageRequest{
-		Message: &a2a.Message{
-			Role:           a2a.MessageRoleUser,
-			Parts:          a2a.ContentParts{a2a.NewTextPart("")},
-			ReferenceTasks: []a2a.TaskID{""},
-		},
-	}
-	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: emptyRefOnly}); !errors.Is(err, a2a.ErrInvalidParams) {
-		t.Fatalf("empty ref only err = %v, want ErrInvalidParams", err)
-	}
-
-	metaOnly := &a2a.SendMessageRequest{
-		Message: &a2a.Message{
-			Role:     a2a.MessageRoleUser,
-			Metadata: map[string]any{"k": "v"},
-		},
-	}
-	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: metaOnly}); err != nil {
-		t.Fatalf("metadata-only message rejected unexpectedly: %v", err)
-	}
 
 	var refs []a2a.TaskID
 	for i := range 30 {
@@ -234,8 +152,53 @@ func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *test
 			ReferenceTasks: refs,
 		},
 	}
-	if _, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: validReq}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+
+	tests := []struct {
+		name    string
+		req     *a2a.SendMessageRequest
+		wantErr error
+	}{
+		{
+			name: "unsupported output mode",
+			req: &a2a.SendMessageRequest{
+				Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+				Config:  &a2a.SendMessageConfig{AcceptedOutputModes: []string{"application/pdf"}},
+			},
+			wantErr: a2a.ErrUnsupportedContentType,
+		},
+		{
+			name:    "empty text part",
+			req:     &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(""))},
+			wantErr: a2a.ErrInvalidParams,
+		},
+		{
+			name: "empty ref only",
+			req: &a2a.SendMessageRequest{Message: &a2a.Message{
+				Role:           a2a.MessageRoleUser,
+				Parts:          a2a.ContentParts{a2a.NewTextPart("")},
+				ReferenceTasks: []a2a.TaskID{""},
+			}},
+			wantErr: a2a.ErrInvalidParams,
+		},
+		{
+			name: "metadata only",
+			req: &a2a.SendMessageRequest{Message: &a2a.Message{
+				Role:     a2a.MessageRoleUser,
+				Metadata: map[string]any{"k": "v"},
+			}},
+		},
+		{
+			name: "valid with refs",
+			req:  validReq,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := v.Before(t.Context(), nil, &a2asrv.Request{Payload: tc.req})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Before err = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 	if len(validReq.Message.ReferenceTasks) != origLen {
 		t.Fatalf("ReferenceTasks mutated: len = %d, want %d", len(validReq.Message.ReferenceTasks), origLen)

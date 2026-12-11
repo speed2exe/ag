@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/speed2exe/ag/models"
@@ -35,17 +37,13 @@ func TestStreamEmitsErrorOnlyWhenActive(t *testing.T) {
 		return errors.New("boom")
 	})
 
-	var gotErr *models.OutputErr
+	var got []models.Event
 	runStream(t.Context(), func(ev models.Event) {
-		if e, ok := ev.(*models.OutputErr); ok {
-			gotErr = e
-		}
+		got = append(got, ev)
 	}, func(_ eventSender) error {
 		return errors.New("boom")
 	})
-	if gotErr == nil || gotErr.Err != "boom" {
-		t.Fatalf("got OutputErr=%v, want boom", gotErr)
-	}
+	assertEvents(t, got, &models.OutputErr{Err: "boom"})
 }
 
 func TestParseToolArgsMapAlwaysNonNilAndDropsTruncatedJSON(t *testing.T) {
@@ -59,24 +57,27 @@ func TestParseToolArgsMapAlwaysNonNilAndDropsTruncatedJSON(t *testing.T) {
 		`{"a":1,"b":"unterminated`,
 	} {
 		got := parseToolArgsMap(raw)
-		if got == nil {
-			t.Fatalf("parseToolArgsMap(%q) = nil, want non-nil map", raw)
-		}
-		if len(got) != 0 {
-			t.Fatalf("parseToolArgsMap(%q) = %v, want empty map", raw, got)
+		if got == nil || len(got) != 0 {
+			t.Fatalf("parseToolArgsMap(%q) = %#v, want non-nil empty map", raw, got)
 		}
 	}
-	got := parseToolArgsMap(`{"cmd":"ls"}`)
-	if got["cmd"] != "ls" {
-		t.Fatalf("ParseToolArgsMap object = %v, want cmd=ls", got)
+	if got := parseToolArgsMap(`{"cmd":"ls"}`); got["cmd"] != "ls" {
+		t.Fatalf("parseToolArgsMap object = %v, want cmd=ls", got)
 	}
 }
 
-func TestWalkMessagesDedupAndRoles(t *testing.T) {
-	var users, assistants []string
-	var callBatches [][]*models.ToolCall
+func collectWalk(msgs []models.Message, requireLeadingUser bool) (users, assistants []string, batches [][]*models.ToolCall) {
+	walkMessages(msgs, messageHandler{
+		requireLeadingUser: requireLeadingUser,
+		user:               func(s string) { users = append(users, s) },
+		assistant:          func(s string) { assistants = append(assistants, s) },
+		toolCalls:          func(items []*models.ToolCall) { batches = append(batches, items) },
+	})
+	return users, assistants, batches
+}
 
-	walkMessages([]models.Message{
+func TestWalkMessagesDedupAndRoles(t *testing.T) {
+	users, assistants, batches := collectWalk([]models.Message{
 		&models.UserPrompt{Text: "u1"},
 		&models.Summary{Text: "s1"},
 		&models.AgentReasoning{Reasoning: "secret"},
@@ -91,20 +92,16 @@ func TestWalkMessagesDedupAndRoles(t *testing.T) {
 		&models.ToolCalls{Items: []*models.ToolCall{
 			{CallId: "c2", Name: "lua"},
 		}},
-	}, messageHandler{
-		user:      func(s string) { users = append(users, s) },
-		assistant: func(s string) { assistants = append(assistants, s) },
-		toolCalls: func(items []*models.ToolCall) { callBatches = append(callBatches, items) },
-	})
+	}, false)
 
-	if len(users) != 2 || users[0] != "u1" || users[1] != "s1" {
+	if !slices.Equal(users, []string{"u1", "s1"}) {
 		t.Fatalf("users = %v, want [u1 s1]", users)
 	}
-	if len(assistants) != 2 || assistants[0] != "a1" || assistants[1] != "e1" {
+	if !slices.Equal(assistants, []string{"a1", "e1"}) {
 		t.Fatalf("assistants = %v, want [a1 e1]", assistants)
 	}
-	if len(callBatches) != 1 || len(callBatches[0]) != 2 || callBatches[0][0].CallId != "c1" || callBatches[0][1].CallId != "c2" {
-		t.Fatalf("callBatches = %v, want 1 batch of [c1, c2]", callBatches)
+	if len(batches) != 1 || len(batches[0]) != 2 || batches[0][0].CallId != "c1" || batches[0][1].CallId != "c2" {
+		t.Fatalf("batches = %v, want 1 batch of [c1, c2]", batches)
 	}
 }
 
@@ -113,15 +110,15 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 		name string
 		tool *tool.Tool
 	}{
-		{name: "nil tool", tool: nil},
-		{name: "empty schema", tool: &tool.Tool{Name: "empty"}},
-		{name: "whitespace schema", tool: &tool.Tool{Name: "ws", InputSchema: []byte("   \t\n ")}},
-		{name: "invalid json", tool: &tool.Tool{Name: "bad", InputSchema: []byte("{invalid")}},
-		{name: "null json", tool: &tool.Tool{Name: "null", InputSchema: []byte("null")}},
-		{name: "padded null json", tool: &tool.Tool{Name: "padded_null", InputSchema: []byte("  null  ")}},
-		{name: "array json", tool: &tool.Tool{Name: "arr", InputSchema: []byte("[]")}},
-		{name: "string json", tool: &tool.Tool{Name: "str", InputSchema: []byte(`"object"`)}},
-		{name: "number json", tool: &tool.Tool{Name: "num", InputSchema: []byte("123")}},
+		{"nil tool", nil},
+		{"empty schema", &tool.Tool{Name: "empty"}},
+		{"whitespace schema", &tool.Tool{Name: "ws", InputSchema: []byte("   \t\n ")}},
+		{"invalid json", &tool.Tool{Name: "bad", InputSchema: []byte("{invalid")}},
+		{"null json", &tool.Tool{Name: "null", InputSchema: []byte("null")}},
+		{"padded null json", &tool.Tool{Name: "padded_null", InputSchema: []byte("  null  ")}},
+		{"array json", &tool.Tool{Name: "arr", InputSchema: []byte("[]")}},
+		{"string json", &tool.Tool{Name: "str", InputSchema: []byte(`"object"`)}},
+		{"number json", &tool.Tool{Name: "num", InputSchema: []byte("123")}},
 	}
 	identity := func(_ *tool.Tool, schema map[string]any) map[string]any { return schema }
 	for _, tc := range cases {
@@ -132,10 +129,7 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 		})
 	}
 
-	got, err := mapTools([]*tool.Tool{{
-		Name:        "ok",
-		InputSchema: []byte(`  {"type":"object"}  `),
-	}}, identity)
+	got, err := mapTools([]*tool.Tool{{Name: "ok", InputSchema: []byte(`  {"type":"object"}  `)}}, identity)
 	if err != nil {
 		t.Fatalf("unexpected error for valid schema: %v", err)
 	}
@@ -156,9 +150,7 @@ func TestNormalizeToolArgsJSON(t *testing.T) {
 }
 
 func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
-	var users, assistants []string
-	var batches [][]*models.ToolCall
-	walkMessages([]models.Message{
+	users, assistants, batches := collectWalk([]models.Message{
 		nil,
 		(*models.UserPrompt)(nil),
 		&models.UserPrompt{Text: ""},
@@ -169,12 +161,10 @@ func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 			{CallId: "c1", Name: ""},
 			{CallId: "c2", Name: "bash"},
 		}},
-	}, messageHandler{
-		requireLeadingUser: true,
-		user:               func(s string) { users = append(users, s) },
-		assistant:          func(s string) { assistants = append(assistants, s) },
-		toolCalls:          func(items []*models.ToolCall) { batches = append(batches, items) },
-	})
+	}, true)
+	if !slices.Equal(users, []string{"hi"}) {
+		t.Fatalf("users = %v, want [hi]", users)
+	}
 	if len(assistants) != 0 {
 		t.Fatalf("expected orphan assistant skipped after empty user prompt, got %v", assistants)
 	}
@@ -186,22 +176,12 @@ func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 type unknownMessage struct{ models.Message }
 
 func TestWalkMessagesPanicsOnInvalidMessages(t *testing.T) {
-	cases := []struct {
-		name string
-		msg  models.Message
-	}{
-		{name: "unknown message type", msg: &unknownMessage{}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				if r := recover(); r == nil {
-					t.Fatalf("expected panic for %s", tc.name)
-				}
-			}()
-			walkMessages([]models.Message{tc.msg}, messageHandler{})
-		})
-	}
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic for unknown message type")
+		}
+	}()
+	walkMessages([]models.Message{&unknownMessage{}}, messageHandler{})
 }
 
 func TestThoughtCacheBoundsSize(t *testing.T) {
@@ -253,10 +233,34 @@ func serveSSEData(t *testing.T, events []string) (*httptest.Server, *int) {
 	return serveSSE(t, frames)
 }
 
-func collectStream(c Model, ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event {
+func collectStream(t *testing.T, c Model, instructions []string, msgs ...models.Message) []models.Event {
+	t.Helper()
 	var got []models.Event
-	c.GenerateStream(ctx, instructions, tools, messages, func(ev models.Event) {
+	c.GenerateStream(t.Context(), instructions, nil, msgs, func(ev models.Event) {
 		got = append(got, ev)
 	})
 	return got
+}
+
+func assertEvents(t *testing.T, got []models.Event, want ...models.Event) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d events (%#v), want %d (%#v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Fatalf("events[%d] = %#v, want %#v", i, got[i], want[i])
+		}
+	}
+}
+
+func assertEmptyInputError(t *testing.T, c Model, hits *int, msgs ...models.Message) {
+	t.Helper()
+	evs := collectStream(t, c, nil, msgs...)
+	if *hits != 0 || len(evs) != 1 {
+		t.Fatalf("empty input: events=%#v hits=%d, want 1 OutputErr and 0 HTTP hits", evs, *hits)
+	}
+	if _, ok := evs[0].(*models.OutputErr); !ok {
+		t.Fatalf("empty input event = %T, want *models.OutputErr", evs[0])
+	}
 }

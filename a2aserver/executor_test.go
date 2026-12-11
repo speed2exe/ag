@@ -3,10 +3,11 @@ package a2aserver
 import (
 	"bytes"
 	"context"
-	stdjson "encoding/json"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
@@ -24,18 +25,10 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-type stubModel struct {
-	fn func(ctx context.Context, emit func(models.Event))
-}
+type stubModel func(ctx context.Context, emit func(models.Event))
 
-func (m *stubModel) GenerateStream(
-	ctx context.Context,
-	_ []string,
-	_ []*tool.Tool,
-	_ []models.Message,
-	emit func(models.Event),
-) {
-	m.fn(ctx, emit)
+func (m stubModel) GenerateStream(ctx context.Context, _ []string, _ []*tool.Tool, _ []models.Message, emit func(models.Event)) {
+	m(ctx, emit)
 }
 
 func newTestStores(t *testing.T) (*taskstore.InMemory, *store.Store) {
@@ -50,53 +43,41 @@ func newTestStores(t *testing.T) (*taskstore.InMemory, *store.Store) {
 	}), st
 }
 
-func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
-	started := make(chan struct{}, 2)
-	var drained atomic.Int32
-
-	model := &stubModel{
-		fn: func(ctx context.Context, _ func(models.Event)) {
-			started <- struct{}{}
-			<-ctx.Done()
-			time.Sleep(25 * time.Millisecond)
-			drained.Add(1)
-		},
-	}
-
-	taskStore, contextMap := newTestStores(t)
-
-	agent := &core.Agent{Model: model}
-	exec := newAgentExecutor(agent, contextMap, []string{"text/plain"})
-	reqHandler := a2asrv.NewHandler(
-		exec,
-		a2asrv.WithTaskStore(taskStore),
-	)
-
+func newTestServer(t *testing.T, handler http.Handler, exec *agentExecutor) *Server {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	card := &a2a.AgentCard{Name: "test"}
-	httpSrv := &http.Server{
-		Handler: buildHTTPMux(card, reqHandler, false),
-	}
-	srv := &Server{
+	return &Server{
 		httpListener: ln,
-		httpServer:   httpSrv,
+		httpServer:   &http.Server{Handler: handler},
 		executor:     exec,
 		closed:       make(chan struct{}),
 	}
+}
 
-	serveCtx, cancelServe := context.WithCancel(t.Context())
-	defer cancelServe()
+func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
+	started := make(chan struct{}, 2)
+	var drained atomic.Int32
+	model := stubModel(func(ctx context.Context, _ func(models.Event)) {
+		started <- struct{}{}
+		<-ctx.Done()
+		time.Sleep(25 * time.Millisecond)
+		drained.Add(1)
+	})
+
+	taskStore, contextMap := newTestStores(t)
+	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"})
+	reqHandler := a2asrv.NewHandler(exec, a2asrv.WithTaskStore(taskStore))
+	srv := newTestServer(t, buildHTTPMux(&a2a.AgentCard{Name: "test"}, reqHandler, false), exec)
+
 	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- srv.Serve(serveCtx)
-	}()
+	go func() { serveDone <- srv.Serve(t.Context()) }()
 
-	baseURL := "http://" + ln.Addr().String()
+	baseURL := "http://" + srv.httpListener.Addr().String()
 	postA2A := func(path, text string) error {
-		body, err := stdjson.Marshal(&a2a.SendMessageRequest{
+		body, err := json.Marshal(&a2a.SendMessageRequest{
 			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)),
 		})
 		if err != nil {
@@ -124,14 +105,9 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	}
 
 	blockingDone := make(chan error, 1)
-	go func() {
-		blockingDone <- postA2A("/message:send", "hello")
-	}()
-
+	go func() { blockingDone <- postA2A("/message:send", "hello") }()
 	streamingDone := make(chan error, 1)
-	go func() {
-		streamingDone <- postA2A("/message:stream", "stream")
-	}()
+	go func() { streamingDone <- postA2A("/message:stream", "stream") }()
 
 	for range 2 {
 		select {
@@ -155,14 +131,12 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	if got := drained.Load(); got != 2 {
 		t.Fatalf("drained active turns = %d, want 2 before Close returns", got)
 	}
-
 	if err := <-blockingDone; err != nil {
 		t.Fatalf("blocking request failed: %v", err)
 	}
 	if err := <-streamingDone; err != nil {
 		t.Fatalf("streaming request failed: %v", err)
 	}
-
 	if err := <-serveDone; err != nil {
 		t.Fatalf("srv.Serve: %v", err)
 	}
@@ -182,14 +156,8 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 }
 
 func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
-	model := &stubModel{
-		fn: func(ctx context.Context, _ func(models.Event)) {
-			<-ctx.Done()
-		},
-	}
-
+	model := stubModel(func(ctx context.Context, _ func(models.Event)) { <-ctx.Done() })
 	taskStore, contextMap := newTestStores(t)
-
 	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"})
 	handler := a2asrv.NewHandler(
 		exec,
@@ -208,19 +176,12 @@ func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 		t.Fatalf("SendMessage err = %v, want failed task result", err)
 	}
 	task, ok := res.(*a2a.Task)
-	if !ok {
-		t.Fatalf("result type = %T, want *a2a.Task", res)
+	if !ok || task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("result = %#v, want failed *a2a.Task", res)
 	}
-	if task.Status.State != a2a.TaskStateFailed {
-		t.Fatalf("task state = %s, want %s", task.Status.State, a2a.TaskStateFailed)
-	}
-
 	stored, err := taskStore.Get(t.Context(), task.ID)
-	if err != nil {
-		t.Fatalf("taskStore.Get: %v", err)
-	}
-	if stored.Task.Status.State != a2a.TaskStateFailed {
-		t.Fatalf("persisted state = %s, want %s", stored.Task.Status.State, a2a.TaskStateFailed)
+	if err != nil || stored.Task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("taskStore.Get = (%+v, %v), want TaskStateFailed", stored, err)
 	}
 }
 
@@ -243,18 +204,12 @@ func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 	sink, emittedPtr := newRecordingArtifactSink(defaultOutputMimeType)
 
 	sink.handle(&models.OutputText{Text: "hello "})
-	if sink.err != nil || sink.stopped {
-		t.Fatalf("handle 1: err=%v stopped=%v", sink.err, sink.stopped)
-	}
-	if len(*emittedPtr) != 0 {
-		t.Fatalf("emitted %d chunks after first write, want 0 (1-chunk lookahead)", len(*emittedPtr))
+	if sink.err != nil || sink.stopped || len(*emittedPtr) != 0 {
+		t.Fatalf("after first write: err=%v stopped=%v emitted=%d, want 0 (1-chunk lookahead)", sink.err, sink.stopped, len(*emittedPtr))
 	}
 	sink.handle(&models.OutputText{Text: "world"})
-	if sink.err != nil || sink.stopped {
-		t.Fatalf("handle 2: err=%v stopped=%v", sink.err, sink.stopped)
-	}
-	if !sink.finish(false) {
-		t.Fatal("finish returned false")
+	if sink.err != nil || sink.stopped || !sink.finish(false) {
+		t.Fatalf("finish failed: err=%v stopped=%v", sink.err, sink.stopped)
 	}
 	emitted := *emittedPtr
 	if len(emitted) != 2 || emitted[0].LastChunk || !emitted[1].LastChunk || !emitted[1].Append {
@@ -265,33 +220,61 @@ func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 	}
 }
 
-func TestJSONOnToolCallsIgnoresWhitespaceFallback(t *testing.T) {
-	sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
+func TestArtifactSinkJSONMode(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []models.Event
+		want   map[string]any
+	}{
+		{
+			name: "ignores whitespace fallback on tool calls",
+			events: []models.Event{
+				&models.OutputText{Text: `{"answer":42}`},
+				&models.ToolCalls{},
+				&models.OutputText{Text: "  \n\t "},
+				&models.ToolCalls{},
+			},
+			want: map[string]any{"answer": float64(42)},
+		},
+		{
+			name: "discards tool loop preamble",
+			events: []models.Event{
+				&models.OutputText{Text: "Checking files..."},
+				&models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash"}}},
+				&models.OutputText{Text: `{"ok":true}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+	}
 
-	sink.handle(&models.OutputText{Text: `{"answer":42}`})
-	sink.handle(&models.ToolCalls{})
-	sink.handle(&models.OutputText{Text: "  \n\t "})
-	sink.handle(&models.ToolCalls{})
-	if !sink.finish(false) {
-		t.Fatal("finish returned false")
-	}
-	artifacts := *artifactsPtr
-	if len(artifacts) != 1 {
-		t.Fatalf("artifacts = %d, want 1", len(artifacts))
-	}
-	data, ok := artifacts[0].Artifact.Parts[0].Content.(a2a.Data)
-	if !ok {
-		t.Fatalf("part content = %T, want a2a.Data", artifacts[0].Artifact.Parts[0].Content)
-	}
-	m, ok := data.Value.(map[string]any)
-	if !ok || m["answer"] != float64(42) {
-		t.Fatalf("JSON payload = %#v, want {answer:42}", data.Value)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sink, artifactsPtr := newRecordingArtifactSink(jsonOutputMimeType)
+			for _, ev := range tc.events {
+				sink.handle(ev)
+			}
+			if sink.err != nil || sink.stopped || !sink.finish(false) {
+				t.Fatalf("err=%v stopped=%v", sink.err, sink.stopped)
+			}
+			artifacts := *artifactsPtr
+			if len(artifacts) != 1 || len(artifacts[0].Artifact.Parts) != 1 {
+				t.Fatalf("unexpected artifacts: %+v", artifacts)
+			}
+			data, ok := artifacts[0].Artifact.Parts[0].Content.(a2a.Data)
+			if !ok {
+				t.Fatalf("part content = %T, want a2a.Data", artifacts[0].Artifact.Parts[0].Content)
+			}
+			m, ok := data.Value.(map[string]any)
+			if !ok || !maps.Equal(m, tc.want) {
+				t.Fatalf("JSON payload = %#v, want %#v", data.Value, tc.want)
+			}
+		})
 	}
 }
 
 func TestWriteCappedPreservesValidUTF8(t *testing.T) {
 	input := "aé中😀b"
-	for limit := 0; limit <= len(input)+2; limit++ {
+	for limit := range len(input) + 3 {
 		var sb strings.Builder
 		writeCapped(&sb, input, limit)
 		got := sb.String()
@@ -327,51 +310,36 @@ func TestExecutorShutdownBeforeSubmitYieldsError(t *testing.T) {
 }
 
 func TestServeAndCloseDoNotDeadlock(t *testing.T) {
-	newMinimalServer := func(t *testing.T) *Server {
-		t.Helper()
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
+	for _, closeBeforeServe := range []bool{true, false} {
+		name := "close during serve"
+		if closeBeforeServe {
+			name = "close before serve"
 		}
-		return &Server{
-			httpListener: ln,
-			httpServer:   &http.Server{Handler: http.NewServeMux()},
-			closed:       make(chan struct{}),
-		}
-	}
-
-	awaitServe := func(t *testing.T, done <-chan error, msg string) {
-		t.Helper()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("Serve: %v", err)
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t, http.NewServeMux(), nil)
+			if closeBeforeServe {
+				if err := srv.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal(msg)
-		}
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve(t.Context()) }()
+			if !closeBeforeServe {
+				time.Sleep(20 * time.Millisecond)
+				if err := srv.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Serve: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("Serve deadlocked on %s", name)
+			}
+		})
 	}
-
-	t.Run("close before serve", func(t *testing.T) {
-		srv := newMinimalServer(t)
-		if err := srv.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		done := make(chan error, 1)
-		go func() { done <- srv.Serve(t.Context()) }()
-		awaitServe(t, done, "Serve deadlocked when Close was called before Serve")
-	})
-
-	t.Run("close during serve", func(t *testing.T) {
-		srv := newMinimalServer(t)
-		done := make(chan error, 1)
-		go func() { done <- srv.Serve(t.Context()) }()
-		time.Sleep(20 * time.Millisecond)
-		if err := srv.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		awaitServe(t, done, "Serve deadlocked when Close was called during Serve")
-	})
 }
 
 func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
@@ -382,14 +350,9 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 			sink.inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
 			sink.handle(&models.OutputText{Text: `{"ignored": true}`})
 			sink.handle(&models.OutputText{Text: "more ignored text"})
-			if sink.err != nil || sink.stopped {
-				t.Fatalf("err=%v stopped=%v", sink.err, sink.stopped)
-			}
-			if len(*artifacts) != 0 || sink.artifactID != "" {
-				t.Fatalf("unexpected artifacts=%d artifactID=%q", len(*artifacts), sink.artifactID)
-			}
-			if sink.buf.Len() != 0 {
-				t.Fatalf("expected zero buffered text after inputReq, got buf=%d", sink.buf.Len())
+			if sink.err != nil || sink.stopped || len(*artifacts) != 0 || sink.artifactID != "" || sink.buf.Len() != 0 {
+				t.Fatalf("unexpected sink state: err=%v stopped=%v artifacts=%d artifactID=%q buf=%d",
+					sink.err, sink.stopped, len(*artifacts), sink.artifactID, sink.buf.Len())
 			}
 		})
 	}

@@ -22,30 +22,44 @@ func openTestStore(t *testing.T, dbPath string) *Store {
 	if err != nil {
 		t.Fatalf("Open(%q): %v", dbPath, err)
 	}
-	t.Cleanup(func() {
-		_ = s.Close()
-	})
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
-func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
-	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+func openTempStore(t *testing.T) *Store {
+	t.Helper()
+	return openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+}
 
-	if err := s.SaveContext("ctx1", []models.Message{
+func mustSaveContext(t *testing.T, s *Store, id string, msgs ...models.Message) {
+	t.Helper()
+	if err := s.SaveContext(id, msgs); err != nil {
+		t.Fatalf("SaveContext(%q): %v", id, err)
+	}
+}
+
+func mustLoadContext(t *testing.T, s *Store, id string) []models.Message {
+	t.Helper()
+	msgs, err := s.LoadContext(id)
+	if err != nil {
+		t.Fatalf("LoadContext(%q): %v", id, err)
+	}
+	return msgs
+}
+
+func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
+	s := openTempStore(t)
+
+	mustSaveContext(t, s, "ctx1",
 		&models.Summary{Text: "prev summary"},
 		&models.UserPrompt{Text: "hi"},
 		&models.AgentReasoning{Reasoning: "thinking"},
 		&models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Args: "{}", Result: "ok"}}},
 		&models.AgentResponse{Text: "hello"},
 		&models.OutputErr{Err: "warn"},
-	}); err != nil {
-		t.Fatalf("SaveContext ctx1: %v", err)
-	}
+	)
 
-	msgs, err := s.LoadContext("ctx1")
-	if err != nil {
-		t.Fatalf("LoadContext ctx1: %v", err)
-	}
+	msgs := mustLoadContext(t, s, "ctx1")
 	if len(msgs) != 6 {
 		t.Fatalf("len(msgs) = %d, want 6", len(msgs))
 	}
@@ -57,14 +71,8 @@ func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 	}
 
 	// Empty context is valid and loads as empty slice.
-	if err := s.SaveContext("ctx-empty", nil); err != nil {
-		t.Fatalf("SaveContext ctx-empty: %v", err)
-	}
-	emptyMsgs, err := s.LoadContext("ctx-empty")
-	if err != nil {
-		t.Fatalf("LoadContext ctx-empty: %v", err)
-	}
-	if len(emptyMsgs) != 0 {
+	mustSaveContext(t, s, "ctx-empty")
+	if emptyMsgs := mustLoadContext(t, s, "ctx-empty"); len(emptyMsgs) != 0 {
 		t.Fatalf("len(emptyMsgs) = %d, want 0", len(emptyMsgs))
 	}
 
@@ -74,10 +82,7 @@ func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 	}
 
 	// Nil message should fail without creating a partial context.
-	if err := s.SaveContext("ctx-bad", []models.Message{
-		&models.UserPrompt{Text: "ok"},
-		nil,
-	}); err == nil {
+	if err := s.SaveContext("ctx-bad", []models.Message{&models.UserPrompt{Text: "ok"}, nil}); err == nil {
 		t.Fatal("expected error saving nil message, got nil")
 	}
 	if _, err := s.LoadContext("ctx-bad"); !errors.Is(err, ErrContextNotFound) {
@@ -86,13 +91,11 @@ func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 }
 
 func TestStoreSessionsSaveGetAndConcurrent(t *testing.T) {
-	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+	s := openTempStore(t)
 
-	got, err := s.GetSession("missing")
-	if err != nil || got != "" {
+	if got, err := s.GetSession("missing"); err != nil || got != "" {
 		t.Fatalf("GetSession(missing) = (%q, %v), want (\"\", nil)", got, err)
 	}
-
 	if err := s.SaveSession("work", "ctx-1"); err != nil {
 		t.Fatalf("SaveSession: %v", err)
 	}
@@ -116,23 +119,18 @@ func TestStoreSessionsSaveGetAndConcurrent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("worker %d SaveSession error: %v", i, err)
 		}
-		got, err := s.GetSession(fmt.Sprintf("key-%d", i))
 		want := fmt.Sprintf("ctx-%d", i)
-		if err != nil || got != want {
+		if got, err := s.GetSession(fmt.Sprintf("key-%d", i)); err != nil || got != want {
 			t.Fatalf("GetSession(key-%d) = (%q, %v), want (%q, nil)", i, got, err, want)
 		}
 	}
 }
 
 func TestStoreRemoveOldContextsCascadesMessages(t *testing.T) {
-	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+	s := openTempStore(t)
 
-	if err := s.SaveContext("old-ctx", []models.Message{&models.UserPrompt{Text: "old"}}); err != nil {
-		t.Fatalf("SaveContext old-ctx: %v", err)
-	}
-	if err := s.SaveContext("new-ctx", []models.Message{&models.UserPrompt{Text: "new"}}); err != nil {
-		t.Fatalf("SaveContext new-ctx: %v", err)
-	}
+	mustSaveContext(t, s, "old-ctx", &models.UserPrompt{Text: "old"})
+	mustSaveContext(t, s, "new-ctx", &models.UserPrompt{Text: "new"})
 
 	oldTime := time.Now().Add(-2 * time.Hour).UnixNano()
 	if _, err := s.db.Exec(`UPDATE contexts SET created_at = ? WHERE id = ?`, oldTime, "old-ctx"); err != nil {
@@ -143,21 +141,14 @@ func TestStoreRemoveOldContextsCascadesMessages(t *testing.T) {
 	if removed, err := s.RemoveOldContexts(0); err != nil || removed != 0 {
 		t.Fatalf("RemoveOldContexts(0) = (%d, %v), want (0, nil)", removed, err)
 	}
-
-	removed, err := s.RemoveOldContexts(time.Hour)
-	if err != nil {
-		t.Fatalf("RemoveOldContexts: %v", err)
-	}
-	if removed != 1 {
-		t.Fatalf("removed = %d, want 1", removed)
+	if removed, err := s.RemoveOldContexts(time.Hour); err != nil || removed != 1 {
+		t.Fatalf("RemoveOldContexts(1h) = (%d, %v), want (1, nil)", removed, err)
 	}
 
 	if _, err := s.LoadContext("old-ctx"); !errors.Is(err, ErrContextNotFound) {
 		t.Fatalf("expected old-ctx deleted, got err=%v", err)
 	}
-	if _, err := s.LoadContext("new-ctx"); err != nil {
-		t.Fatalf("expected new-ctx kept, got err=%v", err)
-	}
+	mustLoadContext(t, s, "new-ctx")
 
 	// Verify foreign key cascade removed orphan rows from context_messages.
 	var remaining int
@@ -170,58 +161,40 @@ func TestStoreRemoveOldContextsCascadesMessages(t *testing.T) {
 }
 
 func TestStoreHistoryAddLoadAndPrune(t *testing.T) {
-	s := openTestStore(t, filepath.Join(t.TempDir(), "sqlite3.db"))
+	s := openTempStore(t)
+
+	assertHistory := func(limit int, want ...string) {
+		t.Helper()
+		got, err := s.LoadHistory(limit)
+		if err != nil {
+			t.Fatalf("LoadHistory(%d): %v", limit, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("LoadHistory(%d) = %v, want %v", limit, got, want)
+		}
+	}
 
 	for _, p := range []string{"first", "second", "third", "fourth"} {
 		if err := s.AddHistory(p, 3); err != nil {
 			t.Fatalf("AddHistory(%q): %v", p, err)
 		}
 	}
-
-	got, err := s.LoadHistory(3)
-	if err != nil {
-		t.Fatalf("LoadHistory(3): %v", err)
-	}
-	want := []string{"second", "third", "fourth"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("LoadHistory(3) = %v, want %v", got, want)
-	}
-
+	assertHistory(3, "second", "third", "fourth")
 	// LoadHistory with smaller limit returns latest N in chronological order.
-	got2, err := s.LoadHistory(2)
-	if err != nil {
-		t.Fatalf("LoadHistory(2): %v", err)
-	}
-	if !slices.Equal(got2, []string{"third", "fourth"}) {
-		t.Fatalf("LoadHistory(2) = %v, want [third fourth]", got2)
-	}
+	assertHistory(2, "third", "fourth")
 
 	// Negative maxCount disables pruning and loads all entries.
 	if err := s.AddHistory("fifth", -1); err != nil {
 		t.Fatalf("AddHistory unlimited: %v", err)
 	}
-	gotAll, err := s.LoadHistory(-1)
-	if err != nil {
-		t.Fatalf("LoadHistory(-1): %v", err)
-	}
-	if !slices.Equal(gotAll, []string{"second", "third", "fourth", "fifth"}) {
-		t.Fatalf("LoadHistory(-1) = %v, want [second third fourth fifth]", gotAll)
-	}
+	assertHistory(-1, "second", "third", "fourth", "fifth")
 
 	// maxCount == 0 clears history and LoadHistory(0) returns nil.
 	if err := s.AddHistory("ignored", 0); err != nil {
 		t.Fatalf("AddHistory(0): %v", err)
 	}
-	gotZero, err := s.LoadHistory(-1)
-	if err != nil {
-		t.Fatalf("LoadHistory(-1) after clear: %v", err)
-	}
-	if len(gotZero) != 0 {
-		t.Fatalf("expected empty history after maxCount=0, got %v", gotZero)
-	}
-	if gotLoadZero, err := s.LoadHistory(0); err != nil || len(gotLoadZero) != 0 {
-		t.Fatalf("LoadHistory(0) = (%v, %v), want (nil, nil)", gotLoadZero, err)
-	}
+	assertHistory(-1)
+	assertHistory(0)
 }
 
 func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
@@ -231,9 +204,7 @@ func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open 1: %v", err)
 	}
-	if err := s1.SaveContext("ctx1", []models.Message{&models.UserPrompt{Text: "persisted"}}); err != nil {
-		t.Fatalf("SaveContext: %v", err)
-	}
+	mustSaveContext(t, s1, "ctx1", &models.UserPrompt{Text: "persisted"})
 	if err := s1.SaveSession("sess1", "ctx1"); err != nil {
 		t.Fatalf("SaveSession: %v", err)
 	}
@@ -245,23 +216,15 @@ func TestStorePersistsAcrossReopenAndSpecialPathChars(t *testing.T) {
 	}
 
 	s2 := openTestStore(t, dbPath)
-	msgs, err := s2.LoadContext("ctx1")
-	if err != nil {
-		t.Fatalf("LoadContext after reopen: %v", err)
-	}
+	msgs := mustLoadContext(t, s2, "ctx1")
 	if len(msgs) != 1 || msgs[0].(*models.UserPrompt).Text != "persisted" {
 		t.Fatalf("msgs after reopen = %#v", msgs)
 	}
-	sessCtx, err := s2.GetSession("sess1")
-	if err != nil || sessCtx != "ctx1" {
+	if sessCtx, err := s2.GetSession("sess1"); err != nil || sessCtx != "ctx1" {
 		t.Fatalf("GetSession after reopen = (%q, %v), want (\"ctx1\", nil)", sessCtx, err)
 	}
-	hist, err := s2.LoadHistory(10)
-	if err != nil {
-		t.Fatalf("LoadHistory after reopen: %v", err)
-	}
-	if !slices.Equal(hist, []string{"hello world"}) {
-		t.Fatalf("hist after reopen = %v, want [hello world]", hist)
+	if hist, err := s2.LoadHistory(10); err != nil || !slices.Equal(hist, []string{"hello world"}) {
+		t.Fatalf("LoadHistory after reopen = (%v, %v), want ([hello world], nil)", hist, err)
 	}
 }
 
@@ -273,55 +236,39 @@ func TestStoreDatabaseAndSidecarPermissions(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "sqlite3.db")
 	s := openTestStore(t, dbPath)
 	// Write a context so SQLite actively creates -wal and -shm sidecar files.
-	if err := s.SaveContext("ctx1", []models.Message{&models.UserPrompt{Text: "hello"}}); err != nil {
-		t.Fatalf("SaveContext: %v", err)
-	}
+	mustSaveContext(t, s, "ctx1", &models.UserPrompt{Text: "hello"})
 
-	checkPerm := func(label, path string, mustExist bool) {
+	files := []string{dbPath, dbPath + "-wal", dbPath + "-shm"}
+	assertPerm0600 := func(label string) {
 		t.Helper()
-		info, err := os.Stat(path)
-		if err != nil {
-			if !mustExist && errors.Is(err, os.ErrNotExist) {
-				return
+		for _, p := range files {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("%s stat %s: %v", label, p, err)
 			}
-			t.Fatalf("%s stat %s: %v", label, path, err)
-		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("%s perm on %s = %04o, want 0600", label, path, perm)
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("%s perm on %s = %04o, want 0600", label, p, perm)
+			}
 		}
 	}
 
-	checkPerm("new db", dbPath, true)
-	checkPerm("new wal", dbPath+"-wal", true)
-	checkPerm("new shm", dbPath+"-shm", true)
+	assertPerm0600("new")
 
 	// Loosen permissions on existing DB and sidecars, then reopen and verify tightening.
-	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+	for _, p := range files {
 		if err := os.Chmod(p, 0o644); err != nil {
 			t.Fatalf("chmod 0644 %s: %v", p, err)
 		}
 	}
 	// Open a second handle while -wal/-shm exist so Open sees and tightens all three.
 	_ = openTestStore(t, dbPath)
-
-	checkPerm("tightened db", dbPath, true)
-	checkPerm("tightened wal", dbPath+"-wal", true)
-	checkPerm("tightened shm", dbPath+"-shm", true)
+	assertPerm0600("tightened")
 }
 
 func TestSaveAndLoadContextInvalidUTF8(t *testing.T) {
-	s := openTestStore(t, filepath.Join(t.TempDir(), "test.db"))
-	bad := "prefix\xff\xfe-suffix"
-	if err := s.SaveContext("utf8-ctx", []models.Message{
-		&models.UserPrompt{Text: bad},
-	}); err != nil {
-		t.Fatalf("SaveContext with invalid UTF-8 failed: %v", err)
-	}
-	msgs, err := s.LoadContext("utf8-ctx")
-	if err != nil {
-		t.Fatalf("LoadContext failed: %v", err)
-	}
-	if len(msgs) != 1 {
+	s := openTempStore(t)
+	mustSaveContext(t, s, "utf8-ctx", &models.UserPrompt{Text: "prefix\xff\xfe-suffix"})
+	if msgs := mustLoadContext(t, s, "utf8-ctx"); len(msgs) != 1 {
 		t.Fatalf("got %d messages, want 1", len(msgs))
 	}
 }

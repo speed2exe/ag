@@ -24,6 +24,8 @@ type fakeModel struct {
 	callEvents [][]models.Event
 }
 
+func newFakeModel(evs ...models.Event) *fakeModel { return &fakeModel{events: evs} }
+
 func (f *fakeModel) GenerateStream(
 	_ context.Context,
 	instructions []string,
@@ -44,6 +46,10 @@ func (f *fakeModel) GenerateStream(
 	for _, ev := range events {
 		emit(ev)
 	}
+}
+
+func newRunner(agent *Agent, msgs ...models.Message) *turnRunner {
+	return &turnRunner{agent: agent, onEvent: func(models.Event) {}, messages: msgs}
 }
 
 type memStore struct {
@@ -72,11 +78,8 @@ func (m *memStore) SaveContext(id string, messages []models.Message) error {
 
 func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 	store := &memStore{loadErr: errors.New("boom")}
-	model := &fakeModel{
-		events: []models.Event{&models.OutputText{Text: "hello back"}},
-	}
 	agent := &Agent{
-		Model:        model,
+		Model:        newFakeModel(&models.OutputText{Text: "hello back"}),
 		Store:        store,
 		Instructions: []string{"sys"},
 	}
@@ -99,8 +102,7 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 	if gotText != "hello back" {
 		t.Fatalf("gotText = %q, want %q", gotText, "hello back")
 	}
-	saved, ok := store.contexts[contextID]
-	if !ok || len(saved) != 2 {
+	if saved, ok := store.contexts[contextID]; !ok || len(saved) != 2 {
 		t.Fatalf("saved context = %+v, want [UserPrompt, AgentResponse]", saved)
 	}
 }
@@ -108,57 +110,30 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 	instructions := []string{"system rule 1", "system rule 2"}
 	tools := []*tool.Tool{{Name: "bash"}, {Name: "compact"}}
-	history := []models.Message{&models.UserPrompt{Text: "hello"}}
+	model := newFakeModel(&models.OutputText{Text: "# Summary\nDone."})
+	runner := newRunner(&Agent{Model: model, Tools: tools, Instructions: instructions}, &models.UserPrompt{Text: "hello"})
 
-	model := &fakeModel{
-		events: []models.Event{&models.OutputText{Text: "# Summary\nDone."}},
-	}
-	runner := &turnRunner{
-		agent: &Agent{
-			Model:        model,
-			Tools:        tools,
-			Instructions: instructions,
-		},
-		onEvent:  func(models.Event) {},
-		messages: history,
-	}
 	summary, ok := runner.summarize(t.Context(), "summarize now", "start", false)
-	if !ok || summary == nil {
-		t.Fatalf("summarize = (%v, %v), want non-nil summary and ok=true", summary, ok)
-	}
-	if summary.Text != "# Summary\nDone." {
-		t.Fatalf("summary.Text = %q, want %q", summary.Text, "# Summary\nDone.")
+	if !ok || summary == nil || summary.Text != "# Summary\nDone." {
+		t.Fatalf("summarize = (%+v, %v), want summary '# Summary\\nDone.' and ok=true", summary, ok)
 	}
 	if len(model.calls) != 1 {
 		t.Fatalf("expected 1 model call, got %d", len(model.calls))
 	}
 	call := model.calls[0]
-	if !slices.Equal(call.instructions, instructions) {
-		t.Fatalf("instructions = %v, want %v", call.instructions, instructions)
-	}
-	if !slices.Equal(call.tools, tools) {
-		t.Fatalf("tools = %v, want %v", call.tools, tools)
-	}
-	if len(call.messages) != 2 {
-		t.Fatalf("len(messages) = %d, want 2", len(call.messages))
+	if !slices.Equal(call.instructions, instructions) || !slices.Equal(call.tools, tools) || len(call.messages) != 2 {
+		t.Fatalf("unexpected summarize call: instructions=%v tools=%v len(messages)=%d", call.instructions, call.tools, len(call.messages))
 	}
 }
 
 func TestSummarizeMessagesWithPromptRejectsEmptyOutput(t *testing.T) {
-	model := &fakeModel{
-		events: []models.Event{&models.OutputFnCall{CallId: "1", Name: "bash"}},
-	}
-	runner := &turnRunner{
-		agent: &Agent{
-			Model:        model,
-			Tools:        []*tool.Tool{{Name: "bash"}},
-			Instructions: []string{"sys"},
-		},
-		onEvent:  func(models.Event) {},
-		messages: []models.Message{&models.UserPrompt{Text: "hello"}},
-	}
-	summary, ok := runner.summarize(t.Context(), "summarize now", "start", false)
-	if !ok || summary != nil {
+	runner := newRunner(&Agent{
+		Model:        newFakeModel(&models.OutputFnCall{CallId: "1", Name: "bash"}),
+		Tools:        []*tool.Tool{{Name: "bash"}},
+		Instructions: []string{"sys"},
+	}, &models.UserPrompt{Text: "hello"})
+
+	if summary, ok := runner.summarize(t.Context(), "summarize now", "start", false); !ok || summary != nil {
 		t.Fatalf("summarize = (%v, %v), want (nil, true) for empty output", summary, ok)
 	}
 }
@@ -171,64 +146,41 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 		&models.AgentResponse{Text: "working"},
 	}
 
-	t.Run("requested compact", func(t *testing.T) {
-		model := &fakeModel{
-			events: []models.Event{&models.OutputText{Text: "# Compacted"}},
-		}
-		runner := &turnRunner{
-			agent: &Agent{
+	tests := []struct {
+		name             string
+		summaryText      string
+		compactRequested bool
+		step             int
+	}{
+		{"requested compact", "# Compacted", true, 1},
+		{"max steps checkpoint", "# Progress checkpoint", false, 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newFakeModel(&models.OutputText{Text: tc.summaryText})
+			runner := newRunner(&Agent{
 				Model:                   model,
 				Tools:                   tools,
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
-			},
-			onEvent:          func(models.Event) {},
-			messages:         history,
-			compactRequested: true,
-			step:             1,
-		}
-		if ok := runner.maybeCompactMessages(t.Context()); !ok {
-			t.Fatal("maybeCompactMessages returned false")
-		}
-		if runner.step != 0 {
-			t.Fatalf("post-compact step=%d, want 0", runner.step)
-		}
-		if len(runner.messages) != 2 {
-			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
-		}
-		if !slices.Equal(model.calls[0].instructions, instructions) || !slices.Equal(model.calls[0].tools, tools) {
-			t.Fatalf("compact call did not preserve instructions/tools")
-		}
-	})
+			}, history...)
+			runner.compactRequested = tc.compactRequested
+			runner.step = tc.step
 
-	t.Run("max steps checkpoint", func(t *testing.T) {
-		model := &fakeModel{
-			events: []models.Event{&models.OutputText{Text: "# Progress checkpoint"}},
-		}
-		runner := &turnRunner{
-			agent: &Agent{
-				Model:                   model,
-				Tools:                   tools,
-				Instructions:            instructions,
-				MaxStepsAfterUserPrompt: 5,
-			},
-			onEvent:  func(models.Event) {},
-			messages: history,
-			step:     5,
-		}
-		if ok := runner.maybeCompactMessages(t.Context()); !ok {
-			t.Fatal("maybeCompactMessages returned false")
-		}
-		if runner.step != 0 {
-			t.Fatalf("post-checkpoint step=%d, want 0", runner.step)
-		}
-		if len(runner.messages) != 2 {
-			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
-		}
-		if !slices.Equal(model.calls[0].instructions, instructions) || !slices.Equal(model.calls[0].tools, tools) {
-			t.Fatalf("checkpoint call did not preserve instructions/tools")
-		}
-	})
+			if !runner.maybeCompactMessages(t.Context()) {
+				t.Fatal("maybeCompactMessages returned false")
+			}
+			if runner.step != 0 {
+				t.Fatalf("post-compact step=%d, want 0", runner.step)
+			}
+			if len(runner.messages) != 2 {
+				t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
+			}
+			if !slices.Equal(model.calls[0].instructions, instructions) || !slices.Equal(model.calls[0].tools, tools) {
+				t.Fatal("compact call did not preserve instructions/tools")
+			}
+		})
+	}
 }
 
 func TestRunToolLoopAbortsOnOutputErr(t *testing.T) {
@@ -241,18 +193,12 @@ func TestRunToolLoopAbortsOnOutputErr(t *testing.T) {
 		},
 	}
 	const streamErr = "upstream stream aborted"
-	model := &fakeModel{
-		callEvents: [][]models.Event{
-			{
-				&models.OutputFnCall{CallId: "c1", Name: "dummy"},
-				&models.OutputFnArgs{Args: `{}`},
-				&models.OutputErr{Err: streamErr},
-			},
-		},
-	}
-
 	agent := &Agent{
-		Model: model,
+		Model: newFakeModel(
+			&models.OutputFnCall{CallId: "c1", Name: "dummy"},
+			&models.OutputFnArgs{Args: `{}`},
+			&models.OutputErr{Err: streamErr},
+		),
 		Tools: []*tool.Tool{dummyTool},
 	}
 	var gotErr string
@@ -262,7 +208,7 @@ func TestRunToolLoopAbortsOnOutputErr(t *testing.T) {
 		}
 	})
 	if toolCalled {
-		t.Fatalf("expected tool NOT to be executed after OutputErr")
+		t.Fatal("expected tool NOT to be executed after OutputErr")
 	}
 	if gotErr != streamErr {
 		t.Fatalf("gotErr = %q, want %q", gotErr, streamErr)
@@ -270,31 +216,22 @@ func TestRunToolLoopAbortsOnOutputErr(t *testing.T) {
 }
 
 func TestMaybeSummarizeBeforeUserPromptPreservesAnchor(t *testing.T) {
-	model := &fakeModel{
-		events: []models.Event{&models.OutputErr{Err: "summarize failed"}},
-	}
-	runner := &turnRunner{
-		agent: &Agent{
-			Model:                       model,
-			MaxMessagesBeforeUserPrompt: 2,
-		},
-		onEvent: func(models.Event) {},
-		messages: []models.Message{
-			&models.UserPrompt{Text: "initial request"},
-			&models.AgentResponse{Text: "step 1"},
-			&models.AgentResponse{Text: "step 2"},
-			&models.AgentResponse{Text: "step 3"},
-		},
-	}
-	ok := runner.maybeSummarizeBeforeUserPrompt(t.Context())
-	if !ok {
-		t.Fatalf("expected fallback trim to succeed on non-cancel error")
+	runner := newRunner(&Agent{
+		Model:                       newFakeModel(&models.OutputErr{Err: "summarize failed"}),
+		MaxMessagesBeforeUserPrompt: 2,
+	},
+		&models.UserPrompt{Text: "initial request"},
+		&models.AgentResponse{Text: "step 1"},
+		&models.AgentResponse{Text: "step 2"},
+		&models.AgentResponse{Text: "step 3"},
+	)
+	if !runner.maybeSummarizeBeforeUserPrompt(t.Context()) {
+		t.Fatal("expected fallback trim to succeed on non-cancel error")
 	}
 	if len(runner.messages) != 3 {
 		t.Fatalf("len(runner.messages) = %d, want 3 (anchor + 2 tail messages)", len(runner.messages))
 	}
-	up, isUser := runner.messages[0].(*models.UserPrompt)
-	if !isUser || up.Text != "initial request" {
+	if up, ok := runner.messages[0].(*models.UserPrompt); !ok || up.Text != "initial request" {
 		t.Fatalf("messages[0] = %#v, want initial UserPrompt anchor", runner.messages[0])
 	}
 }
@@ -315,63 +252,45 @@ func TestTurnRunnerEmitRespectsCanceledContext(t *testing.T) {
 }
 
 func TestMaybeSummarizeBeforeUserPromptTrailingMessageRetention(t *testing.T) {
-	t.Run("retains trailing AgentResponse", func(t *testing.T) {
-		model := &fakeModel{
-			events: []models.Event{&models.OutputText{Text: "# Summary"}},
-		}
-		trailing := &models.AgentResponse{Text: "which option do you prefer?"}
-		runner := &turnRunner{
-			agent: &Agent{
-				Model:                       model,
-				MaxMessagesBeforeUserPrompt: 2,
-			},
-			onEvent: func(models.Event) {},
-			messages: []models.Message{
-				&models.UserPrompt{Text: "first"},
-				&models.AgentResponse{Text: "ack"},
-				trailing,
-			},
-		}
-		if ok := runner.maybeSummarizeBeforeUserPrompt(t.Context()); !ok {
-			t.Fatal("expected maybeSummarizeBeforeUserPrompt to succeed")
-		}
-		if len(runner.messages) != 2 {
-			t.Fatalf("len(runner.messages) = %d, want 2", len(runner.messages))
-		}
-		if sum, ok := runner.messages[0].(*models.Summary); !ok || sum.Text != "# Summary" {
-			t.Fatalf("messages[0] = %#v, want Summary", runner.messages[0])
-		}
-		if got, ok := runner.messages[1].(*models.AgentResponse); !ok || got != trailing {
-			t.Fatalf("messages[1] = %#v, want trailing AgentResponse", runner.messages[1])
-		}
-	})
+	trailingResp := &models.AgentResponse{Text: "which option do you prefer?"}
+	tests := []struct {
+		name         string
+		midText      string
+		trailing     models.Message
+		wantRetained bool
+	}{
+		{"retains trailing AgentResponse", "ack", trailingResp, true},
+		{"drops trailing non-AgentResponse such as ToolCalls", "running tool", &models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Result: "ok"}}}, false},
+	}
 
-	t.Run("drops trailing non-AgentResponse such as ToolCalls", func(t *testing.T) {
-		model := &fakeModel{
-			events: []models.Event{&models.OutputText{Text: "# Summary"}},
-		}
-		runner := &turnRunner{
-			agent: &Agent{
-				Model:                       model,
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := newRunner(&Agent{
+				Model:                       newFakeModel(&models.OutputText{Text: "# Summary"}),
 				MaxMessagesBeforeUserPrompt: 2,
 			},
-			onEvent: func(models.Event) {},
-			messages: []models.Message{
 				&models.UserPrompt{Text: "first"},
-				&models.AgentResponse{Text: "running tool"},
-				&models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Result: "ok"}}},
-			},
-		}
-		if ok := runner.maybeSummarizeBeforeUserPrompt(t.Context()); !ok {
-			t.Fatal("expected maybeSummarizeBeforeUserPrompt to succeed")
-		}
-		if len(runner.messages) != 1 {
-			t.Fatalf("len(runner.messages) = %d, want 1 (trailing ToolCalls dropped)", len(runner.messages))
-		}
-		if sum, ok := runner.messages[0].(*models.Summary); !ok || sum.Text != "# Summary" {
-			t.Fatalf("messages[0] = %#v, want Summary", runner.messages[0])
-		}
-	})
+				&models.AgentResponse{Text: tc.midText},
+				tc.trailing,
+			)
+			if !runner.maybeSummarizeBeforeUserPrompt(t.Context()) {
+				t.Fatal("expected maybeSummarizeBeforeUserPrompt to succeed")
+			}
+			wantLen := 1
+			if tc.wantRetained {
+				wantLen = 2
+			}
+			if len(runner.messages) != wantLen {
+				t.Fatalf("len(runner.messages) = %d, want %d", len(runner.messages), wantLen)
+			}
+			if sum, ok := runner.messages[0].(*models.Summary); !ok || sum.Text != "# Summary" {
+				t.Fatalf("messages[0] = %#v, want Summary", runner.messages[0])
+			}
+			if tc.wantRetained && runner.messages[1] != tc.trailing {
+				t.Fatalf("messages[1] = %#v, want trailing AgentResponse", runner.messages[1])
+			}
+		})
+	}
 }
 
 func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
@@ -388,17 +307,12 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 				}},
 				&models.AgentResponse{Text: "ok"},
 			},
-			"unrelated": {
-				&models.UserPrompt{Text: "secret"},
-			},
+			"unrelated": {&models.UserPrompt{Text: "secret"}},
 		},
 	}
 
 	var checks struct {
-		priorAllowed     bool
-		subPrevAllowed   bool
-		unrelatedAllowed bool
-		mintedAllowed    bool
+		priorAllowed, subPrevAllowed, unrelatedAllowed, mintedAllowed bool
 	}
 	probeTool := &tool.Tool{
 		Name: "probe",
@@ -412,14 +326,11 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 		},
 	}
 
-	model := &fakeModel{
-		callEvents: [][]models.Event{
+	agent := &Agent{
+		Model: &fakeModel{callEvents: [][]models.Event{
 			{&models.OutputFnCall{CallId: "p1", Name: "probe"}},
 			{&models.OutputText{Text: "done"}},
-		},
-	}
-	agent := &Agent{
-		Model: model,
+		}},
 		Store: store,
 		Tools: []*tool.Tool{probeTool},
 	}
@@ -444,23 +355,11 @@ func TestExecuteToolCallRecoversPanic(t *testing.T) {
 	}
 }
 
-type funcModel func(ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message, emit func(models.Event))
-
-func (f funcModel) GenerateStream(ctx context.Context, instructions []string, tools []*tool.Tool, messages []models.Message, emit func(models.Event)) {
-	f(ctx, instructions, tools, messages, emit)
-}
-
 func TestRunModelStepCanceledStreamDiscardsPartial(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	model := funcModel(func(_ context.Context, _ []string, _ []*tool.Tool, _ []models.Message, emit func(models.Event)) {
-		emit(&models.OutputText{Text: "partial"})
-	})
-
-	runner := &turnRunner{
-		agent:    &Agent{Model: model},
-		onEvent:  func(models.Event) { cancel() },
-		messages: []models.Message{&models.UserPrompt{Text: "hi"}},
-	}
+	defer cancel()
+	runner := newRunner(&Agent{Model: newFakeModel(&models.OutputText{Text: "partial"})}, &models.UserPrompt{Text: "hi"})
+	runner.onEvent = func(models.Event) { cancel() }
 	if msgs, _, ok := runner.runModelStep(ctx); ok {
 		t.Fatalf("runModelStep returned ok=true after cancellation (messages=%+v)", msgs)
 	}
@@ -471,7 +370,7 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 	defer cancel()
 
 	store := &memStore{loadErr: errors.New("not found")}
-	model := &fakeModel{events: []models.Event{&models.OutputText{Text: "unexpected"}}}
+	model := newFakeModel(&models.OutputText{Text: "unexpected"})
 	agent := &Agent{Model: model, Store: store}
 
 	var gotWarn, gotSpin bool
@@ -484,42 +383,23 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 			gotSpin = true
 		}
 	})
-	if !gotWarn {
-		t.Fatal("expected LogWarn before cancellation")
-	}
-	if gotSpin {
-		t.Fatal("expected initial Spin not to be emitted after cancellation")
-	}
-	if gotID != "" || len(store.contexts) != 0 {
-		t.Fatalf("unexpectedly persisted context %q (%d stored) on cancellation during initial Spin", gotID, len(store.contexts))
-	}
-	if len(model.calls) != 0 {
-		t.Fatalf("expected 0 model calls, got %d", len(model.calls))
+	if !gotWarn || gotSpin || gotID != "" || len(store.contexts) != 0 || len(model.calls) != 0 {
+		t.Fatalf("unexpected state: warn=%v spin=%v id=%q stored=%d calls=%d", gotWarn, gotSpin, gotID, len(store.contexts), len(model.calls))
 	}
 }
 
 func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 	t.Run("maybeCompactMessages backoff", func(t *testing.T) {
-		makeRunner := func(step int) *turnRunner {
-			return &turnRunner{
-				agent: &Agent{
-					Model:                   &fakeModel{events: []models.Event{&models.OutputErr{Err: "compact failed"}}},
-					MaxStepsAfterUserPrompt: 5,
-				},
-				onEvent:          func(models.Event) {},
-				messages:         []models.Message{&models.UserPrompt{Text: "task"}},
-				compactRequested: true,
-				step:             step,
+		for _, tc := range []struct{ start, want int }{{4, 0}, {2, 2}} {
+			r := newRunner(&Agent{
+				Model:                   newFakeModel(&models.OutputErr{Err: "compact failed"}),
+				MaxStepsAfterUserPrompt: 5,
+			}, &models.UserPrompt{Text: "task"})
+			r.compactRequested = true
+			r.step = tc.start
+			if !r.maybeCompactMessages(t.Context()) || r.step != tc.want {
+				t.Fatalf("start=%d: step=%d, want %d", tc.start, r.step, tc.want)
 			}
-		}
-
-		atThreshold := makeRunner(4)
-		if !atThreshold.maybeCompactMessages(t.Context()) || atThreshold.step != 0 {
-			t.Fatalf("at threshold: step=%d, want 0", atThreshold.step)
-		}
-		beforeThreshold := makeRunner(2)
-		if !beforeThreshold.maybeCompactMessages(t.Context()) || beforeThreshold.step != 2 {
-			t.Fatalf("before threshold: step=%d, want 2", beforeThreshold.step)
 		}
 	})
 
@@ -537,27 +417,18 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 		}
 		model := &fakeModel{
 			callEvents: [][]models.Event{
-				// Step 1: noop
 				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},
-				// Step 2 (threshold = 3-1): calls compact
 				{&models.OutputFnCall{CallId: "c2", Name: models.CompactToolName}},
-				// Manual compaction fails -> nextAutoCompactStep backs off from 3 to 5
 				{&models.OutputErr{Err: "compact boom"}},
-				// Step 3: noop (without backoff, completedSteps=3 would trigger auto-compact before step 4)
 				{&models.OutputFnCall{CallId: "c3", Name: "noop"}},
-				// Step 4: finishes turn directly without triggering auto-compaction
 				{&models.OutputText{Text: "done"}},
 			},
 		}
-		runner := &turnRunner{
-			agent: &Agent{
-				Model:                   model,
-				Tools:                   []*tool.Tool{noopTool, compactTool},
-				MaxStepsAfterUserPrompt: 3,
-			},
-			onEvent:  func(models.Event) {},
-			messages: []models.Message{&models.UserPrompt{Text: "go"}},
-		}
+		runner := newRunner(&Agent{
+			Model:                   model,
+			Tools:                   []*tool.Tool{noopTool, compactTool},
+			MaxStepsAfterUserPrompt: 3,
+		}, &models.UserPrompt{Text: "go"})
 		runner.runToolLoop(t.Context())
 
 		if len(model.calls) != 5 {

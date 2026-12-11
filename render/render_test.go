@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"cmp"
 	"io"
 	"strings"
 	"sync"
@@ -21,16 +22,16 @@ func TestCountTextLines(t *testing.T) {
 		initialCol int
 		want       int
 	}{
-		{name: "exact width does not wrap early", text: "12345678", termWidth: 10, leftOffset: 0, initialCol: 2, want: 0},
-		{name: "one past width wraps", text: "123456789", termWidth: 10, leftOffset: 0, initialCol: 2, want: 1},
-		{name: "exact width then newline", text: "12345678\nab", termWidth: 10, leftOffset: 0, initialCol: 2, want: 1},
-		{name: "wide CJK wrap preserves rune width", text: "你好世界", termWidth: 5, leftOffset: 0, initialCol: 0, want: 1},
-		{name: "ANSI escapes have zero display width", text: "\x1b[31m12345678\x1b[0m", termWidth: 10, leftOffset: 0, initialCol: 2, want: 0},
-		{name: "carriage return resets column", text: "12345678\r12345678", termWidth: 10, leftOffset: 0, initialCol: 0, want: 0},
-		{name: "tab advances to next 8-column stop", text: "a\t123", termWidth: 10, leftOffset: 0, initialCol: 0, want: 1},
-		{name: "initialCol past termWidth normalizes wraps", text: "ab", termWidth: 10, leftOffset: 0, initialCol: 12, want: 1},
-		{name: "initialCol past termWidth then wraps again", text: "123456789", termWidth: 10, leftOffset: 0, initialCol: 12, want: 2},
-		{name: "leftOffset past termWidth normalizes after newline", text: "a\nb", termWidth: 5, leftOffset: 7, initialCol: 0, want: 2},
+		{"exact width does not wrap early", "12345678", 10, 0, 2, 0},
+		{"one past width wraps", "123456789", 10, 0, 2, 1},
+		{"exact width then newline", "12345678\nab", 10, 0, 2, 1},
+		{"wide CJK wrap preserves rune width", "你好世界", 5, 0, 0, 1},
+		{"ANSI escapes have zero display width", "\x1b[31m12345678\x1b[0m", 10, 0, 2, 0},
+		{"carriage return resets column", "12345678\r12345678", 10, 0, 0, 0},
+		{"tab advances to next 8-column stop", "a\t123", 10, 0, 0, 1},
+		{"initialCol past termWidth normalizes wraps", "ab", 10, 0, 12, 1},
+		{"initialCol past termWidth then wraps again", "123456789", 10, 0, 12, 2},
+		{"leftOffset past termWidth normalizes after newline", "a\nb", 5, 7, 0, 2},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,14 +52,10 @@ func TestFencedCodeBlockEscapesBackticks(t *testing.T) {
 func TestRenderTextBulletListNotWrappedAsYAML(t *testing.T) {
 	out, err := renderMarkdown(80, "- first item\n- second item", false)
 	if err != nil {
-		t.Fatalf("RenderText error: %v", err)
+		t.Fatalf("renderMarkdown error: %v", err)
 	}
 	plain := xansi.Strip(out)
-	if !strings.Contains(plain, "first item") || !strings.Contains(plain, "second item") {
-		t.Fatalf("unexpected rendered bullet list: %q", plain)
-	}
-	// Glamour renders Markdown bullet lists using "•", whereas a YAML code block keeps "- ".
-	if !strings.Contains(plain, "•") {
+	if !strings.Contains(plain, "first item") || !strings.Contains(plain, "second item") || !strings.Contains(plain, "•") {
 		t.Fatalf("expected bullet list rendering (not YAML code block), got %q", plain)
 	}
 }
@@ -83,8 +80,7 @@ func TestTrimANSISpace(t *testing.T) {
 
 func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 	var buf bytes.Buffer
-	p := printer.New(&buf)
-	ep := NewEventPrinter(p)
+	ep := NewEventPrinter(printer.New(&buf))
 	ep.Print(&models.OutputFnCall{CallId: "1", Name: "compact"})
 	ep.Print(&models.OutputFnCall{CallId: "2", Name: "bash"})
 	ep.Print(&models.ToolCalls{Items: []*models.ToolCall{
@@ -103,8 +99,7 @@ func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 
 func TestEventPrinterSanitizesTerminalEscapes(t *testing.T) {
 	var buf bytes.Buffer
-	p := printer.New(&buf)
-	ep := NewEventPrinter(p)
+	ep := NewEventPrinter(printer.New(&buf))
 	ep.Print(&models.OutputText{Text: "hello \x1b]52;c;Zm9v\x07\x1b[2Jworld"})
 	ep.Print(&models.Log{Text: "warn \x1b]52;c;YmFy\x07msg", Kind: models.LogWarn})
 	ep.FinishCurrentOutput()
@@ -120,8 +115,7 @@ func TestEventPrinterSanitizesTerminalEscapes(t *testing.T) {
 }
 
 func TestEventPrinterConcurrentPrintAndFinish(t *testing.T) {
-	p := printer.New(io.Discard)
-	ep := NewEventPrinter(p)
+	ep := NewEventPrinter(printer.New(io.Discard))
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -139,79 +133,45 @@ func TestEventPrinterConcurrentPrintAndFinish(t *testing.T) {
 	ep.FinishCurrentOutput()
 }
 
-func TestSanitizeTerminalLeadingControlAndDecodedEscapes(t *testing.T) {
-	cases := []struct {
-		in, want string
-	}{
-		{"\rhello", "hello"},
-		{"\a", ""},
-		{"\ahello\aworld", "helloworld"},
-		{"ok\n\tline", "ok\n\tline"},
-	}
-	for _, tc := range cases {
-		if got := sanitizeTerminal(tc.in); got != tc.want {
-			t.Errorf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-
-	// Decoded JSON string / HTML entity escapes must not leak raw OSC/CSI sequences.
-	for _, payload := range []string{
-		`"\u001b]52;c;Zm9v\u0007hello"`,
-		`<p>&#27;]52;c;Zm9v&#7;hello</p>`,
-	} {
-		out, _ := renderMarkdown(80, payload, false)
-		if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x07") {
-			t.Fatalf("renderText(%q) leaked escape sequence: %q", payload, out)
-		}
-	}
-}
-
-func TestSanitizeRenderedANSI(t *testing.T) {
+func TestSanitizeANSI(t *testing.T) {
+	// Note: "М" (U+041C = 0xd0 0x9c) and "东" (U+4E1C = 0xe4 0xb8 0x9c) contain 0x9c
+	// continuation bytes that must not terminate OSC/DCS skipping early.
 	tests := []struct {
-		name string
-		in   string
-		want string
+		name     string
+		in       string
+		want     string // expected for sanitizeTerminal (and sanitizeANSI(_, true) if wantKeep == "")
+		wantKeep string // expected for sanitizeANSI(_, true) when SGR is preserved
 	}{
-		{
-			name: "preserves valid SGR sequences",
-			in:   "\x1b[1;38;2;255;0;0mhello\x1b[38:2:0:255:0m world\x1b[0m\x1b[m",
-			want: "\x1b[1;38;2;255;0;0mhello\x1b[38:2:0:255:0m world\x1b[0m\x1b[m",
-		},
-		{
-			name: "strips OSC terminated by BEL and ST",
-			in:   "a\x1b]52;c;Zm9v\x07b\x1b]0;title\x1b\\c",
-			want: "abc",
-		},
-		{
-			name: "strips DCS APC PM SOS",
-			in:   "a\x1bP1$r\x1b\\b\x1b_Ga=T\x1b\\c\x1b^pm\x1b\\d\x1bXsos\x1b\\e",
-			want: "abcde",
-		},
-		{
-			name: "strips non-SGR CSI and private-prefix SGR",
-			in:   "a\x1b[2Jb\x1b[?1049hc\x1b[>4md",
-			want: "abcd",
-		},
-		{
-			name: "strips 2-byte ESC and bare trailing ESC",
-			in:   "a\x1bcb\x1b(Bc\x1b",
-			want: "abc",
-		},
-		{
-			name: "strips C0 and C1 controls but keeps newline and tab",
-			in:   "a\rb\x07c\x7fd\u009b2Je\u009d52;c;Zm9v\u009cf\n\tg",
-			want: "abcdef\n\tg",
-		},
-		{
-			name: "unterminated OSC before SGR preserves SGR",
-			in:   "hi\x1b]52;c;Zm9v\x1b[0m",
-			want: "hi\x1b[0m",
-		},
+		{"leading CR", "\rhello", "hello", ""},
+		{"bare BEL", "\a", "", ""},
+		{"embedded BEL", "\ahello\aworld", "helloworld", ""},
+		{"keeps newline and tab", "ok\n\tline", "ok\n\tline", ""},
+		{"preserves valid SGR sequences", "\x1b[1;38;2;255;0;0mhello\x1b[38:2:0:255:0m world\x1b[0m\x1b[m", "hello world", "\x1b[1;38;2;255;0;0mhello\x1b[38:2:0:255:0m world\x1b[0m\x1b[m"},
+		{"strips SGR in terminal mode", "\x1b[31mred\x1b[0m", "red", "\x1b[31mred\x1b[0m"},
+		{"strips OSC terminated by BEL and ST", "a\x1b]52;c;Zm9v\x07b\x1b]0;title\x1b\\c", "abc", ""},
+		{"strips DCS APC PM SOS", "a\x1bP1$r\x1b\\b\x1b_Ga=T\x1b\\c\x1b^pm\x1b\\d\x1bXsos\x1b\\e", "abcde", ""},
+		{"strips non-SGR CSI and private-prefix SGR", "a\x1b[2Jb\x1b[?1049hc\x1b[>4md", "abcd", ""},
+		{"strips 2-byte ESC and bare trailing ESC", "a\x1bcb\x1b(Bc\x1b", "abc", ""},
+		{"strips C0 and C1 controls but keeps newline and tab", "a\rb\x07c\x7fd\u009b2Je\u009d52;c;Zm9v\u009cf\n\tg", "abcdef\n\tg", ""},
+		{"unterminated OSC before SGR preserves SGR", "hi\x1b]52;c;Zm9v\x1b[0m", "hi", "hi\x1b[0m"},
+		{"UTF-8 C1 CSI", "a\u009b2Jb", "ab", ""},
+		{"UTF-8 C1 OSC", "a\u009d52;c;Zm9v\u009cb", "ab", ""},
+		{"UTF-8 C1 DCS", "a\u0090payload\u009cb", "ab", ""},
+		{"raw 8-bit C1 CSI", "a\x9b2Jb", "ab", ""},
+		{"raw 8-bit C1 OSC", "a\x9d0;title\x9cb", "ab", ""},
+		{"raw 8-bit C1 control", "a\x85b", "ab", ""},
+		{"OSC with Cyrillic and CJK 0x9c bytes", "a\x1b]0;М东hidden\x07b", "ab", ""},
+		{"DCS with Cyrillic and CJK 0x9c bytes", "a\x1bPМ东hidden\x1b\\b", "ab", ""},
+		{"C1 OSC with Cyrillic and CJK 0x9c bytes", "a\u009d0;М东hidden\u009cb", "ab", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeANSI(tc.in, true); got != tc.want {
-				t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := sanitizeTerminal(tc.in); got != tc.want {
+				t.Fatalf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			wantKeep := cmp.Or(tc.wantKeep, tc.want)
+			if got := sanitizeANSI(tc.in, true); got != wantKeep {
+				t.Fatalf("sanitizeANSI(%q, true) = %q, want %q", tc.in, got, wantKeep)
 			}
 		})
 	}
@@ -223,33 +183,22 @@ func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
 		in        string
 		wantPlain string
 	}{
-		{
-			name:      "plain markdown HTML-entity OSC",
-			in:        "hello &#27;]52;c;Zm9v&#7; world",
-			wantPlain: "hello",
-		},
-		{
-			name:      "plain markdown HTML-entity CSI",
-			in:        "hello &#27;[2J world",
-			wantPlain: "hello",
-		},
-		{
-			name:      "double-encoded HTML OSC",
-			in:        "<p>&amp;#27;]52;c;Zm9v&amp;#7;hi</p>",
-			wantPlain: "hi",
-		},
+		{"plain markdown HTML-entity OSC", "hello &#27;]52;c;Zm9v&#7; world", "hello"},
+		{"plain markdown HTML-entity CSI", "hello &#27;[2J world", "hello"},
+		{"double-encoded HTML OSC", "<p>&amp;#27;]52;c;Zm9v&amp;#7;hi</p>", "hi"},
+		{"JSON-escaped OSC", `"\u001b]52;c;Zm9v\u0007hello"`, "hello"},
+		{"HTML paragraph entity OSC", `<p>&#27;]52;c;Zm9v&#7;hello</p>`, "hello"},
 	}
 	for _, tc := range payloads {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := renderMarkdown(80, tc.in, false)
 			if err != nil {
-				t.Fatalf("renderText(%q) error: %v", tc.in, err)
+				t.Fatalf("renderMarkdown(%q) error: %v", tc.in, err)
 			}
 			if strings.Contains(out, "\x1b]52;") || strings.Contains(out, "\x1b[2J") || strings.Contains(out, "\x07") {
-				t.Fatalf("renderText(%q) leaked escape sequence: %q", tc.in, out)
+				t.Fatalf("renderMarkdown(%q) leaked escape sequence: %q", tc.in, out)
 			}
-			plain := xansi.Strip(out)
-			if !strings.Contains(plain, tc.wantPlain) {
+			if plain := xansi.Strip(out); !strings.Contains(plain, tc.wantPlain) {
 				t.Fatalf("plain output %q missing expected %q", plain, tc.wantPlain)
 			}
 		})
@@ -258,57 +207,13 @@ func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
 	t.Run("preserves normal Markdown SGR formatting", func(t *testing.T) {
 		out, err := renderMarkdown(80, "**bold** and `code`", false)
 		if err != nil {
-			t.Fatalf("renderText error: %v", err)
+			t.Fatalf("renderMarkdown error: %v", err)
 		}
 		if !strings.Contains(out, "\x1b[") || !strings.Contains(out, "m") {
 			t.Fatalf("expected SGR formatting in rendered Markdown, got %q", out)
 		}
-		plain := xansi.Strip(out)
-		if !strings.Contains(plain, "bold") || !strings.Contains(plain, "code") {
+		if plain := xansi.Strip(out); !strings.Contains(plain, "bold") || !strings.Contains(plain, "code") {
 			t.Fatalf("unexpected plain output: %q", plain)
 		}
 	})
-}
-
-func TestSanitizeTerminalC1Sequences(t *testing.T) {
-	cases := []struct {
-		name, in, want string
-	}{
-		{"UTF-8 C1 CSI", "a\u009b2Jb", "ab"},
-		{"UTF-8 C1 OSC", "a\u009d52;c;Zm9v\u009cb", "ab"},
-		{"UTF-8 C1 DCS", "a\u0090payload\u009cb", "ab"},
-		{"raw 8-bit C1 CSI", "a" + string([]byte{0x9b}) + "2Jb", "ab"},
-		{"raw 8-bit C1 OSC", "a" + string([]byte{0x9d}) + "0;title" + string([]byte{0x9c}) + "b", "ab"},
-		{"raw 8-bit C1 control", "a" + string([]byte{0x85}) + "b", "ab"},
-		{"strips SGR too", "\x1b[31mred\x1b[0m", "red"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeTerminal(tc.in); got != tc.want {
-				t.Fatalf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestSanitizeUTF8Continuation0x9CInStringEscape(t *testing.T) {
-	// "М" (U+041C = 0xd0 0x9c) and "东" (U+4E1C = 0xe4 0xb8 0x9c) contain 0x9c
-	// continuation bytes that must not terminate OSC/DCS skipping early.
-	cases := []struct {
-		name, in, want string
-	}{
-		{"OSC with Cyrillic and CJK 0x9c bytes", "a\x1b]0;М东hidden\x07b", "ab"},
-		{"DCS with Cyrillic and CJK 0x9c bytes", "a\x1bPМ东hidden\x1b\\b", "ab"},
-		{"C1 OSC with Cyrillic and CJK 0x9c bytes", "a\u009d0;М东hidden\u009cb", "ab"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeANSI(tc.in, true); got != tc.want {
-				t.Fatalf("sanitizeRenderedANSI(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-			if got := sanitizeTerminal(tc.in); got != tc.want {
-				t.Fatalf("sanitizeTerminal(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
 }

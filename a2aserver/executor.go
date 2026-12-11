@@ -221,10 +221,6 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 // Cancel stops any active execution for execCtx.TaskID and emits TaskStateCanceled.
 func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		if execCtx.StoredTask == nil {
-			yield(nil, a2a.ErrTaskNotFound)
-			return
-		}
 		e.mu.Lock()
 		run := e.active[execCtx.TaskID]
 		e.mu.Unlock()

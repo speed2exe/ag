@@ -69,8 +69,7 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	if len(msgs) != 3 {
 		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
 	}
-	tr := msgs[2].Content[0].OfToolResult
-	if tr == nil || len(tr.Content) != 0 {
+	if tr := msgs[2].Content[0].OfToolResult; tr == nil || len(tr.Content) != 0 {
 		t.Fatalf("expected empty Content slice on empty tool_result, got %+v", tr)
 	}
 	if canEnableThinking(msgs) {
@@ -90,7 +89,7 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	if !canEnableThinking(msgsWithThoughts) {
 		t.Fatal("expected canEnableThinking=true when active-loop tool_use starts with thinking")
 	}
-	// Verify interleaved order: thinking1 -> tool_use1 -> thinking2 -> tool_use2
+	// Verify interleaved order: thinking1 -> tool_use1 -> thinking2 -> tool_use2.
 	asst := msgsWithThoughts[1].Content
 	if len(asst) != 4 || asst[0].OfThinking == nil || asst[1].OfToolUse == nil || asst[2].OfThinking == nil || asst[3].OfToolUse == nil {
 		t.Fatalf("unexpected interleaved block order: %+v", asst)
@@ -110,11 +109,8 @@ func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 	// tool_result user message; canEnableThinking must still inspect the active
 	// tool-use loop and return false.
 	msgsWithoutThinking := (&anthropicClient{}).toAnthropicMessages(history, true)
-	if len(msgsWithoutThinking) != 3 {
-		t.Fatalf("len(msgs) = %d, want 3", len(msgsWithoutThinking))
-	}
-	if len(msgsWithoutThinking[2].Content) != 2 {
-		t.Fatalf("expected coalesced tool_result + user text, got %d blocks", len(msgsWithoutThinking[2].Content))
+	if len(msgsWithoutThinking) != 3 || len(msgsWithoutThinking[2].Content) != 2 {
+		t.Fatalf("expected 3 messages with 2 blocks in final user message, got %+v", msgsWithoutThinking)
 	}
 	if canEnableThinking(msgsWithoutThinking) {
 		t.Fatal("expected canEnableThinking=false when active tool_use lacks thinking despite trailing user text")
@@ -123,8 +119,7 @@ func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 	// With cached thinking block present, canEnableThinking must return true.
 	var c anthropicClient
 	c.thoughts.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
-	msgsWithThinking := c.toAnthropicMessages(history, true)
-	if !canEnableThinking(msgsWithThinking) {
+	if !canEnableThinking(c.toAnthropicMessages(history, true)) {
 		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing user text")
 	}
 }
@@ -148,59 +143,17 @@ func TestGenerateStreamSSE(t *testing.T) {
 	})
 	c := newAnthropicTestClient(srv.URL)
 
-	// Empty messages should return a synchronous error without making an HTTP call.
-	emptyEvents := collectStream(c, t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}})
-	if len(emptyEvents) != 1 || *hits != 0 {
-		t.Fatalf("empty messages: events=%#v hits=%d, want 1 error event and 0 HTTP hits", emptyEvents, *hits)
-	}
-	if _, ok := emptyEvents[0].(*models.OutputErr); !ok {
-		t.Fatalf("emptyEvents[0] = %T, want *models.OutputErr", emptyEvents[0])
-	}
+	assertEmptyInputError(t, c, hits, &models.UserPrompt{Text: ""})
 
-	var (
-		reasoning strings.Builder
-		text      strings.Builder
-		fnCalls   []*models.OutputFnCall
-		fnArgs    strings.Builder
-		usage     *models.TokenUsage
-		outErr    *models.OutputErr
+	got := collectStream(t, c, []string{"sys"}, &models.UserPrompt{Text: "hello"})
+	assertEvents(t, got,
+		&models.OutputReasoning{Reasoning: "plan"},
+		&models.OutputText{Text: "hi there"},
+		&models.OutputFnCall{CallId: "call_1", Name: "bash"},
+		&models.OutputFnArgs{Args: `{"cmd":`},
+		&models.OutputFnArgs{Args: `"ls"}`},
+		&models.TokenUsage{InputTokens: 175, InputTokensCached: 25, OutputTokens: 42, OutputTokensReasoning: 10},
 	)
-	for _, ev := range collectStream(c, t.Context(), []string{"sys"}, nil, []models.Message{
-		&models.UserPrompt{Text: "hello"},
-	}) {
-		switch e := ev.(type) {
-		case *models.OutputReasoning:
-			reasoning.WriteString(e.Reasoning)
-		case *models.OutputText:
-			text.WriteString(e.Text)
-		case *models.OutputFnCall:
-			fnCalls = append(fnCalls, e)
-		case *models.OutputFnArgs:
-			fnArgs.WriteString(e.Args)
-		case *models.TokenUsage:
-			usage = e
-		case *models.OutputErr:
-			outErr = e
-		}
-	}
-	if outErr != nil {
-		t.Fatalf("unexpected OutputErr: %v", outErr.Err)
-	}
-	if reasoning.String() != "plan" {
-		t.Fatalf("reasoning = %q, want plan", reasoning.String())
-	}
-	if text.String() != "hi there" {
-		t.Fatalf("text = %q, want 'hi there'", text.String())
-	}
-	if len(fnCalls) != 1 || fnCalls[0].CallId != "call_1" || fnCalls[0].Name != "bash" {
-		t.Fatalf("fnCalls = %+v", fnCalls)
-	}
-	if fnArgs.String() != `{"cmd":"ls"}` {
-		t.Fatalf("fnArgs = %q, want {\"cmd\":\"ls\"}", fnArgs.String())
-	}
-	if usage == nil || usage.InputTokens != 175 || usage.InputTokensCached != 25 || usage.OutputTokens != 42 || usage.OutputTokensReasoning != 10 {
-		t.Fatalf("usage = %+v, want Input=175 Cached=25 Output=42 Reasoning=10", usage)
-	}
 	// Verify thinking block was cached for call_1 so next turn preserves it.
 	if cached := c.thoughts.get("call_1"); len(cached) != 1 || cached[0].OfThinking == nil {
 		t.Fatalf("expected cached thinking block for call_1, got blocks=%+v", cached)
@@ -273,16 +226,9 @@ func TestGenerateStreamIgnoresOrphanInputJSONDelta(t *testing.T) {
 		{"message_stop", `{"type":"message_stop"}`},
 	})
 
-	c := newAnthropicTestClient(srv.URL)
-	got := collectStream(c, t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}})
-	// Expect only OutputFnCall + OutputFnArgs for call_1 (no orphan args, no zero TokenUsage).
-	if len(got) != 2 {
-		t.Fatalf("got %d events (%#v), want 2", len(got), got)
-	}
-	if fc, ok := got[0].(*models.OutputFnCall); !ok || fc.CallId != "call_1" || fc.Name != "bash" {
-		t.Fatalf("got[0] = %#v, want call_1/bash", got[0])
-	}
-	if args, ok := got[1].(*models.OutputFnArgs); !ok || args.Args != `{"cmd":"ls"}` {
-		t.Fatalf("got[1] = %#v, want valid tool args", got[1])
-	}
+	got := collectStream(t, newAnthropicTestClient(srv.URL), nil, &models.UserPrompt{Text: "hi"})
+	assertEvents(t, got,
+		&models.OutputFnCall{CallId: "call_1", Name: "bash"},
+		&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
+	)
 }

@@ -30,7 +30,7 @@ var (
 	}()
 
 	rendererMu     sync.Mutex
-	cachedWidth    = -1
+	cachedWidth    int
 	cachedRenderer *glamour.TermRenderer
 )
 

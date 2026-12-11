@@ -62,6 +62,15 @@ func mustResultMap(t *testing.T, result any) map[string]any {
 	return m
 }
 
+func staticRunner(ctxID string, events ...models.Event) SubagentRunner {
+	return func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
+		for _, ev := range events {
+			onEvent(ev)
+		}
+		return ctxID, nil
+	}
+}
+
 func TestLuaExecutionNestedTableAndPrint(t *testing.T) {
 	out := mustCallLua(t, t.Context(), "nested.lua", `
 		io = nil
@@ -78,15 +87,6 @@ func TestLuaExecutionNestedTableAndPrint(t *testing.T) {
 	}
 	if out.Result == nil {
 		t.Fatal("expected non-nil nested table result")
-	}
-}
-
-func TestLuaCancelInfiniteLoop(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-
-	if _, err := callLua(t, ctx, "loop.lua", "while true do end"); err == nil {
-		t.Fatal("expected cancellation error for infinite Lua loop, got nil")
 	}
 }
 
@@ -109,10 +109,10 @@ func TestLuaCaptureErrors(t *testing.T) {
 		script string
 		want   error
 	}{
-		{name: "cyclic table", script: "local t = {}; t.self = t; return t", want: errLuaCyclicTable},
-		{name: "non-finite number", script: "return 0/0", want: errLuaNonFinite},
-		{name: "invalid key", script: "return {[true] = 1}", want: errLuaInvalidKey},
-		{name: "too many return values", script: "local t = {}; for i = 1, 100001 do t[i] = 1 end; return table.unpack(t)", want: errLuaResultTooLarge},
+		{"cyclic table", "local t = {}; t.self = t; return t", errLuaCyclicTable},
+		{"non-finite number", "return 0/0", errLuaNonFinite},
+		{"invalid key", "return {[true] = 1}", errLuaInvalidKey},
+		{"too many return values", "local t = {}; for i = 1, 100001 do t[i] = 1 end; return table.unpack(t)", errLuaResultTooLarge},
 		{
 			name: "exponential DAG expansion",
 			script: `
@@ -137,8 +137,7 @@ func TestLuaCaptureErrors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := callLua(t, t.Context(), "err.lua", tc.script)
-			if !errors.Is(err, tc.want) {
+			if _, err := callLua(t, t.Context(), "err.lua", tc.script); !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want errors.Is(_, %v)", err, tc.want)
 			}
 		})
@@ -159,27 +158,23 @@ func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
 	var observedEvents int
 	var observedCtxID string
 	agentTool := Agent(
-		func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
-			onEvent(&models.OutputText{Text: "first"})
-			onEvent(&models.ToolCalls{Items: []*models.ToolCall{
+		staticRunner("ctx-123",
+			&models.OutputText{Text: "first"},
+			&models.ToolCalls{Items: []*models.ToolCall{
 				{CallId: "1", Name: models.AgentToolName, Result: string(nestedOut)},
-			}})
-			onEvent(&models.TokenUsage{InputTokens: 200, InputTokensCached: 50, OutputTokens: 40, OutputTokensReasoning: 10})
-			onEvent(&models.OutputText{Text: "final "})
-			onEvent(&models.OutputText{Text: "answer"})
-			return "ctx-123", nil
-		},
+			}},
+			&models.TokenUsage{InputTokens: 200, InputTokensCached: 50, OutputTokens: 40, OutputTokensReasoning: 10},
+			&models.OutputText{Text: "final "},
+			&models.OutputText{Text: "answer"},
+		),
 		func() (func(models.Event), func(string)) {
 			return func(models.Event) { observedEvents++ }, func(ctxID string) { observedCtxID = ctxID }
 		},
 	)
 
 	out := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "go"})
-	if out.ContextId != "ctx-123" {
-		t.Fatalf("ContextId = %q, want %q", out.ContextId, "ctx-123")
-	}
-	if out.LastResponseText != "final answer" {
-		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
+	if out.ContextId != "ctx-123" || out.LastResponseText != "final answer" {
+		t.Fatalf("out = %+v, want ctx-123 / final answer", out)
 	}
 	if out.Tokens != (models.TokenUsage{InputTokens: 300, InputTokensCached: 70, OutputTokens: 70, OutputTokensReasoning: 15}) {
 		t.Fatalf("unexpected token totals: %+v", out)
@@ -218,15 +213,14 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 			t.Fatalf("int64 call failed: %v", err)
 		}
 		if !strings.Contains(string(raw), "9007199254740993") {
-			t.Fatalf("expected exact 64-bit integer in JSON output, got %s", string(raw))
+			t.Fatalf("expected exact 64-bit integer in JSON output, got %s", raw)
 		}
 	})
 
 	for _, tc := range []struct {
-		name   string
-		file   string
-		script string
+		name, file, script string
 	}{
+		{"infinite loop", "loop.lua", "while true do end"},
 		{
 			name: "pcall and coroutine cannot bypass cancellation",
 			file: "coro_cancel.lua",
@@ -264,16 +258,14 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 }
 
 func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
-	agentTool := Agent(func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
-		onEvent(&models.Log{Text: "Compacting...", Kind: models.LogSummaryStart})
-		onEvent(&models.OutputText{Text: "internal summary text"})
-		onEvent(&models.Log{Text: "Done", Kind: models.LogSummaryEnd})
-		onEvent(&models.OutputText{Text: "final answer"})
-		return "ctx-sum", nil
-	}, nil)
+	agentTool := Agent(staticRunner("ctx-sum",
+		&models.Log{Text: "Compacting...", Kind: models.LogSummaryStart},
+		&models.OutputText{Text: "internal summary text"},
+		&models.Log{Text: "Done", Kind: models.LogSummaryEnd},
+		&models.OutputText{Text: "final answer"},
+	), nil)
 
-	out := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "work"})
-	if out.LastResponseText != "final answer" {
+	if out := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "work"}); out.LastResponseText != "final answer" {
 		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
 	}
 }
@@ -320,15 +312,8 @@ func TestLuaSandboxHardening(t *testing.T) {
 
 		out := mustCallLua(t, t.Context(), "require_test.lua", script)
 		m := mustResultMap(t, out.Result)
-		if m["text_answer"] != float64(42) {
-			t.Fatalf("text_answer = %#v, want 42", m["text_answer"])
-		}
-		if m["bin_ok"] != false {
-			t.Fatalf("expected require('binmod') to fail, got result: %#v", m)
-		}
-		binErr, _ := m["bin_err"].(string)
-		if !strings.Contains(binErr, "binary") {
-			t.Fatalf("bin_err = %q, want error mentioning binary chunk", binErr)
+		if m["text_answer"] != float64(42) || m["bin_ok"] != false || !strings.Contains(fmt.Sprint(m["bin_err"]), "binary") {
+			t.Fatalf("unexpected require result: %#v", m)
 		}
 	})
 
@@ -347,12 +332,10 @@ func TestLuaSandboxHardening(t *testing.T) {
 			}
 		`)
 		m := mustResultMap(t, out.Result)
-		if m["lf_nil"] != true || m["dok"] != false {
-			t.Fatalf("expected loadfile() and dofile() to reject nil filename, got %#v", m)
-		}
-		if !strings.Contains(fmt.Sprint(m["lerr"]), "filename must be a string") ||
+		if m["lf_nil"] != true || m["dok"] != false ||
+			!strings.Contains(fmt.Sprint(m["lerr"]), "filename must be a string") ||
 			!strings.Contains(fmt.Sprint(m["derr"]), "filename must be a string") {
-			t.Fatalf("unexpected error messages: %#v", m)
+			t.Fatalf("unexpected loadfile/dofile result: %#v", m)
 		}
 	})
 }
@@ -373,11 +356,8 @@ func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
 	if err := json.Unmarshal(agentTool.InputSchema, &schema); err != nil {
 		t.Fatalf("unmarshal InputSchema: %v", err)
 	}
-	if _, ok := schema.Properties["context_id"]; !ok {
-		t.Fatalf("expected context_id property in schema: %s", string(agentTool.InputSchema))
-	}
-	if slices.Contains(schema.Required, "context_id") {
-		t.Fatalf("expected context_id to be optional, required = %v", schema.Required)
+	if _, ok := schema.Properties["context_id"]; !ok || slices.Contains(schema.Required, "context_id") {
+		t.Fatalf("expected optional context_id property in schema: %s", agentTool.InputSchema)
 	}
 
 	if out1 := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "first"}); out1.ContextId != "ctx-1" {
@@ -394,10 +374,7 @@ func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
 func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 	observedCtxID := "sentinel"
 	agentTool := Agent(
-		func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
-			onEvent(&models.OutputText{Text: "ok"})
-			return "", nil
-		},
+		staticRunner("", &models.OutputText{Text: "ok"}),
 		func() (func(models.Event), func(string)) {
 			return func(models.Event) {}, func(ctxID string) { observedCtxID = ctxID }
 		},
@@ -407,21 +384,15 @@ func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent call failed: %v", err)
 	}
-	if strings.Contains(string(raw), `"context_id"`) {
-		t.Fatalf("expected context_id to be omitted when unpersisted, got %s", string(raw))
-	}
-	if observedCtxID != "" {
-		t.Fatalf("observer ctxID = %q, want empty", observedCtxID)
+	if strings.Contains(string(raw), `"context_id"`) || observedCtxID != "" {
+		t.Fatalf("expected context_id omitted and empty observer ctxID, got raw=%s observed=%q", raw, observedCtxID)
 	}
 }
 
 func TestAgentToolCallsOnDoneOnObserverPanic(t *testing.T) {
 	onDoneCalled := false
 	agentTool := Agent(
-		func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
-			onEvent(&models.OutputText{Text: "first"})
-			return "ctx-1", nil
-		},
+		staticRunner("ctx-1", &models.OutputText{Text: "first"}),
 		func() (func(models.Event), func(string)) {
 			return func(models.Event) { panic("observer boom") }, func(string) { onDoneCalled = true }
 		},
@@ -433,11 +404,8 @@ func TestAgentToolCallsOnDoneOnObserverPanic(t *testing.T) {
 		_, _ = callTool(t, t.Context(), agentTool, models.AgentInput{Prompts: "go"})
 	}()
 
-	if recovered != "observer boom" {
-		t.Fatalf("recovered = %v, want %q", recovered, "observer boom")
-	}
-	if !onDoneCalled {
-		t.Fatal("expected onDone to be called on panic")
+	if recovered != "observer boom" || !onDoneCalled {
+		t.Fatalf("recovered = %v, onDoneCalled = %v, want observer boom / true", recovered, onDoneCalled)
 	}
 }
 

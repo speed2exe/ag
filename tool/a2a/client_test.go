@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"slices"
 	"testing"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
@@ -11,169 +12,130 @@ import (
 )
 
 func TestFilterSafeInterfaces(t *testing.T) {
-	t.Run("accepts schemeless gRPC host:port on matching host", func(t *testing.T) {
-		card := &a2acore.AgentCard{
-			SupportedInterfaces: []*a2acore.AgentInterface{
-				{URL: "localhost:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "evil.example.com:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-			},
-		}
-		if err := filterSafeInterfaces("http://localhost:8080", card); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 1 || card.SupportedInterfaces[0].URL != "localhost:50051" {
-			t.Fatalf("got interfaces %+v, want only localhost:50051", card.SupportedInterfaces)
-		}
-	})
+	const (
+		grpc     = a2acore.TransportProtocolGRPC
+		jsonrpc  = a2acore.TransportProtocolJSONRPC
+		httpjson = a2acore.TransportProtocolHTTPJSON
+	)
+	iface := func(rawURL string, binding a2acore.TransportProtocol) *a2acore.AgentInterface {
+		return &a2acore.AgentInterface{URL: rawURL, ProtocolBinding: binding}
+	}
 
-	t.Run("accepts file:// local card", func(t *testing.T) {
-		card := &a2acore.AgentCard{
-			SupportedInterfaces: []*a2acore.AgentInterface{
-				{URL: "http://127.0.0.1:8080/a2a", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
-				{URL: "javascript:alert(1)", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
+	tests := []struct {
+		name    string
+		rawURL  string
+		in      []*a2acore.AgentInterface
+		want    []*a2acore.AgentInterface
+		wantErr bool
+	}{
+		{
+			name:   "accepts schemeless gRPC host:port on matching host",
+			rawURL: "http://localhost:8080",
+			in:     []*a2acore.AgentInterface{iface("localhost:50051", grpc), iface("evil.example.com:50051", grpc)},
+			want:   []*a2acore.AgentInterface{iface("localhost:50051", grpc)},
+		},
+		{
+			name:   "accepts file:// local card",
+			rawURL: "file:///tmp/card.json",
+			in:     []*a2acore.AgentInterface{iface("http://127.0.0.1:8080/a2a", jsonrpc), iface("javascript:alert(1)", jsonrpc)},
+			want:   []*a2acore.AgentInterface{iface("http://127.0.0.1:8080/a2a", jsonrpc)},
+		},
+		{
+			name:    "https rejects http and grpc",
+			rawURL:  "https://agent.example.com",
+			in:      []*a2acore.AgentInterface{iface("http://agent.example.com/a2a", jsonrpc), iface("grpc://agent.example.com:50051", grpc)},
+			wantErr: true,
+		},
+		{
+			name:    "https rejects loopback schemeless gRPC localhost",
+			rawURL:  "https://localhost:8443",
+			in:      []*a2acore.AgentInterface{iface("localhost:50051", grpc)},
+			wantErr: true,
+		},
+		{
+			name:    "https rejects loopback schemeless gRPC 127.0.0.1",
+			rawURL:  "https://127.0.0.1:8443",
+			in:      []*a2acore.AgentInterface{iface("127.0.0.1:50051", grpc)},
+			wantErr: true,
+		},
+		{
+			name:    "https rejects loopback schemeless gRPC [::1]",
+			rawURL:  "https://[::1]:8443",
+			in:      []*a2acore.AgentInterface{iface("[::1]:50051", grpc)},
+			wantErr: true,
+		},
+		{
+			name:   "accepts schemeless gRPC on non-loopback https",
+			rawURL: "https://agent.example.com",
+			in:     []*a2acore.AgentInterface{iface("agent.example.com:50051", grpc), iface("http://agent.example.com/a2a", jsonrpc)},
+			want:   []*a2acore.AgentInterface{iface("agent.example.com:50051", grpc)},
+		},
+		{
+			name:   "rejects unix socket and invalid schemeless gRPC targets on file:// card",
+			rawURL: "file:///tmp/card.json",
+			in: []*a2acore.AgentInterface{
+				iface("unix:/var/run/docker.sock", grpc),
+				iface("dns:foo", grpc),
+				iface("example.com:50051/evil", grpc),
+				iface("example.com:0", grpc),
+				iface("example.com:65536", grpc),
+				iface("example.com:+443", grpc),
+				iface("bad/host:50051", grpc),
+				iface("bad host:50051", grpc),
+				iface("bad\nhost:50051", grpc),
+				iface("valid.example.com:50051", grpc),
 			},
-		}
-		if err := filterSafeInterfaces("file:///tmp/card.json", card); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 1 || card.SupportedInterfaces[0].URL != "http://127.0.0.1:8080/a2a" {
-			t.Fatalf("got interfaces %+v", card.SupportedInterfaces)
-		}
-	})
+			want: []*a2acore.AgentInterface{iface("valid.example.com:50051", grpc)},
+		},
+		{
+			name:    "returns error when all interfaces are rejected",
+			rawURL:  "https://good.example.com",
+			in:      []*a2acore.AgentInterface{iface("https://evil.example.com/a2a", jsonrpc), iface("unix:/var/run/docker.sock", grpc)},
+			wantErr: true,
+		},
+		{
+			name:   "rejects grpc/grpcs schemes for non-gRPC bindings while allowing http/https for gRPC",
+			rawURL: "http://agent.example.com",
+			in: []*a2acore.AgentInterface{
+				iface("grpc://agent.example.com:50051", jsonrpc),
+				iface("grpcs://agent.example.com:50051", httpjson),
+				iface("grpc://agent.example.com:50051", grpc),
+				iface("grpcs://agent.example.com:50052", grpc),
+				iface("http://agent.example.com:50053", grpc),
+				iface("https://agent.example.com:50054", grpc),
+			},
+			want: []*a2acore.AgentInterface{
+				iface("grpc://agent.example.com:50051", grpc),
+				iface("grpcs://agent.example.com:50052", grpc),
+				iface("http://agent.example.com:50053", grpc),
+				iface("https://agent.example.com:50054", grpc),
+			},
+		},
+	}
 
-	t.Run("requireTLS rejects plaintext http, grpc, and loopback schemeless gRPC", func(t *testing.T) {
-		cases := []struct {
-			name   string
-			rawURL string
-			ifaces []*a2acore.AgentInterface
-		}{
-			{
-				name:   "https rejects http and grpc",
-				rawURL: "https://agent.example.com",
-				ifaces: []*a2acore.AgentInterface{
-					{URL: "http://agent.example.com/a2a", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
-					{URL: "grpc://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				},
-			},
-			{
-				name:   "https rejects loopback schemeless gRPC localhost",
-				rawURL: "https://localhost:8443",
-				ifaces: []*a2acore.AgentInterface{
-					{URL: "localhost:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				},
-			},
-			{
-				name:   "https rejects loopback schemeless gRPC 127.0.0.1",
-				rawURL: "https://127.0.0.1:8443",
-				ifaces: []*a2acore.AgentInterface{
-					{URL: "127.0.0.1:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				},
-			},
-			{
-				name:   "https rejects loopback schemeless gRPC [::1]",
-				rawURL: "https://[::1]:8443",
-				ifaces: []*a2acore.AgentInterface{
-					{URL: "[::1]:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				},
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				card := &a2acore.AgentCard{SupportedInterfaces: tc.ifaces}
-				if err := filterSafeInterfaces(tc.rawURL, card); err == nil {
-					t.Fatalf("expected error rejecting all plaintext interfaces for %s, got interfaces %+v", tc.rawURL, card.SupportedInterfaces)
-				}
-			})
-		}
-	})
-
-	t.Run("accepts schemeless gRPC on non-loopback https", func(t *testing.T) {
-		card := &a2acore.AgentCard{
-			SupportedInterfaces: []*a2acore.AgentInterface{
-				{URL: "agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "http://agent.example.com/a2a", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
-			},
-		}
-		if err := filterSafeInterfaces("https://agent.example.com", card); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 1 || card.SupportedInterfaces[0].URL != "agent.example.com:50051" {
-			t.Fatalf("got interfaces %+v, want only agent.example.com:50051", card.SupportedInterfaces)
-		}
-	})
-
-	t.Run("rejects unix socket and invalid schemeless gRPC targets on file:// card", func(t *testing.T) {
-		card := &a2acore.AgentCard{
-			SupportedInterfaces: []*a2acore.AgentInterface{
-				{URL: "unix:/var/run/docker.sock", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "dns:foo", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "example.com:50051/evil", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "example.com:0", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "example.com:65536", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "example.com:+443", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "bad/host:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "bad host:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "bad\nhost:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "valid.example.com:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-			},
-		}
-		if err := filterSafeInterfaces("file:///tmp/card.json", card); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 1 || card.SupportedInterfaces[0].URL != "valid.example.com:50051" {
-			t.Fatalf("got interfaces %+v, want only valid.example.com:50051", card.SupportedInterfaces)
-		}
-	})
-
-	t.Run("returns error when all interfaces are rejected", func(t *testing.T) {
-		card := &a2acore.AgentCard{
-			SupportedInterfaces: []*a2acore.AgentInterface{
-				{URL: "https://evil.example.com/a2a", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
-				{URL: "unix:/var/run/docker.sock", ProtocolBinding: a2acore.TransportProtocolGRPC},
-			},
-		}
-		if err := filterSafeInterfaces("https://good.example.com", card); err == nil {
-			t.Fatal("expected error when all interfaces are rejected, got nil")
-		}
-	})
-
-	t.Run("rejects grpc/grpcs schemes for non-gRPC bindings while allowing http/https for gRPC", func(t *testing.T) {
-		card := &a2acore.AgentCard{
-			SupportedInterfaces: []*a2acore.AgentInterface{
-				{URL: "grpc://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolJSONRPC},
-				{URL: "grpcs://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolHTTPJSON},
-				{URL: "grpc://agent.example.com:50051", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "grpcs://agent.example.com:50052", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "http://agent.example.com:50053", ProtocolBinding: a2acore.TransportProtocolGRPC},
-				{URL: "https://agent.example.com:50054", ProtocolBinding: a2acore.TransportProtocolGRPC},
-			},
-		}
-		if err := filterSafeInterfaces("http://agent.example.com", card); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(card.SupportedInterfaces) != 4 {
-			t.Fatalf("got %d interfaces (%+v), want 4 gRPC interfaces", len(card.SupportedInterfaces), card.SupportedInterfaces)
-		}
-		for _, iface := range card.SupportedInterfaces {
-			if iface.ProtocolBinding != a2acore.TransportProtocolGRPC {
-				t.Fatalf("unexpected non-gRPC interface kept: %+v", iface)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &a2acore.AgentCard{SupportedInterfaces: slices.Clone(tc.in)}
+			err := filterSafeInterfaces(tc.rawURL, card)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("filterSafeInterfaces(%q) err = %v, wantErr = %v (ifaces=%+v)", tc.rawURL, err, tc.wantErr, card.SupportedInterfaces)
 			}
-		}
-	})
+			if !tc.wantErr && !slices.EqualFunc(card.SupportedInterfaces, tc.want, func(a, b *a2acore.AgentInterface) bool { return *a == *b }) {
+				t.Fatalf("got interfaces %+v, want %+v", card.SupportedInterfaces, tc.want)
+			}
+		})
+	}
 }
 
 func TestResolveClient(t *testing.T) {
-	c1 := new(a2aclient.Client)
-	c2 := new(a2aclient.Client)
+	c1, c2 := new(a2aclient.Client), new(a2aclient.Client)
 	clients := &Clients{
 		agents: []*agent{
 			{
 				URL: "https://one.example.com/",
 				Card: &a2acore.AgentCard{
-					Name: " Alpha ",
-					SupportedInterfaces: []*a2acore.AgentInterface{
-						{URL: "https://one.example.com/rpc/"},
-					},
+					Name:                " Alpha ",
+					SupportedInterfaces: []*a2acore.AgentInterface{{URL: "https://one.example.com/rpc/"}},
 				},
 				client: c1,
 			},
@@ -224,7 +186,7 @@ func TestNewToolListTasksUnmarshal(t *testing.T) {
 			return &a2acore.ListTasksResponse{}, nil
 		})
 
-	if _, err := tl.Call(context.Background(), []byte(`{"agent_url":"https://agent.example.com","contextId":"ctx-1","status":"TASK_STATE_WORKING","pageSize":10}`)); err != nil {
+	if _, err := tl.Call(t.Context(), []byte(`{"agent_url":"https://agent.example.com","contextId":"ctx-1","status":"TASK_STATE_WORKING","pageSize":10}`)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gotReq.ContextID != "ctx-1" || gotReq.Status != a2acore.TaskStateWorking || gotReq.PageSize != 10 {
@@ -242,41 +204,28 @@ func TestSafeRedirectPolicy(t *testing.T) {
 		return &http.Request{URL: u}
 	}
 
-	t.Run("allows same-host redirect and http-to-https upgrade", func(t *testing.T) {
-		via := []*http.Request{mustReq("http://example.com/a")}
-		if err := safeRedirectPolicy(mustReq("https://EXAMPLE.COM/b"), via); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
+	tests := []struct {
+		name    string
+		via     []string
+		target  string
+		wantErr bool
+	}{
+		{"allows same-host redirect and http-to-https upgrade", []string{"http://example.com/a"}, "https://EXAMPLE.COM/b", false},
+		{"rejects cross-host redirect", []string{"https://agent.example.com/.well-known/agent-card.json"}, "https://evil.example.com/card.json", true},
+		{"rejects https to http downgrade", []string{"https://agent.example.com/.well-known/agent-card.json"}, "http://agent.example.com/card.json", true},
+		{"rejects non-http(s) redirect scheme", []string{"http://agent.example.com/a"}, "file:///etc/passwd", true},
+		{"rejects redirect chain after 10 hops", slices.Repeat([]string{"https://agent.example.com/hop"}, 10), "https://agent.example.com/hop11", true},
+	}
 
-	t.Run("rejects cross-host redirect", func(t *testing.T) {
-		via := []*http.Request{mustReq("https://agent.example.com/.well-known/agent-card.json")}
-		if err := safeRedirectPolicy(mustReq("https://evil.example.com/card.json"), via); err == nil {
-			t.Fatal("expected cross-host redirect to be rejected")
-		}
-	})
-
-	t.Run("rejects https to http downgrade", func(t *testing.T) {
-		via := []*http.Request{mustReq("https://agent.example.com/.well-known/agent-card.json")}
-		if err := safeRedirectPolicy(mustReq("http://agent.example.com/card.json"), via); err == nil {
-			t.Fatal("expected https->http downgrade redirect to be rejected")
-		}
-	})
-
-	t.Run("rejects non-http(s) redirect scheme", func(t *testing.T) {
-		via := []*http.Request{mustReq("http://agent.example.com/a")}
-		if err := safeRedirectPolicy(mustReq("file:///etc/passwd"), via); err == nil {
-			t.Fatal("expected file:// redirect to be rejected")
-		}
-	})
-
-	t.Run("rejects redirect chain after 10 hops", func(t *testing.T) {
-		via := make([]*http.Request, 10)
-		for i := range via {
-			via[i] = mustReq("https://agent.example.com/hop")
-		}
-		if err := safeRedirectPolicy(mustReq("https://agent.example.com/hop11"), via); err == nil {
-			t.Fatal("expected redirect chain >= 10 to be rejected")
-		}
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			via := make([]*http.Request, len(tc.via))
+			for i, raw := range tc.via {
+				via[i] = mustReq(raw)
+			}
+			if err := safeRedirectPolicy(mustReq(tc.target), via); (err != nil) != tc.wantErr {
+				t.Fatalf("safeRedirectPolicy err = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
 }
