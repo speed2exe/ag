@@ -81,21 +81,15 @@ func (c *anthropicClient) GenerateStream(
 		}
 
 		var (
-			inputTok, cacheCreateTok, cacheReadTok, outputTok, reasoningTok int64
-			stopReason                                                      anthropic.StopReason
-			sawMessageStop                                                  bool
-			activeBlock                                                     int64
-			blockType                                                       string
-			thinking, signature                                             strings.Builder
-			pendingThoughts                                                 []anthropic.ContentBlockParamUnion
+			usage           anthropic.Usage
+			stopReason      anthropic.StopReason
+			sawMessageStop  bool
+			activeBlock     int64
+			blockType       string
+			thinking        strings.Builder
+			signature       strings.Builder
+			pendingThoughts []anthropic.ContentBlockParamUnion
 		)
-		updateUsage := func(in, cacheCreate, cacheRead, out, reasoning int64) {
-			inputTok = cmp.Or(max(in, 0), inputTok)
-			cacheCreateTok = cmp.Or(max(cacheCreate, 0), cacheCreateTok)
-			cacheReadTok = cmp.Or(max(cacheRead, 0), cacheReadTok)
-			outputTok = cmp.Or(max(out, 0), outputTok)
-			reasoningTok = cmp.Or(max(reasoning, 0), reasoningTok)
-		}
 		resetBlock := func() {
 			blockType = ""
 			thinking.Reset()
@@ -104,19 +98,19 @@ func (c *anthropicClient) GenerateStream(
 
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer func() {
+			cacheRead := max(usage.CacheReadInputTokens, 0)
 			send.usage(models.TokenUsage{
-				InputTokens:           int(inputTok + cacheCreateTok + cacheReadTok),
-				InputTokensCached:     int(cacheReadTok),
-				OutputTokens:          int(outputTok),
-				OutputTokensReasoning: int(reasoningTok),
+				InputTokens:           int(max(usage.InputTokens, 0) + max(usage.CacheCreationInputTokens, 0) + cacheRead),
+				InputTokensCached:     int(cacheRead),
+				OutputTokens:          int(max(usage.OutputTokens, 0)),
+				OutputTokensReasoning: int(max(usage.OutputTokensDetails.ThinkingTokens, 0)),
 			})
 		}()
 		if err := drainStream(ctx, stream, func() error {
 			anEvent := stream.Current()
 			switch anEvent.Type {
 			case "message_start":
-				u := anEvent.Message.Usage
-				updateUsage(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, 0)
+				usage = anEvent.Message.Usage
 			case "content_block_start":
 				cb := anEvent.ContentBlock
 				activeBlock = anEvent.Index
@@ -173,7 +167,11 @@ func (c *anthropicClient) GenerateStream(
 				}
 			case "message_delta":
 				u := anEvent.Usage
-				updateUsage(u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens, u.OutputTokens, u.OutputTokensDetails.ThinkingTokens)
+				usage.InputTokens = cmp.Or(max(u.InputTokens, 0), usage.InputTokens)
+				usage.CacheCreationInputTokens = cmp.Or(max(u.CacheCreationInputTokens, 0), usage.CacheCreationInputTokens)
+				usage.CacheReadInputTokens = cmp.Or(max(u.CacheReadInputTokens, 0), usage.CacheReadInputTokens)
+				usage.OutputTokens = cmp.Or(max(u.OutputTokens, 0), usage.OutputTokens)
+				usage.OutputTokensDetails.ThinkingTokens = cmp.Or(max(u.OutputTokensDetails.ThinkingTokens, 0), usage.OutputTokensDetails.ThinkingTokens)
 				stopReason = cmp.Or(anEvent.Delta.StopReason, stopReason)
 			case "message_stop":
 				sawMessageStop = true

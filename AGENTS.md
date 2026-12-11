@@ -68,8 +68,8 @@ go build ./... && go vet ./... && go test -race ./...
   (`sanitize.go`), and Markdown/JSON/YAML/code formatting (`markdown.go`).
 - `models/` — Sealed `Event`, `Message`, and built-in tool names & input/output
   structs (`models.go`).
-- `tool/` — `Tool` definition, `NewJSONTool`, and `SortedListFromMap`
-  (`tool.go`), and implementations:
+- `tool/` — `Tool` definition and `NewJSONTool` (`tool.go`), and
+  implementations:
   - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (inline CGo bridge,
     runner, and value decoder in `lua.go`),
     `compact` (wired via callback; does not import `core`)
@@ -78,8 +78,8 @@ go build ./... && go vet ./... && go test -race ./...
   - `tool/a2a/` — A2A client discovery, HTTP/gRPC transports & SSRF filtering
     (`client.go`), and `a2a_`-prefixed tools + message/part conversion
     (`tools.go`)
-  - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader, typed metadata
-    accessor, and instruction builder (`skill.go`)
+  - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader and instruction
+    builder (`skill.go`)
 - `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
   card path constant used by `tool/a2a` and `a2aserver`.
 - `setting/` — Settings struct, stdlib `flag.FlagSet` registration, defaults,
@@ -121,7 +121,7 @@ go build ./... && go vet ./... && go test -race ./...
   (JSON schema is derived automatically via
   `github.com/google/jsonschema-go/jsonschema` from `json` and `jsonschema`
   struct tags), and register it in `(*Runtime).NewAgent` in `app/app.go`.
-- **Prompt cache determinism**: Keep tools (`tool.SortedListFromMap`) and
+- **Prompt cache determinism**: Keep tools (sorted by `Tool.Name`) and
   instruction/skill lists sorted deterministically, and pass
   `json.Deterministic(true)` to `encoding/json/v2` `json.Marshal` calls (v2
   iterates Go maps in random order by default) so prompts and tool payloads

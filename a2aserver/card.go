@@ -150,9 +150,8 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 	usedIDs := make(map[string]bool, len(list))
 	out := make([]a2a.AgentSkill, 0, len(list))
 	for _, sk := range list {
-		meta := sk.Metadata()
-		name := cmp.Or(meta.Name, filepath.Base(filepath.Dir(sk.FilePath)))
-		desc := cmp.Or(meta.Description, fmt.Sprintf("Execute the %s skill", name))
+		name := cmp.Or(frontmatterString(sk.Frontmatter, "name"), filepath.Base(filepath.Dir(sk.FilePath)))
+		desc := cmp.Or(frontmatterString(sk.Frontmatter, "description"), fmt.Sprintf("Execute the %s skill", name))
 
 		baseID := cmp.Or(slugify(name), "skill")
 		id := baseID
@@ -161,9 +160,9 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		}
 		usedIDs[id] = true
 
-		tags := meta.Tags
-		if meta.Category != "" && !slices.Contains(tags, meta.Category) {
-			tags = append(tags, meta.Category)
+		tags := frontmatterStringSlice(sk.Frontmatter, "tags")
+		if category := frontmatterString(sk.Frontmatter, "category"); category != "" && !slices.Contains(tags, category) {
+			tags = append(tags, category)
 		}
 		if len(tags) == 0 {
 			tags = []string{"skill"}
@@ -174,8 +173,25 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 			Name:        name,
 			Description: desc,
 			Tags:        tags,
-			Examples:    meta.Examples,
+			Examples:    frontmatterStringSlice(sk.Frontmatter, "examples"),
 		})
+	}
+	return out
+}
+
+func frontmatterString(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func frontmatterStringSlice(m map[string]any, key string) []string {
+	list, _ := m[key].([]any)
+	var out []string
+	for _, item := range list {
+		s, _ := item.(string)
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
 	}
 	return out
 }

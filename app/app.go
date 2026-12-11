@@ -3,6 +3,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -178,8 +179,10 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 
 func (r *Runtime) buildCoreAgent(toolsByName map[string]*tool.Tool, instructions []string) *core.Agent {
 	agent := &core.Agent{
-		Model:        r.Model,
-		Tools:        tool.SortedListFromMap(toolsByName),
+		Model: r.Model,
+		Tools: slices.SortedFunc(maps.Values(toolsByName), func(a, b *tool.Tool) int {
+			return cmp.Compare(a.Name, b.Name)
+		}),
 		Instructions: instructions,
 	}
 	if r.Settings != nil {

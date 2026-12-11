@@ -55,34 +55,17 @@ func TestBuildInstructionsDeterministic(t *testing.T) {
 	}
 }
 
-func TestSkillMetadataAndSubsetClonesPreload(t *testing.T) {
+func TestSubsetClonesPreload(t *testing.T) {
 	s := &Skills{
 		SkillByFilePath: map[string]*Skill{
 			"/skills/demo/SKILL.md": {
-				FilePath: "/skills/demo/SKILL.md",
-				Frontmatter: map[string]any{
-					"name":        " demo ",
-					"description": " Demo skill ",
-					"category":    " dev ",
-					"tags":        []any{"go", " ", 123},
-					"examples":    []any{"run demo"},
-				},
+				FilePath:    "/skills/demo/SKILL.md",
+				Frontmatter: map[string]any{"name": "demo"},
 			},
 		},
 		PreloadSkillByFilePath: map[string]string{
 			"/preload/SKILL.md": "preloaded",
 		},
-	}
-
-	meta := s.SkillByFilePath["/skills/demo/SKILL.md"].Metadata()
-	if meta.Name != "demo" || meta.Description != "Demo skill" || meta.Category != "dev" {
-		t.Fatalf("unexpected metadata: %+v", meta)
-	}
-	if !slices.Equal(meta.Tags, []string{"go"}) {
-		t.Fatalf("unexpected tags: %v", meta.Tags)
-	}
-	if !slices.Equal(meta.Examples, []string{"run demo"}) {
-		t.Fatalf("unexpected examples: %v", meta.Examples)
 	}
 
 	sub, err := s.Subset([]string{"/skills/demo/SKILL.md"})

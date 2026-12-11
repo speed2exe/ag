@@ -3,6 +3,7 @@ package a2aserver
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,15 +79,32 @@ func TestTaskStoreAuthenticatorAndPagination(t *testing.T) {
 	}
 }
 
-func TestSkillsFromLoadedDeduplicatesIDs(t *testing.T) {
+func TestSkillsFromLoaded(t *testing.T) {
 	loaded := &skill.Skills{
 		SkillByFilePath: map[string]*skill.Skill{
-			"/a/SKILL.md": {FilePath: "/a/SKILL.md", Frontmatter: map[string]any{"name": "foo"}},
+			"/a/SKILL.md": {
+				FilePath: "/a/SKILL.md",
+				Frontmatter: map[string]any{
+					"name":        " foo ",
+					"description": " Foo skill ",
+					"category":    " dev ",
+					"tags":        []any{"go", " ", 123},
+					"examples":    []any{"run foo"},
+				},
+			},
 			"/b/SKILL.md": {FilePath: "/b/SKILL.md", Frontmatter: map[string]any{"name": "foo"}},
 			"/c/SKILL.md": {FilePath: "/c/SKILL.md", Frontmatter: map[string]any{"name": "foo-2"}},
 		},
 	}
 	got := skillsFromLoaded(loaded)
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	if got[0].Name != "foo" || got[0].Description != "Foo skill" ||
+		!slices.Equal(got[0].Tags, []string{"go", "dev"}) ||
+		!slices.Equal(got[0].Examples, []string{"run foo"}) {
+		t.Fatalf("unexpected first skill: %+v", got[0])
+	}
 	seen := make(map[string]bool)
 	for _, s := range got {
 		if seen[s.ID] {

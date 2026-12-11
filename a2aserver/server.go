@@ -51,7 +51,6 @@ type Server struct {
 	executor     *agentExecutor
 
 	closeOnce sync.Once
-	closed    chan struct{}
 }
 
 // New initializes stores, binds network listeners, constructs the AgentCard(s),
@@ -100,9 +99,9 @@ func New(rt *app.Runtime, logFn func(string)) (srv *Server, err error) {
 		strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/"),
 		"http://"+normalizeListenAddr(httpLn.Addr().String()),
 	)
-	grpcTarget := strings.TrimSpace(s.A2aServerGrpcURL)
-	if grpcTarget == "" && grpcLn != nil {
-		grpcTarget = normalizeListenAddr(grpcLn.Addr().String())
+	var grpcTarget string
+	if grpcLn != nil {
+		grpcTarget = cmp.Or(strings.TrimSpace(s.A2aServerGrpcURL), normalizeListenAddr(grpcLn.Addr().String()))
 	}
 
 	agent := rt.NewAgent(app.AgentOptions{
@@ -205,7 +204,6 @@ func New(rt *app.Runtime, logFn func(string)) (srv *Server, err error) {
 		grpcListener: grpcLn,
 		grpcServer:   grpcSrv,
 		executor:     executor,
-		closed:       make(chan struct{}),
 	}, nil
 }
 
@@ -260,25 +258,22 @@ func (s *Server) Serve(ctx context.Context) error {
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
+		defer cancel()
 		if err := s.httpServer.Serve(s.httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			httpErr = fmt.Errorf("HTTP server error: %w", err)
-			cancel()
 		}
 	})
 
 	if s.grpcServer != nil && s.grpcListener != nil {
 		wg.Go(func() {
+			defer cancel()
 			if err := s.grpcServer.Serve(s.grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 				grpcErr = fmt.Errorf("gRPC server error: %w", err)
-				cancel()
 			}
 		})
 	}
 
-	select {
-	case <-serveCtx.Done():
-	case <-s.closed:
-	}
+	<-serveCtx.Done()
 	_ = s.Close()
 	wg.Wait()
 	return errors.Join(httpErr, grpcErr)
@@ -287,11 +282,6 @@ func (s *Server) Serve(ctx context.Context) error {
 // Close stops the server and closes any bound listeners.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
-		defer func() {
-			if s.closed != nil {
-				close(s.closed)
-			}
-		}()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 

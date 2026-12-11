@@ -53,7 +53,6 @@ func newTestServer(t *testing.T, handler http.Handler, exec *agentExecutor) *Ser
 		httpListener: ln,
 		httpServer:   &http.Server{Handler: handler},
 		executor:     exec,
-		closed:       make(chan struct{}),
 	}
 }
 

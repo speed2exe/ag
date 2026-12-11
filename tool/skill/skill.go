@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -41,51 +40,9 @@ type Skill struct {
 	FilePath    string         `json:"file_path"`   // discovered path to the SKILL.md file
 }
 
-// SkillMetadata holds commonly used typed fields extracted from a Skill's
-// YAML frontmatter.
-type SkillMetadata struct {
-	Name        string
-	Description string
-	Category    string
-	Tags        []string
-	Examples    []string
-}
-
-// Metadata extracts typed frontmatter fields from s, ignoring missing or
-// non-matching field types.
-func (s *Skill) Metadata() SkillMetadata {
-	if s == nil {
-		return SkillMetadata{}
-	}
-	return SkillMetadata{
-		Name:        frontmatterString(s.Frontmatter, "name"),
-		Description: frontmatterString(s.Frontmatter, "description"),
-		Category:    frontmatterString(s.Frontmatter, "category"),
-		Tags:        frontmatterStringSlice(s.Frontmatter, "tags"),
-		Examples:    frontmatterStringSlice(s.Frontmatter, "examples"),
-	}
-}
-
-func frontmatterString(m map[string]any, key string) string {
-	s, _ := m[key].(string)
-	return strings.TrimSpace(s)
-}
-
-func frontmatterStringSlice(m map[string]any, key string) []string {
-	list, _ := m[key].([]any)
-	var out []string
-	for _, item := range list {
-		s, _ := item.(string)
-		if t := strings.TrimSpace(s); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
 // Sorted returns on-demand skills ordered deterministically by FilePath.
 func (s *Skills) Sorted() []*Skill {
-	if s == nil || len(s.SkillByFilePath) == 0 {
+	if s == nil {
 		return nil
 	}
 	return slices.SortedFunc(maps.Values(s.SkillByFilePath), func(a, b *Skill) int {

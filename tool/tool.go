@@ -1,17 +1,14 @@
 // Package tool defines the Tool interface struct shared by built-in, MCP,
 // A2A, and server-injected tools, along with helpers for building typed JSON
-// tools and deterministically sorting tool collections.
+// tools.
 package tool
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
-	"maps"
-	"slices"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -25,14 +22,6 @@ type Tool struct {
 	Description string
 	InputSchema []byte
 	Call        func(ctx context.Context, args []byte) ([]byte, error)
-}
-
-// SortedListFromMap returns all tools in toolsByName sorted by Tool.Name so
-// system/tool prompt prefixes stay deterministic for LLM prompt caching.
-func SortedListFromMap(toolsByName map[string]*Tool) []*Tool {
-	return slices.SortedFunc(maps.Values(toolsByName), func(a, b *Tool) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
 }
 
 // NewJSONTool constructs a Tool whose InputSchema is automatically derived from

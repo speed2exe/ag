@@ -163,7 +163,7 @@ func Lua() *tool.Tool {
 // and restricts chunk loaders to text mode.
 const luaSandboxScript = `
 local install_hook = ...
-local stdout, select, tostring, concat, error, type = io.stdout, select, tostring, table.concat, error, type
+local stdout, select, tostring, concat, error, assert, type = io.stdout, select, tostring, table.concat, error, assert, type
 debug, package.loaded.debug, os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil
 package.cpath = ''
 package.searchers[3], package.searchers[4] = nil
@@ -202,11 +202,7 @@ local function safe_loadfile(filename, mode, ...)
 	return orig_loadfile(filename, 't', ...)
 end
 loadfile = safe_loadfile
-function dofile(filename)
-	local fn, err = safe_loadfile(filename)
-	if not fn then error(err, 2) end
-	return fn()
-end
+function dofile(filename) return assert(safe_loadfile(filename))() end
 local pkg, searchpath = package, package.searchpath
 package.searchers[2] = function(name)
 	local filename, err = searchpath(name, pkg.path)
@@ -241,7 +237,7 @@ func readLuaFile(file *C.FILE) (string, error) {
 		return "", nil
 	}
 	buf := make([]byte, min(n, maxOutputBytes))
-	if C.fread(unsafe.Pointer(unsafe.SliceData(buf)), 1, C.size_t(len(buf)), file) != C.size_t(len(buf)) || C.ferror(file) != 0 {
+	if C.fread(unsafe.Pointer(unsafe.SliceData(buf)), 1, C.size_t(len(buf)), file) != C.size_t(len(buf)) {
 		return "", errLuaReadOutput
 	}
 	if n > maxOutputBytes {

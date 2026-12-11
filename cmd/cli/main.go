@@ -56,7 +56,7 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		defer cancel()
 
 		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, subObs.active.Print)
-		subObs.finish(subObs.active, nextCtxId)
+		subObs.finish(nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
 		}
@@ -151,8 +151,8 @@ func newSubagentObserver(p *printer.Printer) *subagentObserver {
 	return &subagentObserver{p: p, active: render.NewEventPrinter(p)}
 }
 
-func (o *subagentObserver) finish(ep *render.EventPrinter, ctxID string) {
-	ep.FinishCurrentOutput()
+func (o *subagentObserver) finish(ctxID string) {
+	o.active.FinishCurrentOutput()
 	if ctxID != "" {
 		o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
 	}
@@ -168,7 +168,7 @@ func (o *subagentObserver) observe() (func(models.Event), func(string)) {
 	var once sync.Once
 	return ep.Print, func(ctxID string) {
 		once.Do(func() {
-			o.finish(ep, ctxID)
+			o.finish(ctxID)
 			o.p.UnIndent()
 			o.active = prev
 		})

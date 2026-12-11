@@ -16,8 +16,6 @@ const (
 	defaultAPIKeyHeader  = "X-API-Key"
 	schemeNameBearerAuth = a2a.SecuritySchemeName("bearerAuth")
 	schemeNameAPIKeyAuth = a2a.SecuritySchemeName("apiKeyAuth")
-	authUserNameBearer   = "bearer"
-	authUserNameAPIKey   = "apikey"
 )
 
 // authConfig configures and enforces optional Bearer token and/or API key
@@ -73,7 +71,7 @@ func (c authConfig) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *
 			scheme, rest, ok := strings.Cut(strings.TrimSpace(raw), " ")
 			return ok && strings.EqualFold(scheme, "Bearer") && constantTimeEqual(strings.TrimSpace(rest), c.bearerToken)
 		}) {
-			callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameBearer, nil)
+			callCtx.User = a2asrv.NewAuthenticatedUser("bearer", nil)
 			return ctx, nil, nil
 		}
 	}
@@ -82,7 +80,7 @@ func (c authConfig) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *
 		if slices.ContainsFunc(vals, func(raw string) bool {
 			return constantTimeEqual(strings.TrimSpace(raw), c.apiKey)
 		}) {
-			callCtx.User = a2asrv.NewAuthenticatedUser(authUserNameAPIKey, nil)
+			callCtx.User = a2asrv.NewAuthenticatedUser("apikey", nil)
 			return ctx, nil, nil
 		}
 	}

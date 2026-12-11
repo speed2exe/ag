@@ -69,9 +69,13 @@ func (s *geminiStreamState) fnCallIndex(index int) int {
 	return slices.IndexFunc(s.fnCalls, func(c *pendingFnCall) bool { return c.index == index })
 }
 
+func (s *geminiStreamState) emitFnCall(c *pendingFnCall) {
+	s.emit.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
+}
+
 func (s *geminiStreamState) flushAllFnCalls() {
 	for _, c := range s.fnCalls {
-		s.emit.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
+		s.emitFnCall(c)
 	}
 	s.fnCalls = nil
 }
@@ -208,7 +212,7 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 		if i := s.fnCallIndex(d.StepStop.Index); i >= 0 {
 			c := s.fnCalls[i]
 			s.fnCalls = slices.Delete(s.fnCalls, i, i+1)
-			s.emit.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
+			s.emitFnCall(c)
 		}
 	case d.InteractionCompletedEvent != nil:
 		interaction := d.InteractionCompletedEvent.Interaction

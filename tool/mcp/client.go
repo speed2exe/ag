@@ -240,10 +240,13 @@ func convertGoSDKTool(session *mcp.ClientSession, serverName string, mt *mcp.Too
 		Description: mt.Description,
 		InputSchema: schema,
 		Call: func(ctx context.Context, args []byte) ([]byte, error) {
-			var arguments map[string]any
-			if len(bytes.TrimSpace(args)) > 0 {
-				if err := json.Unmarshal(args, &arguments); err != nil {
-					return nil, fmt.Errorf("failed to unmarshal tool arguments: %w", err)
+			var arguments any
+			if raw := jsontext.Value(bytes.TrimSpace(args)); len(raw) > 0 {
+				if !raw.IsValid() || (raw.Kind() != '{' && raw.Kind() != 'n') {
+					return nil, errors.New("failed to unmarshal tool arguments: expected JSON object")
+				}
+				if raw.Kind() == '{' {
+					arguments = raw
 				}
 			}
 			result, err := session.CallTool(ctx, &mcp.CallToolParams{
