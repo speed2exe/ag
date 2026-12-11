@@ -182,10 +182,10 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 			}
 			switch ev := e.(type) {
 			case *models.OutputText:
-				r.emitAlways(ev)
+				r.onEvent(ev)
 				sb.WriteString(ev.Text)
 			case *models.TokenUsage, *models.OutputReasoning:
-				r.emitAlways(ev)
+				r.onEvent(ev)
 			case *models.OutputErr:
 				sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
 			}
@@ -193,7 +193,7 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 	}
 
 	endLog := func(status string) {
-		r.emitAlways(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
+		r.onEvent(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
 	}
 	if ctx.Err() != nil {
 		endLog("Cancelled")

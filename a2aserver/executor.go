@@ -177,44 +177,42 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			return
 		}
 
-		var finalEv a2a.Event
+		emitFinal := func(ev a2a.Event) {
+			sink.stopped = true
+			yield(ev, nil)
+		}
 		if sink.err != nil {
 			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", sink.err)
 			clientMsg := genericFailureMessage
 			if errors.Is(sink.err, errJSONResponseTooLarge) {
 				clientMsg = sink.err.Error()
 			}
-			if !sink.finish(true) {
-				return
+			if sink.finish(true) {
+				errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
+				emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
 			}
-			errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
-			finalEv = a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg)
-		} else {
-			if nextAgCtxID != "" && e.store != nil {
-				if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
-					slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
-				}
-			}
-			if runCtx.Err() != nil {
-				return
-			}
-			if req := sink.inputReq.Load(); req != nil {
-				// Avoid duplicating the clarification question as a separate "response"
-				// artifact if nothing has been streamed out yet; if an artifact was
-				// already started, finalize it cleanly with LastChunk=true.
-				if sink.artifactID != "" && !sink.finish(false) {
-					return
-				}
-				finalEv = buildInputRequiredEvent(execCtx, outputMediaType, req)
-			} else {
-				if !sink.finish(false) {
-					return
-				}
-				finalEv = a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil)
+			return
+		}
+		if nextAgCtxID != "" && e.store != nil {
+			if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
+				slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 			}
 		}
-		sink.stopped = true
-		yield(finalEv, nil)
+		if runCtx.Err() != nil {
+			return
+		}
+		if req := sink.inputReq.Load(); req != nil {
+			// Avoid duplicating the clarification question as a separate "response"
+			// artifact if nothing has been streamed out yet; if an artifact was
+			// already started, finalize it cleanly with LastChunk=true.
+			if sink.artifactID == "" || sink.finish(false) {
+				emitFinal(buildInputRequiredEvent(execCtx, outputMediaType, req))
+			}
+			return
+		}
+		if sink.finish(false) {
+			emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
+		}
 	}
 }
 
