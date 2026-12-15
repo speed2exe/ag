@@ -317,11 +317,12 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 	probeTool := &tool.Tool{
 		Name: "probe",
 		Call: func(ctx context.Context, _ []byte) ([]byte, error) {
-			checks.priorAllowed = isTurnContextAllowed(ctx, "prior-1")
-			checks.subPrevAllowed = isTurnContextAllowed(ctx, "sub-from-prev-turn")
-			checks.unrelatedAllowed = isTurnContextAllowed(ctx, "unrelated")
-			turnFromContext(ctx).allowContext("minted-this-turn")
-			checks.mintedAllowed = isTurnContextAllowed(ctx, "minted-this-turn")
+			turn := turnFromContext(ctx)
+			checks.priorAllowed = turn.allowsContext("prior-1")
+			checks.subPrevAllowed = turn.allowsContext("sub-from-prev-turn")
+			checks.unrelatedAllowed = turn.allowsContext("unrelated")
+			turn.allowContext("minted-this-turn")
+			checks.mintedAllowed = turn.allowsContext("minted-this-turn")
 			return []byte("ok"), nil
 		},
 	}
@@ -339,7 +340,7 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 	if !checks.priorAllowed || !checks.subPrevAllowed || !checks.mintedAllowed || checks.unrelatedAllowed {
 		t.Fatalf("unexpected scope checks: %+v", checks)
 	}
-	if isTurnContextAllowed(t.Context(), "prior-1") {
+	if turnFromContext(t.Context()).allowsContext("prior-1") {
 		t.Fatal("expected bare context without active turn not to allow any context")
 	}
 }

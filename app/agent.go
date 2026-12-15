@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"fmt"
+	"iter"
 	"log/slog"
 	"slices"
 	"strings"
@@ -40,11 +41,6 @@ func turnFromContext(ctx context.Context) *turnRunner {
 	return r
 }
 
-func isTurnContextAllowed(ctx context.Context, contextId string) bool {
-	r := turnFromContext(ctx)
-	return r != nil && contextId != "" && r.ctxScope[contextId]
-}
-
 // turnRunner holds all mutable state for a single Agent.Run invocation.
 // All steps, tool calls, and event callbacks run sequentially on one goroutine.
 type turnRunner struct {
@@ -72,6 +68,10 @@ func (r *turnRunner) allowContext(contextId string) {
 	r.ctxScope[contextId] = true
 }
 
+func (r *turnRunner) allowsContext(contextId string) bool {
+	return r != nil && contextId != "" && r.ctxScope[contextId]
+}
+
 func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
 	if ctx.Err() != nil {
 		return false
@@ -86,38 +86,34 @@ func (r *turnRunner) warnf(ctx context.Context, format string, args ...any) {
 	r.emit(ctx, &models.Log{Text: msg, Warn: true})
 }
 
+func agentOutputs(items []*models.ToolCall) iter.Seq[models.AgentOutput] {
+	return func(yield func(models.AgentOutput) bool) {
+		for _, tc := range items {
+			if tc == nil || tc.Name != models.AgentToolName {
+				continue
+			}
+			var out models.AgentOutput
+			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && !yield(out) {
+				return
+			}
+		}
+	}
+}
+
 func (r *turnRunner) initHistory(ctxId string, messages []models.Message) {
 	if ctxId != "" {
 		r.allowContext(ctxId)
 	}
 	for _, msg := range messages {
-		tcs, ok := msg.(*models.ToolCalls)
-		if !ok || tcs == nil {
-			continue
-		}
-		for _, tc := range tcs.Items {
-			if tc == nil || tc.Name != models.AgentToolName {
-				continue
-			}
-			var out models.AgentOutput
-			if err := json.Unmarshal([]byte(tc.Result), &out); err == nil && out.ContextId != "" {
-				r.allowContext(out.ContextId)
+		if tcs, ok := msg.(*models.ToolCalls); ok && tcs != nil {
+			for out := range agentOutputs(tcs.Items) {
+				if out.ContextId != "" {
+					r.allowContext(out.ContextId)
+				}
 			}
 		}
 	}
 	r.messages = dropLeadingNonUserMessages(messages)
-}
-
-func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
-	if r.agent.Store == nil || ctxId == "" {
-		return
-	}
-	messages, err := r.agent.Store.LoadContext(ctxId)
-	if err != nil {
-		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
-		return
-	}
-	r.initHistory(ctxId, messages)
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
@@ -129,7 +125,13 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 		return ""
 	}
 	runner := newTurnRunner(a, onEvent)
-	runner.loadHistory(ctx, ctxId)
+	if a.Store != nil && ctxId != "" {
+		if messages, err := a.Store.LoadContext(ctxId); err != nil {
+			runner.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
+		} else {
+			runner.initHistory(ctxId, messages)
+		}
+	}
 	return runner.run(ctx, prompt)
 }
 

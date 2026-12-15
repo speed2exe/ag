@@ -42,25 +42,31 @@ func fencedCodeBlock(lang, body string) string {
 	return fence + lang + "\n" + body + "\n" + fence
 }
 
-func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", nil
-	}
-	width := max(0, termWidth)
+func renderWithGlamour(width int, s string) (string, error) {
 	rendererMu.Lock()
+	defer rendererMu.Unlock()
 	if cachedRenderer == nil || cachedWidth != width {
 		r, err := glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
 		if err != nil {
-			rendererMu.Unlock()
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
 		cachedWidth, cachedRenderer = width, r
 	}
 	rendered, err := cachedRenderer.Render(s)
-	rendererMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
+	}
+	return rendered, nil
+}
+
+func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	rendered, err := renderWithGlamour(max(0, termWidth), s)
+	if err != nil {
+		return "", err
 	}
 	rendered = sanitizeANSI(rendered, true)
 

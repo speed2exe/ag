@@ -332,6 +332,9 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 		return !ok || (requireTLS && !useTLS) || (!isFileCard && !strings.EqualFold(host, baseHost))
 	})
 	if len(card.SupportedInterfaces) == 0 {
+		if isFileCard {
+			return errors.New("no supported interfaces with valid endpoints")
+		}
 		return fmt.Errorf("no supported interfaces match configured host %q", baseHost)
 	}
 	return nil

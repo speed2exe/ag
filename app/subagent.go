@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -126,14 +125,8 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 				textBuf.Reset()
 			}
 			lastErr = nil
-			for _, tc := range e.Items {
-				if tc.Name != models.AgentToolName {
-					continue
-				}
-				var subOut models.AgentOutput
-				if err := json.Unmarshal([]byte(tc.Result), &subOut); err == nil {
-					tokens.Add(subOut.Tokens)
-				}
+			for subOut := range agentOutputs(e.Items) {
+				tokens.Add(subOut.Tokens)
 			}
 		case *models.OutputErr:
 			lastErr = e
@@ -168,7 +161,7 @@ func (r *Runtime) loadSubagentHistory(ctx context.Context, contextId string, res
 	}
 	// Check session/lineage scope before querying the store so
 	// unauthorized callers cannot probe arbitrary context IDs.
-	if restrictContexts && !isTurnContextAllowed(ctx, contextId) {
+	if restrictContexts && !turnFromContext(ctx).allowsContext(contextId) {
 		return nil, fmt.Errorf("context %q not found or not accessible", contextId)
 	}
 	messages, err := r.Store.LoadContext(contextId)
