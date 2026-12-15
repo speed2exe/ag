@@ -263,3 +263,54 @@ func assertEmptyInputError(t *testing.T, c Model, hits *int, msgs ...models.Mess
 		t.Fatalf("empty input event = %T, want *models.OutputErr", evs[0])
 	}
 }
+
+func TestThoughtCacheFIFOEviction(t *testing.T) {
+	var cache thoughtCache[int]
+	const extra = 5
+	for i := range maxCachedThoughts + extra {
+		cache.put(fmt.Sprintf("k%d", i), []int{i})
+	}
+	for i := range extra {
+		if got := cache.get(fmt.Sprintf("k%d", i)); got != nil {
+			t.Fatalf("expected oldest key k%d evicted, got %v", i, got)
+		}
+	}
+	for i := extra; i < maxCachedThoughts+extra; i++ {
+		if got := cache.get(fmt.Sprintf("k%d", i)); len(got) != 1 || got[0] != i {
+			t.Fatalf("key k%d = %v, want [%d]", i, got, i)
+		}
+	}
+}
+
+func TestRunStreamPropagatesEmitPanicAndSkipsCanceledFn(t *testing.T) {
+	t.Run("already canceled context skips fn", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		called := false
+		runStream(ctx, func(ev models.Event) {
+			t.Fatalf("unexpected event: %#v", ev)
+		}, func(eventSender) error {
+			called = true
+			return nil
+		})
+		if called {
+			t.Fatal("expected fn not to run when ctx is already canceled")
+		}
+	})
+
+	t.Run("panic inside caller emit propagates", func(t *testing.T) {
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			runStream(t.Context(), func(models.Event) {
+				panic("caller boom")
+			}, func(emit eventSender) error {
+				emit(&models.OutputText{Text: "hi"})
+				return nil
+			})
+		}()
+		if caught != "caller boom" {
+			t.Fatalf("recovered = %v, want %q", caught, "caller boom")
+		}
+	})
+}

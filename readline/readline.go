@@ -135,7 +135,7 @@ static int signal_getc(FILE *stream) {
 			return abort_ch;
 		}
 
-		int n = poll(fds, nfds, -1);
+		int n = poll(fds, nfds, nfds == 2 ? -1 : 100);
 		if (n < 0) {
 			if (errno == EINTR) {
 				continue;
@@ -177,7 +177,7 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 
 	rl_catch_signals = 0;
 	rl_catch_sigwinch = 0;
-	got_sigs = 0;
+	atomic_store(&got_sigs, 0);
 	rl_last_func = NULL;
 	action.sa_handler = native_signal_handler;
 	action.sa_flags = SA_ONSTACK;
@@ -195,10 +195,10 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	int sig = got_sigs & AG_SIG_ABORT;
-	if (sig != 0 && line != NULL && rl_last_func != rl_newline) {
-		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
-		// '\n' without running rl_newline; advance one line.
+	int sig = atomic_load(&got_sigs) & AG_SIG_ABORT;
+	if (sig != 0 && rl_last_func != rl_newline) {
+		// Modal states (e.g. Ctrl+R incremental search) or EOF-unwound readers
+		// (e.g. bracketed paste) exit without running rl_newline; advance one line.
 		rl_crlf();
 	}
 	*sig_out = sig;
@@ -234,11 +234,14 @@ func ReadLine(prompt string) (string, error) {
 	var sig C.int
 	line := C.read_line_with_signals(promptCStr, &sig)
 	defer C.free(unsafe.Pointer(line))
-	if sig&C.AG_SIG_TERM != 0 || line == nil {
+	if sig&C.AG_SIG_TERM != 0 {
 		return "", io.EOF
 	}
 	if sig&C.AG_SIG_INT != 0 {
 		return "", ErrInterrupt
+	}
+	if line == nil {
+		return "", io.EOF
 	}
 
 	return C.GoString(line), nil

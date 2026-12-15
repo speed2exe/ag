@@ -3,12 +3,14 @@ package a2a
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"testing"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
+	"github.com/a2aproject/a2a-go/v2/a2aclient/agentcard"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 )
 
@@ -271,6 +273,74 @@ func TestParseAgentCard(t *testing.T) {
 			}
 			if len(card.SupportedInterfaces) != 1 || *card.SupportedInterfaces[0] != tc.want {
 				t.Fatalf("SupportedInterfaces = %+v, want [%+v]", card.SupportedInterfaces, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseInterfaceEndpointAuthorityAndPortValidation(t *testing.T) {
+	const (
+		grpc    = a2acore.TransportProtocolGRPC
+		jsonrpc = a2acore.TransportProtocolJSONRPC
+	)
+	for _, tc := range []struct {
+		raw      string
+		protocol a2acore.TransportProtocol
+		wantOK   bool
+	}{
+		{"grpc://agent.example.com:50051", grpc, true},
+		{"https://agent.example.com:50051/", grpc, true},
+		{"grpc://user:pass@agent.example.com:50051", grpc, false},
+		{"grpc://agent.example.com:50051/evil", grpc, false},
+		{"grpc://agent.example.com:50051?a=1", grpc, false},
+		{"grpc://agent.example.com:0", grpc, false},
+		{"grpc://agent.example.com:65536", grpc, false},
+		{"https://agent.example.com:0/rpc", jsonrpc, false},
+		{"https://agent.example.com:65536/rpc", jsonrpc, false},
+		{"https://agent.example.com:8443/rpc?x=1", jsonrpc, true},
+	} {
+		_, _, _, ok := parseInterfaceEndpoint(tc.raw, tc.protocol)
+		if ok != tc.wantOK {
+			t.Errorf("parseInterfaceEndpoint(%q, %q) ok=%v, want %v", tc.raw, tc.protocol, ok, tc.wantOK)
+		}
+	}
+}
+
+func TestResolveCardFallbackOnlyOn404Or405(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		primaryCode  int
+		wantFallback bool
+	}{
+		{"falls back on 404", http.StatusNotFound, true},
+		{"falls back on 405", http.StatusMethodNotAllowed, true},
+		{"does not fall back on 500", http.StatusInternalServerError, false},
+		{"does not fall back on 401", http.StatusUnauthorized, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyHits := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case legacyAgentCardPath:
+					legacyHits++
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"name":"legacy","url":"http://127.0.0.1/rpc"}`))
+				default:
+					http.Error(w, "nope", tc.primaryCode)
+				}
+			}))
+			defer srv.Close()
+
+			resolver := &agentcard.Resolver{Client: srv.Client(), CardParser: parseAgentCard}
+			card, err := resolveCard(t.Context(), resolver, srv.URL)
+			if tc.wantFallback {
+				if err != nil || card == nil || card.Name != "legacy" || legacyHits != 1 {
+					t.Fatalf("got card=%v err=%v legacyHits=%d, want legacy card with 1 fallback hit", card, err, legacyHits)
+				}
+			} else {
+				if err == nil || legacyHits != 0 {
+					t.Fatalf("got card=%v err=%v legacyHits=%d, want error with 0 fallback hits", card, err, legacyHits)
+				}
 			}
 		})
 	}

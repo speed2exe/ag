@@ -86,7 +86,7 @@ func (c *geminiClient) GenerateStream(
 			return errors.New("interaction error: empty response stream")
 		}
 
-		state := geminiStreamState{thoughts: &c.thoughts, emit: send}
+		state := geminiStreamState{thoughts: &c.thoughts, send: send}
 		defer func() {
 			send.usage(state.totalUsage())
 		}()
@@ -110,15 +110,15 @@ type pendingFnCall struct {
 
 type geminiStreamState struct {
 	thoughts          *thoughtCache[interactions.Step]
-	emit              eventSender
+	send              eventSender
 	pendingThoughts   []interactions.Step
 	committedUsage    models.TokenUsage
 	hopUsage          models.TokenUsage
 	hopEnded          bool
 	terminalCompleted bool
 
-	// Buffers per-index function calls in arrival order until step.stop (or
-	// conflicting step / EOF) so OutputFnCall and OutputFnArgs are emitted
+	// Buffers per-index function calls in arrival order until step.stop (or a
+	// conflicting step / interaction completion) so OutputFnCall and OutputFnArgs are emitted
 	// contiguously without interleaving across parallel calls or leaking stale
 	// state across hops.
 	fnCalls []*pendingFnCall
@@ -135,7 +135,7 @@ func (s *geminiStreamState) fnCallIndex(index int) int {
 }
 
 func (s *geminiStreamState) emitFnCall(c *pendingFnCall) {
-	s.emit.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
+	s.send.fnCall(c.callID, c.name, cmp.Or(c.deltaArgs.String(), c.startArgs))
 }
 
 func (s *geminiStreamState) flushAllFnCalls() {
@@ -151,20 +151,28 @@ func (s *geminiStreamState) totalUsage() models.TokenUsage {
 	return tot
 }
 
+func (s *geminiStreamState) commitHopUsage() {
+	s.committedUsage.Add(s.hopUsage)
+	s.hopUsage = models.TokenUsage{}
+	s.hopEnded = false
+}
+
 func (s *geminiStreamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
 	if u != nil {
-		s.hopUsage = cmp.Or(models.TokenUsage{
-			InputTokens:           deref(u.TotalInputTokens),
-			InputTokensCached:     deref(u.TotalCachedTokens),
-			OutputTokens:          deref(u.TotalOutputTokens),
-			OutputTokensReasoning: deref(u.TotalThoughtTokens),
-		}, s.hopUsage)
+		setPositive(&s.hopUsage.InputTokens, deref(u.TotalInputTokens))
+		setPositive(&s.hopUsage.InputTokensCached, deref(u.TotalCachedTokens))
+		setPositive(&s.hopUsage.OutputTokens, deref(u.TotalOutputTokens))
+		setPositive(&s.hopUsage.OutputTokensReasoning, deref(u.TotalThoughtTokens))
 	}
 	switch status {
 	case interactions.InteractionSseEventInteractionStatusRequiresContinuation:
 		s.flushAllFnCalls()
-		s.hopEnded = true
 		s.terminalCompleted = false
+		if isCompletedEvent {
+			s.commitHopUsage()
+		} else {
+			s.hopEnded = true
+		}
 	case interactions.InteractionSseEventInteractionStatusFailed,
 		interactions.InteractionSseEventInteractionStatusCancelled,
 		interactions.InteractionSseEventInteractionStatusIncomplete,
@@ -185,9 +193,7 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 	}
 	d := ev.Data
 	if s.hopEnded && (d.InteractionCreatedEvent != nil || d.StepStart != nil || d.StepDelta != nil || d.StepStop != nil) {
-		s.committedUsage.Add(s.hopUsage)
-		s.hopUsage = models.TokenUsage{}
-		s.hopEnded = false
+		s.commitHopUsage()
 	}
 	switch {
 	case d.StepStart != nil:
@@ -196,10 +202,10 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 		delta := d.StepDelta.Delta
 		switch {
 		case delta.TextDelta != nil:
-			s.emit.text(delta.TextDelta.Text)
+			s.send.text(delta.TextDelta.Text)
 		case delta.ThoughtSummaryDelta != nil:
 			if thought := delta.ThoughtSummaryDelta.GetContentText(); thought != nil {
-				s.emit.reasoning(thought.Text)
+				s.send.reasoning(thought.Text)
 			}
 		case delta.ThoughtSignatureDelta != nil:
 			s.addThoughtSignature(delta.ThoughtSignatureDelta.Signature)
@@ -238,13 +244,13 @@ func (s *geminiStreamState) handleStepStart(start *interactions.StepStart) error
 		s.addThoughtSignature(thought.Signature)
 		for _, item := range thought.Summary {
 			if item.TextContent != nil {
-				s.emit.reasoning(item.TextContent.Text)
+				s.send.reasoning(item.TextContent.Text)
 			}
 		}
 	case start.Step.ModelOutputStep != nil:
 		for _, item := range start.Step.ModelOutputStep.Content {
 			if item.TextContent != nil {
-				s.emit.text(item.TextContent.Text)
+				s.send.text(item.TextContent.Text)
 			}
 		}
 	case start.Step.FunctionCallStep != nil:

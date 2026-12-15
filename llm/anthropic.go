@@ -202,12 +202,6 @@ func (s *anthropicStreamState) tokenUsage() models.TokenUsage {
 	}
 }
 
-func setPositive(dst *int64, v int64) {
-	if v > 0 {
-		*dst = v
-	}
-}
-
 // canEnableThinking reports whether extended thinking can be safely enabled for
 // msgs under Anthropic's Messages API constraints:
 //   - the final message cannot be an assistant prefill, and
@@ -229,10 +223,7 @@ func canEnableThinking(msgs []anthropic.MessageParam) bool {
 				return true
 			}
 		case anthropic.MessageParamRoleAssistant:
-			if !hasLeadingThought(m.Content) &&
-				slices.ContainsFunc(m.Content, func(b anthropic.ContentBlockParamUnion) bool {
-					return b.OfToolUse != nil
-				}) {
+			if !hasLeadingThought(m.Content) {
 				return false
 			}
 		}
@@ -264,33 +255,35 @@ func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowTo
 		toolCalls: func(items []*models.ToolCall) {
 			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-			for i, tc := range items {
-				if !allowToolBlocks {
+			if !allowToolBlocks {
+				for _, tc := range items {
 					useBlocks = append(useBlocks, anthropic.NewTextBlock(
 						fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, normalizeToolArgsJSON(tc.Args)),
 					))
 					resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
 						fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
 					))
-					continue
 				}
-				if cached := c.thoughts.get(tc.CallId); len(cached) > 0 {
-					// Anthropic requires initial thinking/redacted_thinking blocks at
-					// the beginning of the assistant turn ahead of any text/tool_use.
-					if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
-						res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
-					} else {
-						useBlocks = append(useBlocks, cached...)
+			} else {
+				for i, tc := range items {
+					if cached := c.thoughts.get(tc.CallId); len(cached) > 0 {
+						// Anthropic requires initial thinking/redacted_thinking blocks at
+						// the beginning of the assistant turn ahead of any text/tool_use.
+						if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
+							res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
+						} else {
+							useBlocks = append(useBlocks, cached...)
+						}
 					}
-				}
-				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, parseToolArgsMap(tc.Args), tc.Name))
-				if tc.Result == "" {
-					// Avoid anthropic.NewToolResultBlock emitting an empty text block.
-					resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
-						OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
-					})
-				} else {
-					resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
+					useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, parseToolArgsMap(tc.Args), tc.Name))
+					if tc.Result == "" {
+						// Avoid anthropic.NewToolResultBlock emitting an empty text block.
+						resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
+							OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
+						})
+					} else {
+						resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
+					}
 				}
 			}
 			appendRole(anthropic.MessageParamRoleAssistant, useBlocks...)

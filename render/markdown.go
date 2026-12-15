@@ -29,10 +29,11 @@ var (
 		return style
 	}()
 
-	rendererMu     sync.Mutex
-	cachedWidth    int
-	cachedRenderer *glamour.TermRenderer
+	rendererMu      sync.Mutex
+	rendererByWidth = map[int]*glamour.TermRenderer{}
 )
+
+const maxCachedRenderers = 8
 
 func fencedCodeBlock(lang, body string) string {
 	fence := "```"
@@ -45,14 +46,19 @@ func fencedCodeBlock(lang, body string) string {
 func renderWithGlamour(width int, s string) (string, error) {
 	rendererMu.Lock()
 	defer rendererMu.Unlock()
-	if cachedRenderer == nil || cachedWidth != width {
-		r, err := glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
+	r := rendererByWidth[width]
+	if r == nil {
+		var err error
+		r, err = glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
 		if err != nil {
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
-		cachedWidth, cachedRenderer = width, r
+		if len(rendererByWidth) >= maxCachedRenderers {
+			clear(rendererByWidth)
+		}
+		rendererByWidth[width] = r
 	}
-	rendered, err := cachedRenderer.Render(s)
+	rendered, err := r.Render(s)
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}
@@ -72,12 +78,9 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 
 	// Trim trailing spaces from each line and drop empty boundary lines in one pass.
 	lines := strings.Split(rendered, "\n")
-	start, end := 0, 0
-	if trimLeft {
-		start = -1
-	}
+	start, end := -1, 0
 	for i, line := range lines {
-		lines[i] = trimANSISpace(line, start == -1)
+		lines[i] = trimANSISpace(line, trimLeft && start == -1)
 		if lines[i] != "" {
 			if start == -1 {
 				start = i

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -72,16 +73,17 @@ func (c *openaiClient) GenerateStream(
 		}
 		stream := c.client.Responses.NewStreaming(ctx, params)
 		var (
-			refusal   string
-			completed bool
-			usage     responses.ResponseUsage
+			refusal      string
+			refusalDelta strings.Builder
+			completed    bool
+			usage        responses.ResponseUsage
 		)
 		defer func() {
 			send.usage(models.TokenUsage{
-				InputTokens:           int(usage.InputTokens),
-				InputTokensCached:     int(usage.InputTokensDetails.CachedTokens),
-				OutputTokens:          int(usage.OutputTokens),
-				OutputTokensReasoning: int(usage.OutputTokensDetails.ReasoningTokens),
+				InputTokens:           int(max(usage.InputTokens, 0)),
+				InputTokensCached:     int(max(usage.InputTokensDetails.CachedTokens, 0)),
+				OutputTokens:          int(max(usage.OutputTokens, 0)),
+				OutputTokensReasoning: int(max(usage.OutputTokensDetails.ReasoningTokens, 0)),
 			})
 		}()
 		if err := drainStream(ctx, stream, func() error {
@@ -89,8 +91,10 @@ func (c *openaiClient) GenerateStream(
 			switch ev.Type {
 			case "response.output_text.delta":
 				send.text(ev.Delta.OfString)
+			case "response.refusal.delta":
+				refusalDelta.WriteString(ev.Delta.OfString)
 			case "response.refusal.done":
-				refusal = ev.Refusal
+				refusal = cmp.Or(ev.Refusal, refusal)
 			case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 				send.reasoning(ev.Delta.OfString)
 			case "response.output_item.done":
@@ -100,8 +104,8 @@ func (c *openaiClient) GenerateStream(
 			case "response.completed":
 				completed = true
 				usage = ev.Response.Usage
-				if refusal != "" {
-					return fmt.Errorf("response refused: %s", refusal)
+				if msg := cmp.Or(refusal, refusalDelta.String()); msg != "" {
+					return fmt.Errorf("response refused: %s", msg)
 				}
 			case "response.incomplete":
 				usage = ev.Response.Usage

@@ -163,6 +163,9 @@ func isTextualMediaType(mediaType string) bool {
 func formatRelatedTasks(tasks []*a2a.Task) string {
 	var sb strings.Builder
 	appendParts := func(prefix string, parts a2a.ContentParts) {
+		if sb.Len() >= maxRelatedTasksBytes {
+			return
+		}
 		if txt, err := formatMessageParts(parts); err == nil && txt != "" {
 			writeCapped(&sb, prefix+txt, maxRelatedTasksBytes)
 		}
@@ -178,7 +181,7 @@ func formatRelatedTasks(tasks []*a2a.Task) string {
 			sb.WriteString("\n... (referenced tasks truncated)")
 			break
 		}
-		fmt.Fprintf(&sb, "\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State)
+		writeCapped(&sb, fmt.Sprintf("\n- Task %s (context=%s, state=%s)", t.ID, t.ContextID, t.Status.State), maxRelatedTasksBytes)
 		if t.Status.Message != nil {
 			appendParts("\n  Status message: ", t.Status.Message.Parts)
 		}

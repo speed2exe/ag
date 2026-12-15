@@ -40,22 +40,12 @@ func (c *cappedBuffer) String() string {
 	return c.buf.String()
 }
 
-type bashInput struct {
-	Command string `json:"command"`
-}
-
-type bashOutput struct {
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	ExitCode int    `json:"exit_code"`
-}
-
 // Bash returns the built-in shell execution tool ("bash -c <command>").
 func Bash() *tool.Tool {
 	return tool.NewJSONTool(
 		models.BashToolName,
 		`Runs a bash command (bash -c <cmd>).`,
-		func(ctx context.Context, input *bashInput) (*bashOutput, error) {
+		func(ctx context.Context, input *models.BashInput) (*models.BashOutput, error) {
 			cmd := exec.CommandContext(ctx, "bash", "-c", input.Command)
 			cmd.WaitDelay = 5 * time.Second
 			configureCmdProcessGroup(cmd)
@@ -71,12 +61,16 @@ func Bash() *tool.Tool {
 				}
 				if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 					exitCode = exitErr.ExitCode()
-				} else if !errors.Is(err, exec.ErrWaitDelay) {
+				} else if errors.Is(err, exec.ErrWaitDelay) {
+					if cmd.Cancel != nil {
+						_ = cmd.Cancel()
+					}
+				} else {
 					return nil, fmt.Errorf("failed to run bash command: %w", err)
 				}
 			}
 
-			return &bashOutput{
+			return &models.BashOutput{
 				Stdout:   stdoutBuf.String(),
 				Stderr:   stderrBuf.String(),
 				ExitCode: exitCode,

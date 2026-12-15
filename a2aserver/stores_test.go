@@ -48,7 +48,7 @@ func TestKeyedLockCancelAndEviction(t *testing.T) {
 
 func TestTaskStoreAuthenticatorAndPagination(t *testing.T) {
 	ts := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
-		Authenticator: taskStoreAuthenticator(true),
+		Authenticator: authConfig{bearerToken: "tok"}.taskStoreAuthenticator(),
 	})
 
 	unauthCtx := t.Context()
@@ -241,5 +241,38 @@ func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	}
 	if _, _, ok := exec.startRun(t.Context(), "t2"); ok {
 		t.Fatal("expected startRun to reject after shutdown")
+	}
+}
+
+func TestValidatedPushConfigStoreRejectsEmptyHostname(t *testing.T) {
+	s := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
+	if _, err := s.Save(t.Context(), "t1", &a2a.PushConfig{URL: "http://:8080/hook"}); !errors.Is(err, a2a.ErrInvalidParams) {
+		t.Fatalf("Save(empty hostname) err = %v, want ErrInvalidParams", err)
+	}
+}
+
+func TestCloneCardIndependence(t *testing.T) {
+	orig := &a2a.AgentCard{
+		Name:                 "agent",
+		DefaultInputModes:    []string{"text/plain"},
+		DefaultOutputModes:   []string{"text/plain"},
+		SupportedInterfaces:  []*a2a.AgentInterface{{URL: "https://a.example/rpc"}},
+		Skills:               []a2a.AgentSkill{{ID: "s1", Tags: []string{"t1"}}},
+		SecuritySchemes:      a2a.NamedSecuritySchemes{"bearer": a2a.HTTPAuthSecurityScheme{Scheme: "bearer"}},
+		SecurityRequirements: []a2a.SecurityRequirements{{"bearer": {}}},
+	}
+	cp := cloneCard(orig)
+	cp.DefaultInputModes[0] = "mutated"
+	cp.SupportedInterfaces[0].URL = "https://b.example/rpc"
+	cp.Skills[0].Tags[0] = "mutated"
+	cp.SecuritySchemes["other"] = a2a.APIKeySecurityScheme{Name: "x"}
+	cp.SecurityRequirements[0]["bearer"] = []string{"scope"}
+
+	if orig.DefaultInputModes[0] != "text/plain" ||
+		orig.SupportedInterfaces[0].URL != "https://a.example/rpc" ||
+		orig.Skills[0].Tags[0] != "t1" ||
+		len(orig.SecuritySchemes) != 1 ||
+		len(orig.SecurityRequirements[0]["bearer"]) != 0 {
+		t.Fatalf("cloneCard aliased original card: %+v", orig)
 	}
 }

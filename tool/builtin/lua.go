@@ -125,7 +125,7 @@ static const char *ag_lua_run(
 		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
 	}
 	if (status != LUA_OK) {
-		const char *msg = lua_tostring(sess->state, -1);
+		const char *msg = luaL_tolstring(sess->state, -1, NULL);
 		err = msg != NULL ? msg : "unknown Lua error";
 	}
 
@@ -215,30 +215,18 @@ package.searchers[2] = function(name)
 end
 `
 
-type luaInput struct {
-	Name   string `json:"name"`
-	Script string `json:"script"`
-}
-
-type luaOutput struct {
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
-	Result any    `json:"result,omitempty"`
-}
-
-var errLuaReadOutput = errors.New("failed to execute Lua script: failed to read Lua output buffers")
-
 func readLuaFile(file *C.FILE) (string, error) {
+	const readErr = "failed to execute Lua script: failed to read Lua output buffers"
 	n := int64(C.ag_lua_file_len(file))
 	if n < 0 {
-		return "", errLuaReadOutput
+		return "", errors.New(readErr)
 	}
 	if n == 0 {
 		return "", nil
 	}
 	buf := make([]byte, min(n, maxOutputBytes))
 	if C.fread(unsafe.Pointer(unsafe.SliceData(buf)), 1, C.size_t(len(buf)), file) != C.size_t(len(buf)) {
-		return "", errLuaReadOutput
+		return "", errors.New(readErr)
 	}
 	if n > maxOutputBytes {
 		return string(buf) + outputTruncatedSuffix, nil
@@ -246,7 +234,7 @@ func readLuaFile(file *C.FILE) (string, error) {
 	return string(buf), nil
 }
 
-func executeLua(ctx context.Context, input *luaInput) (*luaOutput, error) {
+func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
 	// C.CString requires NUL-free script names.
 	if strings.IndexByte(input.Name, 0) >= 0 {
 		return nil, errors.New("Lua script name contains a NUL byte")
@@ -288,7 +276,7 @@ func executeLua(ctx context.Context, input *luaInput) (*luaOutput, error) {
 		return nil, err
 	}
 
-	return &luaOutput{
+	return &models.LuaOutput{
 		Stdout: stdout,
 		Stderr: stderr,
 		Result: result,
@@ -338,15 +326,15 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 		bytes: luaMaxResultBytes,
 	}
 	if resultCount == 1 {
-		return d.readValue(-1, 0)
+		return d.readValue(1, 0)
 	}
 	values := make([]any, resultCount)
-	for index := range values {
-		val, err := d.readValue(C.int(index+1), 0)
+	for i := range values {
+		val, err := d.readValue(C.int(i+1), 0)
 		if err != nil {
 			return nil, err
 		}
-		values[index] = val
+		values[i] = val
 	}
 	return values, nil
 }
@@ -421,23 +409,21 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 	defer C.lua_settop(d.state, top)
 	C.lua_pushnil(d.state)
 	for C.lua_next(d.state, absoluteIndex) != 0 {
+		var (
+			strKey string
+			intKey int
+			isStr  bool
+		)
 		switch C.lua_type(d.state, -2) {
 		case C.LUA_TSTRING:
 			if arr != nil {
 				return nil, errLuaMixedTable
 			}
-			key, err := d.readString(-2)
-			if err != nil {
+			var err error
+			if strKey, err = d.readString(-2); err != nil {
 				return nil, err
 			}
-			val, err := d.readValue(-1, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			if obj == nil {
-				obj = make(map[string]any)
-			}
-			obj[key] = val
+			isStr = true
 		case C.LUA_TNUMBER:
 			var isInt C.int
 			n := int64(C.lua_tointegerx(d.state, -2, &isInt))
@@ -447,16 +433,24 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 			if obj != nil {
 				return nil, errLuaMixedTable
 			}
-			val, err := d.readValue(-1, depth+1)
-			if err != nil {
-				return nil, err
+			intKey = int(n)
+		default:
+			return nil, errLuaInvalidKey
+		}
+		val, err := d.readValue(-1, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		if isStr {
+			if obj == nil {
+				obj = make(map[string]any)
 			}
+			obj[strKey] = val
+		} else {
 			if arr == nil {
 				arr = make(map[int]any)
 			}
-			arr[int(n)] = val
-		default:
-			return nil, errLuaInvalidKey
+			arr[intKey] = val
 		}
 		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
 	}

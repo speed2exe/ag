@@ -75,7 +75,7 @@ func runSSE(t *testing.T, c *geminiClient, stream []*interactions.InteractionSSE
 	var events []models.Event
 	state := geminiStreamState{
 		thoughts: &c.thoughts,
-		emit:     func(ev models.Event) { events = append(events, ev) },
+		send:     func(ev models.Event) { events = append(events, ev) },
 	}
 	for i, ev := range stream {
 		if err := state.handleSSEEvent(ev); err != nil {
@@ -322,5 +322,36 @@ func TestGeminiMalformedFunctionCallStepIgnoredAndPreservesThoughts(t *testing.T
 	}
 	if cached := c.thoughts.get("c1"); len(cached) != 1 {
 		t.Fatalf("expected preserved thought cached under c1, got len=%d", len(cached))
+	}
+}
+
+func TestGeminiMultiHopUsageMergesAndCommitsPerHop(t *testing.T) {
+	const (
+		doneCont = interactions.InteractionSseEventInteractionStatusRequiresContinuation
+		doneOK   = interactions.InteractionSseEventInteractionStatusCompleted
+	)
+	c := &geminiClient{}
+	_, state := runSSE(t, c, []*interactions.InteractionSSEStreamEvent{
+		interactionCreated("hop-1"),
+		statusUpdate("hop-1", interactions.InteractionStatusUpdateStatusInProgress, &interactions.Usage{
+			TotalInputTokens:  new(100),
+			TotalCachedTokens: new(25),
+		}),
+		interactionCompleted("hop-1", doneCont, &interactions.Usage{
+			TotalOutputTokens:  new(40),
+			TotalThoughtTokens: new(10),
+		}),
+		interactionCreated("hop-2"),
+		interactionCompleted("hop-2", doneOK, geminiUsage(50, 5, 20, 3)),
+	})
+	state.commitHopUsage()
+	want := models.TokenUsage{
+		InputTokens:           150,
+		InputTokensCached:     30,
+		OutputTokens:          60,
+		OutputTokensReasoning: 13,
+	}
+	if state.totalUsage() != want {
+		t.Fatalf("totalUsage = %+v, want %+v", state.totalUsage(), want)
 	}
 }

@@ -220,3 +220,39 @@ func TestRenderTextStripsHTMLEntityEscapesPreservesSGR(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderMarkdownLeadingBlankTrimAndCommandFormatting(t *testing.T) {
+	t.Run("strips leading blank lines in markdown mode", func(t *testing.T) {
+		out, err := renderMarkdown(80, "# Title\n\nBody", false)
+		if err != nil {
+			t.Fatalf("renderMarkdown: %v", err)
+		}
+		plain := xansi.Strip(out)
+		if strings.HasPrefix(plain, "\n") {
+			t.Fatalf("expected leading blank lines stripped, got %q", plain)
+		}
+	})
+
+	t.Run("formatCommandOutput separators", func(t *testing.T) {
+		got := xansi.Strip(formatCommandOutput(2, "", "hello", nil))
+		if got != " 2  hello" {
+			t.Fatalf("exit+stdout = %q, want %q", got, " 2  hello")
+		}
+		got = xansi.Strip(formatCommandOutput(0, "warn", "", map[string]int{"a": 1}))
+		if got != " warn \n{\"a\":1}" {
+			t.Fatalf("stderr+result = %q, want %q", got, " warn \n{\"a\":1}")
+		}
+	})
+
+	t.Run("OutputText and Summary do not coalesce", func(t *testing.T) {
+		var buf bytes.Buffer
+		ep := NewEventPrinter(NewPrinter(&buf))
+		ep.Print(&models.OutputText{Text: "answer"})
+		ep.Print(&models.Summary{Text: "summary"})
+		ep.FinishCurrentOutput()
+		plain := xansi.Strip(buf.String())
+		if !strings.Contains(plain, "answer\n") || !strings.Contains(plain, "summary\n") {
+			t.Fatalf("expected separated OutputText and Summary lines, got %q", plain)
+		}
+	})
+}

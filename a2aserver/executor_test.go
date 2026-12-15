@@ -39,7 +39,7 @@ func newTestStores(t *testing.T) (*taskstore.InMemory, *store.Store) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
-		Authenticator: taskStoreAuthenticator(false),
+		Authenticator: authConfig{}.taskStoreAuthenticator(),
 	}), st
 }
 
@@ -348,5 +348,70 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 					sink.err, sink.stopped, len(*artifacts), sink.artifactID, sink.buf.Len())
 			}
 		})
+	}
+}
+
+func TestRequestInputStopsAgentLoopImmediately(t *testing.T) {
+	var modelCalls atomic.Int32
+	model := stubModel(func(_ context.Context, emit func(models.Event)) {
+		call := modelCalls.Add(1)
+		if call > 1 {
+			emit(&models.OutputText{Text: "unexpected second turn"})
+			return
+		}
+		emit(&models.OutputFnCall{CallId: "call-1", Name: requestInputToolName})
+		emit(&models.OutputFnArgs{Args: `{"prompt":"Which environment?"}`})
+	})
+
+	_, st := newTestStores(t)
+	ag := &app.Agent{
+		Model: model,
+		Store: st,
+		Tools: []*tool.Tool{requestInputTool()},
+	}
+	exec := newAgentExecutor(ag, st, []string{defaultOutputMimeType})
+
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("deploy it"))
+	sendReq := &a2a.SendMessageRequest{Message: msg}
+	ctx, _, err := exec.Before(t.Context(), nil, &a2asrv.Request{Payload: sendReq})
+	if err != nil {
+		t.Fatalf("Before: %v", err)
+	}
+
+	execCtx := &a2asrv.ExecutorContext{
+		TaskID:              "task-1",
+		ContextID:           "ctx-1",
+		Message:             msg,
+		AcceptedOutputModes: []string{defaultOutputMimeType},
+	}
+	var finalStatus *a2a.TaskStatusUpdateEvent
+	for ev, err := range exec.Execute(ctx, execCtx) {
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if su, ok := ev.(*a2a.TaskStatusUpdateEvent); ok {
+			finalStatus = su
+		}
+	}
+
+	if got := modelCalls.Load(); got != 1 {
+		t.Fatalf("modelCalls = %d, want 1", got)
+	}
+	if finalStatus == nil || finalStatus.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("final status = %#v, want TaskStateInputRequired", finalStatus)
+	}
+	ctxID, err := st.GetSession(a2aSessionPrefix + scopedContextKey(ctx, "ctx-1"))
+	if err != nil || ctxID == "" {
+		t.Fatalf("expected persisted session mapping, got (%q, %v)", ctxID, err)
+	}
+	msgs, err := st.LoadContext(ctxID)
+	if err != nil {
+		t.Fatalf("LoadContext: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("saved messages len = %d, want 2 (UserPrompt + ToolCalls)", len(msgs))
+	}
+	if _, ok := msgs[1].(*models.ToolCalls); !ok {
+		t.Fatalf("msgs[1] = %T, want *models.ToolCalls", msgs[1])
 	}
 }

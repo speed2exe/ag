@@ -31,7 +31,7 @@ const (
 
 const a2aSystemInstruction = `You are serving requests over the A2A (Agent2Agent) protocol.
 - Provide clear, self-contained responses to the caller's request.
-- If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + requestInputToolName + ` tool with the exact question, then end your turn without calling further tools so the task transitions to input-required state and the caller can reply on the same task.`
+- If you need clarification, confirmation, or missing information from the caller before you can complete the task, call the ` + requestInputToolName + ` tool with the exact question to pause the task in input-required state so the caller can reply on the same task.`
 
 var (
 	errServerShuttingDown   = errors.New("server shutting down")
@@ -72,8 +72,16 @@ func newAgentExecutor(
 	}
 }
 
+type preparedSendKey struct{}
+
+type preparedSend struct {
+	outputMediaType string
+	msgText         string
+}
+
 // Before validates SendMessage / SendStreamingMessage parameters (output modes,
-// message parts, non-empty content) before a2asrv mutates any stored task.
+// message parts, non-empty content) before a2asrv mutates any stored task and
+// attaches the prepared result to ctx so Execute does not repeat the work.
 func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
 	if req == nil {
 		return ctx, nil, nil
@@ -86,7 +94,7 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message)
+	outputMediaType, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -94,7 +102,10 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no usable content: %w", a2a.ErrInvalidParams)
 	}
-	return ctx, nil, nil
+	return context.WithValue(ctx, preparedSendKey{}, preparedSend{
+		outputMediaType: outputMediaType,
+		msgText:         msgText,
+	}), nil, nil
 }
 
 // Execute runs one agent turn for execCtx and emits A2A lifecycle, artifact,
@@ -106,23 +117,28 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 }
 
 func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorContext, yield func(a2a.Event, error) bool) {
-	outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
-	if err != nil {
-		yield(nil, err)
-		return
-	}
-	prompt, err := assemblePrompt(execCtx, msgText)
-	if err != nil {
-		yield(nil, err)
-		return
-	}
-
 	runCtx, cleanupRun, ok := e.startRun(ctx, execCtx.TaskID)
 	if !ok {
 		yield(nil, errServerShuttingDown)
 		return
 	}
 	defer cleanupRun()
+
+	prep, hasPrep := ctx.Value(preparedSendKey{}).(preparedSend)
+	if !hasPrep {
+		var err error
+		prep.outputMediaType, prep.msgText, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+	}
+	outputMediaType := prep.outputMediaType
+	prompt, err := assemblePrompt(execCtx, prep.msgText)
+	if err != nil {
+		yield(nil, err)
+		return
+	}
 
 	streamCtx, cancelStream := context.WithCancel(runCtx)
 	defer cancelStream()
@@ -327,6 +343,12 @@ func (a *artifactSink) handle(rawEv models.Event) {
 		}
 		a.pending = ev.Text
 	case *models.ToolCalls:
+		if a.inputReq != nil {
+			// Stop the agent loop immediately after recording the tool call so no
+			// extra LLM turn or follow-up tool calls run before input-required.
+			a.stopStream()
+			return
+		}
 		// In JSON mode, discard intermediate preamble text before tool calls so it
 		// does not corrupt the final step's JSON payload.
 		if a.outputMediaType == jsonOutputMimeType && a.buf.Len() > 0 {
@@ -465,9 +487,8 @@ func requestInputTool() *tool.Tool {
 	}
 	return tool.NewJSONTool(
 		requestInputToolName,
-		"Request follow-up input from the A2A client and pause the current task in TASK_STATE_INPUT_REQUIRED state. "+
-			"Use this when you cannot complete the request without clarification, confirmation, or missing information from the caller. "+
-			"After calling this tool, stop calling additional tools and present the question clearly.",
+		"Request follow-up input from the A2A client and immediately pause the current task in TASK_STATE_INPUT_REQUIRED state. "+
+			"Use this when you cannot complete the request without clarification, confirmation, or missing information from the caller.",
 		func(ctx context.Context, in *requestInputInput) (*output, error) {
 			prompt := strings.TrimSpace(in.Prompt)
 			if prompt == "" {
@@ -479,7 +500,7 @@ func requestInputTool() *tool.Tool {
 			}
 			*req = &requestInputInput{Prompt: prompt, Metadata: in.Metadata}
 			return &output{
-				Message: "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
+				Message: "Input request recorded; pausing task in input-required state.",
 			}, nil
 		},
 	)

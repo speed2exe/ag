@@ -108,6 +108,31 @@ const (
 	LuaToolName   = "lua"
 )
 
+// BashInput is the JSON input accepted by the bash built-in tool.
+type BashInput struct {
+	Command string `json:"command"`
+}
+
+// BashOutput is the JSON output returned by the bash built-in tool.
+type BashOutput struct {
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	ExitCode int    `json:"exit_code"`
+}
+
+// LuaInput is the JSON input accepted by the lua built-in tool.
+type LuaInput struct {
+	Name   string `json:"name"`
+	Script string `json:"script"`
+}
+
+// LuaOutput is the JSON output returned by the lua built-in tool.
+type LuaOutput struct {
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+	Result any    `json:"result,omitzero"`
+}
+
 // AgentOutput is the JSON output returned by the agent built-in tool.
 type AgentOutput struct {
 	ContextId        string     `json:"context_id,omitempty"`

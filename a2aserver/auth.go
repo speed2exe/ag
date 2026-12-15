@@ -102,7 +102,8 @@ func authenticatedUser(ctx context.Context) string {
 	return ""
 }
 
-func taskStoreAuthenticator(requireAuth bool) taskstore.Authenticator {
+func (c authConfig) taskStoreAuthenticator() taskstore.Authenticator {
+	requireAuth := c.enabled()
 	return func(ctx context.Context) (string, error) {
 		if user := authenticatedUser(ctx); user != "" {
 			return user, nil

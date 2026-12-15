@@ -1,7 +1,6 @@
 package render
 
 import (
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
@@ -25,6 +24,7 @@ type outputKind int
 const (
 	outputNone outputKind = iota
 	outputText
+	outputSummary
 	outputReasoning
 	outputFnCall
 	outputFnArgs
@@ -50,6 +50,7 @@ type EventPrinter struct {
 
 	totalTokens models.TokenUsage
 	spinStop    chan struct{}
+	spinDone    chan struct{}
 }
 
 // NewEventPrinter returns an EventPrinter writing to p.
@@ -61,11 +62,11 @@ func (ep *EventPrinter) spin() {
 	if !ep.printer.IsTTY() || ep.spinStop != nil {
 		return
 	}
-	stop := make(chan struct{})
-	ep.spinStop = stop
+	stop, done := make(chan struct{}), make(chan struct{})
+	ep.spinStop, ep.spinDone = stop, done
 	start := time.Now()
 	go func() {
-		defer close(stop)
+		defer close(done)
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
 		printElapsed := func(suffix string) {
@@ -87,9 +88,9 @@ func (ep *EventPrinter) spin() {
 
 func (ep *EventPrinter) stopSpinner() {
 	if ep.spinStop != nil {
-		ep.spinStop <- struct{}{}
-		<-ep.spinStop
-		ep.spinStop = nil
+		close(ep.spinStop)
+		<-ep.spinDone
+		ep.spinStop, ep.spinDone = nil, nil
 	}
 }
 
@@ -128,8 +129,14 @@ func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 			ep.toolCallName = ""
 			ep.printer.Print(Reset, "\n")
 		}
-	case outputText:
-		if text := ep.takeRewrite(); text == "" || !ep.rewriteTTY(text, text, 0, false, "markdown", badge(bgWhite)) {
+	case outputText, outputSummary:
+		if text := ep.takeRewrite(); text == "" || !ep.rewriteTTY(rewriteSpec{
+			rawText:     text,
+			markdown:    text,
+			prefix:      badge(bgWhite),
+			prefixWidth: badgeWidth,
+			errLabel:    "markdown",
+		}) {
 			ep.printer.Print("\n")
 		}
 	case outputFnArgs:
@@ -144,8 +151,8 @@ func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 	}
 }
 
-func (ep *EventPrinter) printText(text string) {
-	ep.enterOutput(outputText, badge(bgWhite))
+func (ep *EventPrinter) printMarkdownStream(kind outputKind, text string) {
+	ep.enterOutput(kind, badge(bgWhite))
 	safe := sanitizeTerminal(text)
 	ep.appendRewrite(safe)
 	ep.printer.Print(safe)
@@ -167,9 +174,9 @@ func (ep *EventPrinter) Print(event models.Event) {
 
 	switch e := event.(type) {
 	case *models.OutputText:
-		ep.printText(e.Text)
+		ep.printMarkdownStream(outputText, e.Text)
 	case *models.Summary:
-		ep.printText(e.Text)
+		ep.printMarkdownStream(outputSummary, e.Text)
 	case *models.OutputReasoning:
 		ep.enterOutput(outputReasoning, badge(bgBrightBlack), colorBrightBlack)
 		ep.printer.Print(sanitizeTerminal(e.Reasoning))
@@ -221,16 +228,26 @@ func (ep *EventPrinter) FinishCurrentOutput() {
 	ep.enterOutput(outputNone)
 }
 
-func (ep *EventPrinter) rewriteTTY(rawText, markdown string, extraCols int, trimLeft bool, errLabel, prefix string) bool {
+type rewriteSpec struct {
+	rawText     string
+	markdown    string
+	prefix      string
+	prefixWidth int // visual columns of inline prefix on line 1 (0 if prefix ends with \n)
+	extraCols   int // visual columns of raw header preceding rawText on line 1 (beyond badgeWidth)
+	trimLeft    bool
+	errLabel    string
+}
+
+func (ep *EventPrinter) rewriteTTY(spec rewriteSpec) bool {
 	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
-	rendered, err := renderMarkdown(termWidth-leftOffset, markdown, trimLeft)
+	rendered, err := renderMarkdown(termWidth-leftOffset-spec.prefixWidth, spec.markdown, spec.trimLeft)
 	if err != nil {
-		slog.Error("failed to render output", "kind", errLabel, "err", err)
+		slog.Error("failed to render output", "kind", spec.errLabel, "err", err)
 		return false
 	}
-	lines := countTextLines(rawText, termWidth, leftOffset, badgeWidth+leftOffset+extraCols)
+	lines := countTextLines(spec.rawText, termWidth, leftOffset, badgeWidth+leftOffset+spec.extraCols)
 	clear := strings.Repeat(clearLine+up1Line, lines) + clearLine + "\r"
-	ep.printer.Print(clear, prefix, rendered, Reset, "\n")
+	ep.printer.Print(clear, spec.prefix, rendered, Reset, "\n")
 	return true
 }
 
@@ -284,38 +301,48 @@ func unmarshalJSON[T any](raw, label string) (T, bool) {
 	return v, true
 }
 
+func formatCommandOutput(exitCode int, stderr, stdout string, result any) string {
+	var sb strings.Builder
+	if exitCode != 0 {
+		fmt.Fprintf(&sb, "%s %v %s", bgRed, exitCode, Reset)
+	}
+	if stderr != "" {
+		fmt.Fprintf(&sb, "%s %s %s", ColorRed, sanitizeTerminal(stderr), Reset)
+	}
+	if stdout != "" {
+		if exitCode != 0 && stderr == "" {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(sanitizeTerminal(stdout))
+	}
+	if result != nil {
+		if bs, err := json.Marshal(result, json.Deterministic(true)); err == nil {
+			if stdout != "" || stderr != "" {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(sanitizeTerminal(string(bs)))
+		}
+	}
+	return sb.String()
+}
+
 func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 	printResult := func(s string) {
 		ep.printer.Print(colorGreen, "< ", Reset, strings.TrimRightFunc(s, unicode.IsSpace), "\n")
 	}
 	switch toolCall.Name {
-	case models.BashToolName, models.LuaToolName:
-		type cmdOut struct {
-			Stdout   string         `json:"stdout"`
-			Stderr   string         `json:"stderr"`
-			ExitCode int            `json:"exit_code"`
-			Result   jsontext.Value `json:"result"`
+	case models.BashToolName:
+		if out, ok := unmarshalJSON[models.BashOutput](toolCall.Result, "bash output"); ok {
+			printResult(formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil))
+			return
 		}
-		if out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output"); parsed {
-			var sb strings.Builder
-			if out.ExitCode != 0 {
-				fmt.Fprintf(&sb, "%s %v %s", bgRed, out.ExitCode, Reset)
-			}
-			if out.Stderr != "" {
-				fmt.Fprintf(&sb, "%s %s %s", ColorRed, sanitizeTerminal(out.Stderr), Reset)
-			}
-			sb.WriteString(sanitizeTerminal(out.Stdout))
-			if k := out.Result.Kind(); k != 0 && k != 'n' {
-				if out.Stdout != "" {
-					sb.WriteByte('\n')
-				}
-				sb.WriteString(sanitizeTerminal(string(out.Result)))
-			}
-			printResult(sb.String())
+	case models.LuaToolName:
+		if out, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); ok {
+			printResult(formatCommandOutput(0, out.Stderr, out.Stdout, out.Result))
 			return
 		}
 	case models.AgentToolName:
-		if out, parsed := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); parsed {
+		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
 			// Subagent output was already streamed interactively via SubagentObserver;
 			// only roll its token usage into the parent total.
 			ep.totalTokens.Add(out.Tokens)
@@ -332,22 +359,31 @@ func (ep *EventPrinter) rewriteFnArgs() bool {
 	if rawArgs == "" {
 		return false
 	}
-	type codeArgs struct {
-		Command string `json:"command"`
-		Name    string `json:"name"`
-		Script  string `json:"script"`
-	}
-	in, parsed := unmarshalJSON[codeArgs](rawArgs, toolName+" input")
-	if !parsed {
+	var code, header string
+	var prefixWidth int
+	switch toolName {
+	case models.BashToolName:
+		in, ok := unmarshalJSON[models.BashInput](rawArgs, "bash input")
+		if !ok {
+			return false
+		}
+		code, header, prefixWidth = in.Command, colorBlue+"$ "+Reset, badgeWidth
+	case models.LuaToolName:
+		in, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input")
+		if !ok {
+			return false
+		}
+		code, header = in.Script, ColorPurple+"$ "+sanitizeTerminal(in.Name)+Reset+"\n"
+	default:
 		return false
 	}
-	code, header := in.Command, colorBlue+"$ "+Reset
-	if toolName == models.LuaToolName {
-		code, header = in.Script, ColorPurple+"$ "+sanitizeTerminal(in.Name)+Reset+"\n"
-	}
-	return ep.rewriteTTY(
-		sanitizeTerminal(rawArgs),
-		fencedCodeBlock(toolName, sanitizeTerminal(code)),
-		len(toolName), true, toolName+" code block", header,
-	)
+	return ep.rewriteTTY(rewriteSpec{
+		rawText:     sanitizeTerminal(rawArgs),
+		markdown:    fencedCodeBlock(toolName, sanitizeTerminal(code)),
+		prefix:      header,
+		prefixWidth: prefixWidth,
+		extraCols:   len(toolName),
+		trimLeft:    true,
+		errLabel:    toolName + " code block",
+	})
 }

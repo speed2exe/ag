@@ -182,3 +182,23 @@ func TestOpenAISkipsEmptyMessages(t *testing.T) {
 		t.Fatalf("expected 0 input items for empty messages, got %d", len(items))
 	}
 }
+
+func TestOpenAIRefusalDeltaAndDone(t *testing.T) {
+	t.Run("uses accumulated refusal deltas when refusal.done is absent", func(t *testing.T) {
+		evs := runOpenAIStream(t, nil, []string{
+			`{"type":"response.refusal.delta","delta":"I cannot "}`,
+			`{"type":"response.refusal.delta","delta":"do that."}`,
+			`{"type":"response.completed","response":{"id":"resp_1"}}`,
+		}, "hi")
+		assertEvents(t, evs, &models.OutputErr{Err: "response refused: I cannot do that."})
+	})
+
+	t.Run("empty subsequent refusal.done does not overwrite prior refusal", func(t *testing.T) {
+		evs := runOpenAIStream(t, nil, []string{
+			`{"type":"response.refusal.done","refusal":"Refused."}`,
+			`{"type":"response.refusal.done","refusal":""}`,
+			`{"type":"response.completed","response":{"id":"resp_1"}}`,
+		}, "hi")
+		assertEvents(t, evs, &models.OutputErr{Err: "response refused: Refused."})
+	})
+}

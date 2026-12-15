@@ -89,14 +89,24 @@ func (s eventSender) usage(u models.TokenUsage) {
 // runStream executes a provider streaming function synchronously, forwarding
 // events to emit while ctx is active. If run returns a non-nil error (or
 // panics) while ctx is still active, the error is emitted as a *models.OutputErr.
+// Panics originating from emit itself propagate to the caller.
 func runStream(ctx context.Context, emit func(models.Event), run func(send eventSender) error) {
+	if ctx.Err() != nil {
+		return
+	}
+	inEmit := false
 	var send eventSender = func(ev models.Event) {
 		if ctx.Err() == nil && emit != nil {
+			inEmit = true
+			defer func() { inEmit = false }()
 			emit(ev)
 		}
 	}
 	defer func() {
 		if r := recover(); r != nil {
+			if inEmit {
+				panic(r)
+			}
 			send(&models.OutputErr{Err: fmt.Sprintf("provider stream panic: %v", r)})
 		}
 	}()
@@ -248,12 +258,20 @@ func walkMessages(messages []models.Message, h messageHandler) {
 // memory by thoughtCache so long-running processes do not leak memory.
 const maxCachedThoughts = 4096
 
-// thoughtCache stores a bounded cache of provider-specific thought items
+func setPositive[T ~int | ~int64](dst *T, v T) {
+	if v > 0 {
+		*dst = v
+	}
+}
+
+// thoughtCache stores a bounded FIFO cache of provider-specific thought items
 // keyed by tool call ID. Stored slices are cloned on put and treated as
 // immutable by callers.
 type thoughtCache[T any] struct {
 	mu      sync.Mutex
 	entries map[string][]T
+	order   []string
+	head    int
 }
 
 func (c *thoughtCache[T]) put(callID string, items []T) {
@@ -265,8 +283,15 @@ func (c *thoughtCache[T]) put(callID string, items []T) {
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[string][]T)
-	} else if len(c.entries) >= maxCachedThoughts && c.entries[callID] == nil {
-		clear(c.entries)
+	}
+	if _, exists := c.entries[callID]; !exists {
+		if len(c.order) < maxCachedThoughts {
+			c.order = append(c.order, callID)
+		} else {
+			delete(c.entries, c.order[c.head])
+			c.order[c.head] = callID
+			c.head = (c.head + 1) % maxCachedThoughts
+		}
 	}
 	c.entries[callID] = cloned
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -38,12 +39,12 @@ func mustCallTool[In, Out any](t *testing.T, ctx context.Context, tl *tool.Tool,
 
 func callLua(t *testing.T, ctx context.Context, name, script string) ([]byte, error) {
 	t.Helper()
-	return callTool(t, ctx, Lua(), luaInput{Name: name, Script: script})
+	return callTool(t, ctx, Lua(), models.LuaInput{Name: name, Script: script})
 }
 
-func mustCallLua(t *testing.T, ctx context.Context, name, script string) luaOutput {
+func mustCallLua(t *testing.T, ctx context.Context, name, script string) models.LuaOutput {
 	t.Helper()
-	return mustCallTool[luaInput, luaOutput](t, ctx, Lua(), luaInput{Name: name, Script: script})
+	return mustCallTool[models.LuaInput, models.LuaOutput](t, ctx, Lua(), models.LuaInput{Name: name, Script: script})
 }
 
 func mustResultMap(t *testing.T, result any) map[string]any {
@@ -79,7 +80,7 @@ func TestBashCancelKillsChildProcessGroup(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	if _, err := callTool(t, ctx, Bash(), bashInput{Command: "sleep 30 & wait"}); err == nil {
+	if _, err := callTool(t, ctx, Bash(), models.BashInput{Command: "sleep 30 & wait"}); err == nil {
 		t.Fatal("expected cancellation error for bash command, got nil")
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -202,7 +203,7 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 }
 
 func TestBashNonUTF8Output(t *testing.T) {
-	out := mustCallTool[bashInput, bashOutput](t, t.Context(), Bash(), bashInput{Command: `printf 'ok\377'`})
+	out := mustCallTool[models.BashInput, models.BashOutput](t, t.Context(), Bash(), models.BashInput{Command: `printf 'ok\377'`})
 	if !strings.Contains(out.Stdout, "ok\ufffd") {
 		t.Fatalf("Stdout = %q, want to contain %q", out.Stdout, "ok\ufffd")
 	}
@@ -284,4 +285,48 @@ func TestLuaCoroutineWithUncancellableContext(t *testing.T) {
 	if out.Result != float64(200010000) {
 		t.Fatalf("Result = %#v, want 200010000", out.Result)
 	}
+}
+
+func TestLuaEmptyResultPreservedAndNonStringErrors(t *testing.T) {
+	t.Run("empty string and empty table preserved in JSON", func(t *testing.T) {
+		for _, tc := range []struct {
+			script string
+			want   string
+		}{
+			{`return ""`, `"result":""`},
+			{`return {}`, `"result":{}`},
+		} {
+			raw, err := callTool(t, t.Context(), Lua(), models.LuaInput{Name: "empty.lua", Script: tc.script})
+			if err != nil {
+				t.Fatalf("Call(%q): %v", tc.script, err)
+			}
+			if !strings.Contains(string(raw), tc.want) {
+				t.Fatalf("Call(%q) JSON = %s, want substring %s", tc.script, raw, tc.want)
+			}
+		}
+		raw, err := callTool(t, t.Context(), Lua(), models.LuaInput{Name: "nil.lua", Script: `return nil`})
+		if err != nil {
+			t.Fatalf("Call(return nil): %v", err)
+		}
+		if strings.Contains(string(raw), `"result"`) {
+			t.Fatalf("Call(return nil) JSON = %s, want result omitted", raw)
+		}
+	})
+
+	t.Run("non-string Lua errors use tostring/metamethod", func(t *testing.T) {
+		_, err := callTool(t, t.Context(), Lua(), models.LuaInput{
+			Name:   "meta_err.lua",
+			Script: `error(setmetatable({}, {__tostring = function() return "custom meta error" end}))`,
+		})
+		if err == nil || !strings.Contains(err.Error(), "custom meta error") {
+			t.Fatalf("err = %v, want substring %q", err, "custom meta error")
+		}
+		_, err = callTool(t, t.Context(), Lua(), models.LuaInput{
+			Name:   "table_err.lua",
+			Script: `error({code = 42})`,
+		})
+		if err == nil || strings.Contains(err.Error(), "unknown lua error") || !strings.Contains(err.Error(), "table:") {
+			t.Fatalf("err = %v, want formatted table error", err)
+		}
+	})
 }

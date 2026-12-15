@@ -231,12 +231,15 @@ func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL strin
 	if err == nil {
 		return card, nil
 	}
-	// Fallback to the v0.3 well-known path (/.well-known/agent.json) for base URLs.
-	if ctx.Err() == nil {
-		if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "file" && (u.Path == "" || u.Path == "/") {
-			if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(legacyAgentCardPath)); legacyErr == nil {
-				return legacyCard, nil
-			}
+	// Fallback to the v0.3 well-known path (/.well-known/agent.json) only when
+	// the v1.0 well-known endpoint returns 404/405 on a base URL.
+	statusErr, ok := errors.AsType[*agentcard.ErrStatusNotOK](err)
+	if !ok || (statusErr.StatusCode != http.StatusNotFound && statusErr.StatusCode != http.StatusMethodNotAllowed) {
+		return nil, err
+	}
+	if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "file" && (u.Path == "" || u.Path == "/") {
+		if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(legacyAgentCardPath)); legacyErr == nil {
+			return legacyCard, nil
 		}
 	}
 	return nil, err
@@ -340,6 +343,11 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 	return nil
 }
 
+func validPort(p string) bool {
+	port, err := strconv.ParseUint(p, 10, 16)
+	return err == nil && port > 0
+}
+
 func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (host, grpcTarget string, useTLS, ok bool) {
 	schemelessGRPC := !strings.Contains(rawURL, "://") && protocol == a2acore.TransportProtocolGRPC
 	if schemelessGRPC {
@@ -349,10 +357,12 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 	if err != nil || u.Hostname() == "" {
 		return "", "", false, false
 	}
+	if port := u.Port(); port != "" && !validPort(port) {
+		return "", "", false, false
+	}
 	host = u.Hostname()
 	if schemelessGRPC {
-		port, err := strconv.ParseUint(u.Port(), 10, 16)
-		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || err != nil || port == 0 {
+		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Port() == "" {
 			return "", "", false, false
 		}
 		addr, addrErr := netip.ParseAddr(host)
@@ -366,6 +376,10 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 	case u.Scheme == "http", u.Scheme == "grpc" && protocol == a2acore.TransportProtocolGRPC:
 		useTLS, defaultPort = false, "80"
 	default:
+		return "", "", false, false
+	}
+	if protocol == a2acore.TransportProtocolGRPC &&
+		(u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "") {
 		return "", "", false, false
 	}
 	return host, net.JoinHostPort(host, cmp.Or(u.Port(), defaultPort)), useTLS, true

@@ -68,7 +68,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	}
 
 	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
-		Authenticator: taskStoreAuthenticator(authCfg.enabled()),
+		Authenticator: authCfg.taskStoreAuthenticator(),
 	})
 	pushStore := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
 
@@ -154,7 +154,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 		out.grpcServer = newGRPCServer(reqHandler, s.A2aServerCompatV0)
 	}
 	if logFn != nil {
-		logFn(formatStartupSummary(publicCard.Name, out.httpListener.Addr(), out.grpcListener, httpBaseURL, s.A2aServerCompatV0, authCfg.enabled()))
+		logFn(formatStartupSummary(publicCard.Name, out.httpListener.Addr(), grpcTarget, httpBaseURL, s.A2aServerCompatV0, authCfg.enabled()))
 	}
 
 	return out, nil
@@ -289,7 +289,7 @@ func newGRPCServer(reqHandler a2asrv.RequestHandler, compatV0 bool) *grpc.Server
 	return s
 }
 
-func formatStartupSummary(name string, httpAddr net.Addr, grpcListener net.Listener, httpBaseURL string, compatV0, authEnabled bool) string {
+func formatStartupSummary(name string, httpAddr net.Addr, grpcTarget, httpBaseURL string, compatV0, authEnabled bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b,
 		"A2A server %q listening on %s\n  Agent Card: %s%s\n  JSON-RPC:   %s%s\n  HTTP+JSON:  %s\n",
@@ -301,8 +301,8 @@ func formatStartupSummary(name string, httpAddr net.Addr, grpcListener net.Liste
 			httpBaseURL, legacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
 		)
 	}
-	if grpcListener != nil {
-		fmt.Fprintf(&b, "  gRPC:       %s\n", grpcListener.Addr())
+	if grpcTarget != "" {
+		fmt.Fprintf(&b, "  gRPC:       %s\n", grpcTarget)
 	}
 	authStatus := "disabled"
 	if authEnabled {
@@ -334,7 +334,7 @@ func (s *validatedPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, 
 	if cfg == nil {
 		return nil, fmt.Errorf("%w: push config cannot be nil", a2a.ErrInvalidParams)
 	}
-	if u, err := url.Parse(cfg.URL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+	if u, err := url.Parse(cfg.URL); err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, fmt.Errorf("%w: invalid push config endpoint URL %q: must be an http or https URL with a host", a2a.ErrInvalidParams, cfg.URL)
 	}
 	return s.InMemoryPushConfigStore.Save(ctx, taskID, cfg)
