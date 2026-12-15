@@ -7,41 +7,165 @@ package readline
 /*
 #cgo pkg-config: readline
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 static atomic_int got_sigs = 0; // bitmask: 1 = SIGINT, 2 = SIGTERM/SIGHUP, 4 = SIGWINCH
+static int sig_pipe_read = -1;
+static atomic_int sig_pipe_write = -1;
 
 static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
 #define HANDLED_SIGNAL_COUNT (sizeof(handled_signals) / sizeof(handled_signals[0]))
 
+// Initializes a process-lifetime non-blocking self-pipe used to wake poll()
+// immediately when a signal is delivered to any Go OS thread. Kept open for
+// process lifetime so an in-flight signal handler can never write to a reused fd.
+static void init_sig_pipe(void) {
+	if (sig_pipe_read >= 0) {
+		return;
+	}
+	int fds[2];
+	if (pipe(fds) != 0) {
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		int fl = fcntl(fds[i], F_GETFL, 0);
+		if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) != 0) {
+			close(fds[0]);
+			close(fds[1]);
+			return;
+		}
+		int fdfl = fcntl(fds[i], F_GETFD, 0);
+		if (fdfl >= 0) {
+			fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+		}
+	}
+	sig_pipe_read = fds[0];
+	atomic_store(&sig_pipe_write, fds[1]);
+}
+
+static void drain_sig_pipe(void) {
+	if (sig_pipe_read < 0) {
+		return;
+	}
+	char buf[64];
+	for (;;) {
+		ssize_t r = read(sig_pipe_read, buf, sizeof(buf));
+		if (r > 0 || (r < 0 && errno == EINTR)) {
+			continue;
+		}
+		break;
+	}
+}
+
 static void native_signal_handler(int signo) {
+	int saved_errno = errno;
 	int bit = signo == SIGWINCH ? 4 : signo == SIGINT ? 1 : 2;
 	atomic_fetch_or(&got_sigs, bit);
+	int wfd = atomic_load(&sig_pipe_write);
+	if (wfd >= 0) {
+		char b = 1;
+		ssize_t ignored = write(wfd, &b, 1);
+		(void)ignored;
+	}
+	errno = saved_errno;
 }
 
 // Ctrl+C while readline owns the terminal should abort the current input
 // (including any multi-line continuation buffered by the caller) without
 // killing the process. SIGTERM/SIGHUP should unwind readline cleanly so the
-// terminal is restored and the caller exits. Redraw/termination/resize happen
-// in readline's event hook, outside of signal context.
-static int signal_event_hook(void) {
+// terminal is restored and the caller exits. Returns 0 if no abort is pending,
+// '\n' on the first abort so readline dispatches rl_newline once, or EOF if
+// rl_done is already set (breaking internal readers such as bracketed paste).
+static int handle_pending_signals(void) {
 	if (atomic_fetch_and(&got_sigs, ~4) & 4) {
 		rl_resize_terminal();
 	}
-	if (rl_done || !(got_sigs & 3)) {
+	int sig = atomic_load(&got_sigs) & 3;
+	if (sig == 0) {
 		return 0;
 	}
-	// Setting rl_done causes rl_read_key to return '\n', which normally
-	// dispatches to rl_newline and emits the single newline we want.
-	// Calling rl_crlf() here would emit a duplicate second newline.
+	if (rl_done) {
+		return EOF;
+	}
+	if (sig & 1) {
+		rl_echo_signal_char(SIGINT);
+	}
+	// Setting rl_done and returning '\n' normally dispatches to rl_newline,
+	// which emits the single newline we want.
 	rl_replace_line("", 0);
 	rl_done = 1;
-	return 0;
+	return '\n';
+}
+
+// Custom rl_getc_function that waits on both stdin and the signal self-pipe so
+// signals delivered to any Go thread wake readline immediately without
+// rl_event_hook's 100ms polling delay.
+static int signal_getc(FILE *stream) {
+	if (stream == NULL) {
+		return EOF;
+	}
+	int in_fd = fileno(stream);
+	if (in_fd < 0) {
+		return EOF;
+	}
+	for (;;) {
+		int abort_ch = handle_pending_signals();
+		if (abort_ch != 0) {
+			return abort_ch;
+		}
+
+		struct pollfd fds[2];
+		nfds_t nfds = 1;
+		fds[0].fd = in_fd;
+		fds[0].events = POLLIN;
+		fds[0].revents = 0;
+		if (sig_pipe_read >= 0) {
+			fds[1].fd = sig_pipe_read;
+			fds[1].events = POLLIN;
+			fds[1].revents = 0;
+			nfds = 2;
+		}
+
+		int n = poll(fds, nfds, -1);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return EOF;
+		}
+
+		if (nfds == 2 && (fds[1].revents & POLLIN)) {
+			drain_sig_pipe();
+			abort_ch = handle_pending_signals();
+			if (abort_ch != 0) {
+				return abort_ch;
+			}
+		}
+
+		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+			unsigned char c;
+			ssize_t r = read(in_fd, &c, 1);
+			if (r == 1) {
+				return (int)c;
+			}
+			if (r == 0) {
+				return EOF;
+			}
+			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+				continue;
+			}
+			return EOF;
+		}
+	}
 }
 
 // Runs readline with custom signal handlers installed and restores previous
@@ -50,6 +174,9 @@ static int signal_event_hook(void) {
 static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	struct sigaction action = {0};
 	struct sigaction old_actions[HANDLED_SIGNAL_COUNT];
+
+	init_sig_pipe();
+	drain_sig_pipe();
 
 	rl_catch_signals = 0;
 	rl_catch_sigwinch = 0;
@@ -62,18 +189,19 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &action, &old_actions[i]);
 	}
-	rl_event_hook = signal_event_hook;
+	rl_getc_func_t *old_getc = rl_getc_function;
+	rl_getc_function = signal_getc;
 
 	char *line = readline(prompt);
 
-	rl_event_hook = NULL;
+	rl_getc_function = old_getc;
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
 	int sig = got_sigs & 3;
 	if (sig != 0 && line != NULL && rl_last_func != rl_newline) {
 		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
-		// '\n' from rl_read_key without running rl_newline; advance one line.
+		// '\n' without running rl_newline; advance one line.
 		rl_crlf();
 	}
 	*sig_out = sig;

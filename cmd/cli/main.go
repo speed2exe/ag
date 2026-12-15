@@ -56,6 +56,10 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		defer cancel()
 
 		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, subObs.active.Print)
+		subObs.active.FinishCurrentOutput()
+		if turnCtx.Err() != nil && ctx.Err() == nil && p.IsTTY() {
+			p.Print("^C\n")
+		}
 		subObs.finish(nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
 			p.Print(printer.Bell)
