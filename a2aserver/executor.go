@@ -43,10 +43,8 @@ type activeRun struct {
 	done   chan struct{}
 }
 
-// agentExecutor adapts an app.Agent to the a2asrv.AgentExecutor and
-// a2asrv.CallInterceptor interfaces.
+// agentExecutor adapts an app.Agent to a2asrv.AgentExecutor.
 type agentExecutor struct {
-	a2asrv.PassthroughCallInterceptor
 	agent       *app.Agent
 	outputModes []string
 	store       *store.Store
@@ -72,42 +70,6 @@ func newAgentExecutor(
 	}
 }
 
-type preparedSendKey struct{}
-
-type preparedSend struct {
-	outputMediaType string
-	msgText         string
-}
-
-// Before validates SendMessage / SendStreamingMessage parameters (output modes,
-// message parts, non-empty content) before a2asrv mutates any stored task and
-// attaches the prepared result to ctx so Execute does not repeat the work.
-func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
-	if req == nil {
-		return ctx, nil, nil
-	}
-	sendReq, _ := req.Payload.(*a2a.SendMessageRequest)
-	if sendReq == nil {
-		return ctx, nil, nil
-	}
-	var accepted []string
-	if sendReq.Config != nil {
-		accepted = sendReq.Config.AcceptedOutputModes
-	}
-	outputMediaType, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message)
-	if err != nil {
-		return ctx, nil, err
-	}
-	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
-	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
-		return ctx, nil, fmt.Errorf("message contains no usable content: %w", a2a.ErrInvalidParams)
-	}
-	return context.WithValue(ctx, preparedSendKey{}, preparedSend{
-		outputMediaType: outputMediaType,
-		msgText:         msgText,
-	}), nil, nil
-}
-
 // Execute runs one agent turn for execCtx and emits A2A lifecycle, artifact,
 // and status update events.
 func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -124,17 +86,12 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	}
 	defer cleanupRun()
 
-	prep, hasPrep := ctx.Value(preparedSendKey{}).(preparedSend)
-	if !hasPrep {
-		var err error
-		prep.outputMediaType, prep.msgText, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
+	outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
+	if err != nil {
+		yield(nil, err)
+		return
 	}
-	outputMediaType := prep.outputMediaType
-	prompt, err := assemblePrompt(execCtx, prep.msgText)
+	prompt, err := assemblePrompt(execCtx, msgText)
 	if err != nil {
 		yield(nil, err)
 		return
@@ -191,7 +148,7 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		}
 	}
 
-	genCtx := context.WithValue(streamCtx, inputRequestKey{}, &sink.inputReq)
+	genCtx := context.WithValue(streamCtx, inputRequestKey{}, func(req *requestInputInput) { sink.inputReq = req })
 	nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
 	if runCtx.Err() != nil || sink.stopped {
 		return
@@ -372,31 +329,34 @@ func (a *artifactSink) conclude() {
 		if errors.Is(a.err, errJSONResponseTooLarge) {
 			clientMsg = a.err.Error()
 		}
-		if a.finish(true) {
+		if a.closeStartedArtifact() {
 			errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, a.execCtx, a2a.NewTextPart(clientMsg))
 			a.emitFinal(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateFailed, errMsg))
 		}
 		return
 	}
 	if a.inputReq != nil {
-		// Avoid duplicating the clarification question as a separate "response"
-		// artifact if nothing has been streamed out yet; if an artifact was
-		// already started, finalize it cleanly with LastChunk=true.
-		if a.artifactID == "" || a.finish(false) {
+		if a.closeStartedArtifact() {
 			a.emitFinal(buildInputRequiredEvent(a.execCtx, a.outputMediaType, a.inputReq))
 		}
 		return
 	}
-	if a.finish(false) {
+	if a.flush() {
 		a.emitFinal(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateCompleted, nil))
 	}
 }
 
-func (a *artifactSink) finish(failed bool) bool {
+// closeStartedArtifact finalizes an already-started streaming artifact with
+// LastChunk=true without creating a new artifact when nothing was streamed yet.
+func (a *artifactSink) closeStartedArtifact() bool {
+	if a.artifactID == "" || a.outputMediaType == jsonOutputMimeType {
+		return true
+	}
+	return a.flushPendingText()
+}
+
+func (a *artifactSink) flush() bool {
 	if a.outputMediaType == jsonOutputMimeType {
-		if failed {
-			return true
-		}
 		text := a.buf.String()
 		if strings.TrimSpace(text) == "" {
 			text = a.fallbackText
@@ -410,6 +370,10 @@ func (a *artifactSink) finish(failed bool) bool {
 		}
 		return a.emitArtifactPart(a2a.Data{Value: payload}, true)
 	}
+	return a.flushPendingText()
+}
+
+func (a *artifactSink) flushPendingText() bool {
 	if a.pending == "" {
 		return true
 	}
@@ -494,11 +458,11 @@ func requestInputTool() *tool.Tool {
 			if prompt == "" {
 				return nil, errors.New("prompt is required")
 			}
-			req, _ := ctx.Value(inputRequestKey{}).(**requestInputInput)
-			if req == nil {
+			record, _ := ctx.Value(inputRequestKey{}).(func(*requestInputInput))
+			if record == nil {
 				return nil, errors.New("not running inside an A2A task execution")
 			}
-			*req = &requestInputInput{Prompt: prompt, Metadata: in.Metadata}
+			record(&requestInputInput{Prompt: prompt, Metadata: in.Metadata})
 			return &output{
 				Message: "Input request recorded; pausing task in input-required state.",
 			}, nil

@@ -16,28 +16,57 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Skills holds discovered on-demand skills (parsed frontmatter) and preloaded
-// skills (full raw SKILL.md content) keyed by file path.
-type Skills struct {
-	SkillByFilePath        map[string]*Skill
-	PreloadSkillByFilePath map[string]string
-}
-
-// New loads on-demand and preloaded skills from the configured paths.
-func New(log func(string), skillPaths, preloadSkillPaths []string) *Skills {
-	return &Skills{
-		SkillByFilePath: loadFromPaths(log, skillPaths, "loaded", loadSkillFile),
-		PreloadSkillByFilePath: loadFromPaths(log, preloadSkillPaths, "preloaded", func(path string) (string, error) {
-			contents, err := os.ReadFile(path)
-			return string(contents), err
-		}),
-	}
-}
-
 // Skill represents a loaded Agent Skills package (https://agentskills.io/specification).
 type Skill struct {
 	Frontmatter map[string]any `json:"frontmatter"` // raw YAML frontmatter as a generic map
 	FilePath    string         `json:"file_path"`   // discovered path to the SKILL.md file
+}
+
+// Skills is an immutable collection of discovered on-demand skills (parsed
+// frontmatter) and preloaded skills (full raw SKILL.md contents).
+type Skills struct {
+	skills      []*Skill
+	byPath      map[string]*Skill
+	byCanonical map[string]*Skill
+	preloaded   []string
+}
+
+// New loads on-demand and preloaded skills from the configured paths.
+func New(log func(string), skillPaths, preloadSkillPaths []string) *Skills {
+	loaded := loadFromPaths(log, skillPaths, "loaded", loadSkillFile)
+	preloadedMap := loadFromPaths(log, preloadSkillPaths, "preloaded", func(path string) (string, error) {
+		contents, err := os.ReadFile(path)
+		return string(contents), err
+	})
+	preloaded := make([]string, 0, len(preloadedMap))
+	for _, path := range slices.Sorted(maps.Keys(preloadedMap)) {
+		preloaded = append(preloaded, preloadedMap[path])
+	}
+	return FromSkills(slices.Collect(maps.Values(loaded)), preloaded)
+}
+
+// FromSkills constructs an immutable Skills collection from pre-built skills
+// and preloaded instruction bodies.
+func FromSkills(skills []*Skill, preloaded []string) *Skills {
+	s := &Skills{
+		preloaded: slices.Clone(preloaded),
+	}
+	if len(skills) == 0 {
+		return s
+	}
+	s.byPath = make(map[string]*Skill, len(skills))
+	s.byCanonical = make(map[string]*Skill, len(skills))
+	for _, sk := range skills {
+		if sk == nil {
+			continue
+		}
+		s.byPath[sk.FilePath] = sk
+		s.byCanonical[canonicalKey(sk.FilePath)] = sk
+	}
+	s.skills = slices.SortedFunc(maps.Values(s.byPath), func(a, b *Skill) int {
+		return cmp.Compare(a.FilePath, b.FilePath)
+	})
+	return s
 }
 
 // Sorted returns on-demand skills ordered deterministically by FilePath.
@@ -45,39 +74,35 @@ func (s *Skills) Sorted() []*Skill {
 	if s == nil {
 		return nil
 	}
-	return slices.SortedFunc(maps.Values(s.SkillByFilePath), func(a, b *Skill) int {
-		return cmp.Compare(a.FilePath, b.FilePath)
-	})
+	return slices.Clone(s.skills)
 }
 
 // Subset returns a new Skills containing only the requested on-demand skill
-// paths while preserving a cloned copy of any preloaded skills from s.
+// paths while preserving any preloaded skills from s.
 func (s *Skills) Subset(paths []string) (*Skills, error) {
-	sub := &Skills{
-		SkillByFilePath: make(map[string]*Skill, len(paths)),
-	}
-	var parent map[string]*Skill
+	var preloaded []string
 	if s != nil {
-		sub.PreloadSkillByFilePath = maps.Clone(s.PreloadSkillByFilePath)
-		parent = s.SkillByFilePath
+		preloaded = s.preloaded
 	}
-	var byCanonical map[string]*Skill
+	if len(paths) == 0 {
+		return &Skills{preloaded: preloaded}, nil
+	}
+	selected := make([]*Skill, 0, len(paths))
 	for _, path := range paths {
-		sk, ok := parent[path]
-		if !ok && len(parent) > 0 {
-			if byCanonical == nil {
-				byCanonical = make(map[string]*Skill, len(parent))
-				for k, v := range parent {
-					byCanonical[canonicalKey(k)] = v
-				}
+		var sk *Skill
+		if s != nil {
+			sk = s.byPath[path]
+			if sk == nil && len(s.byCanonical) > 0 {
+				sk = s.byCanonical[canonicalKey(path)]
 			}
-			sk, ok = byCanonical[canonicalKey(path)]
 		}
-		if !ok {
+		if sk == nil {
 			return nil, fmt.Errorf("skill %s not found", path)
 		}
-		sub.SkillByFilePath[sk.FilePath] = sk
+		selected = append(selected, sk)
 	}
+	sub := FromSkills(selected, nil)
+	sub.preloaded = preloaded
 	return sub, nil
 }
 
@@ -87,12 +112,9 @@ func (s *Skills) BuildInstructions() []string {
 	if s == nil {
 		return nil
 	}
-	var instructions []string
-	for _, path := range slices.Sorted(maps.Keys(s.PreloadSkillByFilePath)) {
-		instructions = append(instructions, s.PreloadSkillByFilePath[path])
-	}
-	if list := s.Sorted(); len(list) > 0 {
-		if bs, err := json.Marshal(list, json.Deterministic(true)); err == nil {
+	instructions := slices.Clone(s.preloaded)
+	if len(s.skills) > 0 {
+		if bs, err := json.Marshal(s.skills, json.Deterministic(true)); err == nil {
 			instructions = append(instructions,
 				"You have access to the following skills. To activate a skill, read the respective SKILL.md.\n"+string(bs))
 		}
@@ -173,7 +195,7 @@ func loadSkillFile(filePath string) (*Skill, error) {
 	}
 	first, rest, _ := bytes.Cut(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), []byte("\n"))
 	if !bytes.Equal(bytes.TrimRight(first, " \t\r"), []byte("---")) {
-		return nil, errors.New("reading SKILL.md: SKILL.md must begin with YAML frontmatter (---)")
+		return nil, errors.New("reading SKILL.md: must begin with YAML frontmatter (---)")
 	}
 	var frontmatter []byte
 	pos := 0
@@ -187,7 +209,7 @@ func loadSkillFile(filePath string) (*Skill, error) {
 		pos += len(line)
 	}
 	if frontmatter == nil {
-		return nil, errors.New("reading SKILL.md: SKILL.md has unclosed frontmatter (missing closing ---)")
+		return nil, errors.New("reading SKILL.md: unclosed frontmatter (missing closing ---)")
 	}
 
 	var fm map[string]any

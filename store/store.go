@@ -207,12 +207,15 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 		if err := rows.Scan(&kind, &payload); err != nil {
 			return nil, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
 		}
-		if !kind.Valid || kind.String == "agent_reasoning" {
+		if !kind.Valid {
 			continue
 		}
 		msg, err := newMessage(kind.String)
 		if err != nil {
 			return nil, err
+		}
+		if msg == nil {
+			continue
 		}
 		if err := json.Unmarshal(payload, msg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal %s message: %w", kind.String, err)
@@ -303,42 +306,57 @@ func (s *Store) LoadHistory(maxCount int) ([]string, error) {
 // AddHistory appends prompt to the interactive history table and prunes older
 // rows if maxCount >= 0 so at most maxCount entries remain.
 func (s *Store) AddHistory(prompt string, maxCount int) error {
-	return s.withTx(func(tx *sql.Tx) error {
-		if maxCount != 0 {
-			if _, err := tx.Exec(
-				`INSERT INTO history (prompt, created_at) VALUES (?, ?)`,
-				prompt, time.Now().UnixNano(),
-			); err != nil {
-				return fmt.Errorf("failed to insert history prompt: %w", err)
-			}
+	if maxCount == 0 {
+		if _, err := s.db.Exec(`DELETE FROM history`); err != nil {
+			return fmt.Errorf("failed to prune history: %w", err)
 		}
-		if maxCount >= 0 {
-			if _, err := tx.Exec(
-				`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
-				maxCount,
-			); err != nil {
-				return fmt.Errorf("failed to prune history: %w", err)
-			}
+		return nil
+	}
+	now := time.Now().UnixNano()
+	if maxCount < 0 {
+		if _, err := s.db.Exec(`INSERT INTO history (prompt, created_at) VALUES (?, ?)`, prompt, now); err != nil {
+			return fmt.Errorf("failed to insert history prompt: %w", err)
+		}
+		return nil
+	}
+	return s.withTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO history (prompt, created_at) VALUES (?, ?)`, prompt, now); err != nil {
+			return fmt.Errorf("failed to insert history prompt: %w", err)
+		}
+		if _, err := tx.Exec(
+			`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
+			maxCount,
+		); err != nil {
+			return fmt.Errorf("failed to prune history: %w", err)
 		}
 		return nil
 	})
 }
 
 func messageKind(msg models.Message) (string, error) {
-	switch msg.(type) {
+	switch m := msg.(type) {
 	case *models.Summary:
-		return "summary", nil
+		if m != nil {
+			return "summary", nil
+		}
 	case *models.UserPrompt:
-		return "user", nil
+		if m != nil {
+			return "user", nil
+		}
 	case *models.AgentResponse:
-		return "agent_response", nil
+		if m != nil {
+			return "agent_response", nil
+		}
 	case *models.ToolCalls:
-		return "tools", nil
+		if m != nil {
+			return "tools", nil
+		}
 	case *models.OutputErr:
-		return "error", nil
-	default:
-		return "", fmt.Errorf("unsupported message type: %T", msg)
+		if m != nil {
+			return "error", nil
+		}
 	}
+	return "", fmt.Errorf("unsupported or nil message: %T", msg)
 }
 
 func newMessage(kind string) (models.Message, error) {
@@ -353,6 +371,9 @@ func newMessage(kind string) (models.Message, error) {
 		return new(models.ToolCalls), nil
 	case "error":
 		return new(models.OutputErr), nil
+	case "agent_reasoning":
+		// Legacy row kind persisted by older versions; skip on load.
+		return nil, nil
 	default:
 		return nil, fmt.Errorf("unsupported message kind: %q", kind)
 	}

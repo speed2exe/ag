@@ -1,4 +1,4 @@
-// Package llm defines the provider-agnostic Model interface, factory, and
+// Package llm defines the provider-agnostic Model interface and
 // streaming client implementations for Anthropic, OpenAI, and Gemini.
 package llm
 
@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -32,23 +31,6 @@ type Model interface {
 		messages []models.Message,
 		emit func(models.Event),
 	)
-}
-
-// New constructs the Model configured by s.LlmProvider.
-func New(s *setting.Settings) (Model, error) {
-	if s == nil {
-		return nil, errors.New("settings cannot be nil")
-	}
-	switch s.LlmProvider {
-	case setting.LlmProviderAnthropic:
-		return newAnthropicClient(s), nil
-	case setting.LlmProviderOpenAI:
-		return newOpenAIClient(s), nil
-	case setting.LlmProviderGemini:
-		return newGeminiClient(s)
-	default:
-		return nil, fmt.Errorf("unsupported llm provider: %s", s.LlmProvider)
-	}
 }
 
 // eventSender emits guarded streaming events, suppressing empty chunks and
@@ -91,15 +73,15 @@ func (s eventSender) usage(u models.TokenUsage) {
 // panics) while ctx is still active, the error is emitted as a *models.OutputErr.
 // Panics originating from emit itself propagate to the caller.
 func runStream(ctx context.Context, emit func(models.Event), run func(send eventSender) error) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || emit == nil {
 		return
 	}
 	inEmit := false
 	var send eventSender = func(ev models.Event) {
-		if ctx.Err() == nil && emit != nil {
+		if ctx.Err() == nil {
 			inEmit = true
-			defer func() { inEmit = false }()
 			emit(ev)
+			inEmit = false
 		}
 	}
 	defer func() {
@@ -146,6 +128,9 @@ func joinInstructions(instructions []string) string {
 
 // mapTools unmarshals each tool's JSON Schema into Schema and maps it via build.
 func mapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, schema Schema) Out) ([]Out, error) {
+	if len(tools) == 0 {
+		return nil, nil
+	}
 	res := make([]Out, len(tools))
 	for i, t := range tools {
 		if t == nil {

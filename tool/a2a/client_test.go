@@ -299,7 +299,7 @@ func TestParseInterfaceEndpointAuthorityAndPortValidation(t *testing.T) {
 		{"https://agent.example.com:65536/rpc", jsonrpc, false},
 		{"https://agent.example.com:8443/rpc?x=1", jsonrpc, true},
 	} {
-		_, _, _, ok := parseInterfaceEndpoint(tc.raw, tc.protocol)
+		_, ok := parseInterfaceEndpoint(tc.raw, tc.protocol)
 		if ok != tc.wantOK {
 			t.Errorf("parseInterfaceEndpoint(%q, %q) ok=%v, want %v", tc.raw, tc.protocol, ok, tc.wantOK)
 		}

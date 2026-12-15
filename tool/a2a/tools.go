@@ -17,8 +17,7 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-// ToolPrefix is prepended to every outbound A2A client tool name.
-const ToolPrefix = "a2a_"
+const toolPrefix = "a2a_"
 
 // Tools returns all A2A client protocol methods as tools when at least one agent is configured.
 func (c *Clients) Tools() []*tool.Tool {
@@ -77,7 +76,7 @@ func newTool[Req, Out any](
 	name, desc string,
 	fn func(*a2aclient.Client, context.Context, *Req) (*Out, error),
 ) *tool.Tool {
-	fullName := ToolPrefix + name
+	fullName := toolPrefix + name
 	s, err := jsonschema.For[Req](toolSchemaOpts())
 	if err != nil {
 		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", fullName, err))

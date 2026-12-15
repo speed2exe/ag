@@ -12,17 +12,16 @@ import (
 	"golang.org/x/term"
 )
 
-// ANSI escape sequences used by render and CLI callers.
 const (
-	Reset       = "\033[0m"
-	ColorRed    = "\033[31m"
-	ColorPurple = "\033[35m"
-	Bell        = "\a"
+	reset       = "\033[0m"
+	colorRed    = "\033[31m"
+	colorGreen  = "\033[32m"
+	colorYellow = "\033[33m"
+	colorBlue   = "\033[34m"
+	colorPurple = "\033[35m"
+	colorCyan   = "\033[36m"
+	bell        = "\a"
 
-	colorGreen       = "\033[32m"
-	colorYellow      = "\033[33m"
-	colorBlue        = "\033[34m"
-	colorCyan        = "\033[36m"
 	colorBrightBlack = "\033[90m"
 
 	bgRed         = "\033[41m"
@@ -65,10 +64,10 @@ func (p *Printer) IsTTY() bool {
 	return p.ttyFD >= 0
 }
 
-// Width returns the terminal width in columns for this Printer's writer
+// width returns the terminal width in columns for this Printer's writer
 // (falling back to $COLUMNS), or 0 if the writer is not a terminal or its
 // width cannot be determined.
-func (p *Printer) Width() int {
+func (p *Printer) width() int {
 	if p.ttyFD < 0 {
 		return 0
 	}
@@ -81,15 +80,13 @@ func (p *Printer) Width() int {
 	return 0
 }
 
-// Indent increases the left indentation level by one (2 spaces).
-func (p *Printer) Indent() {
+func (p *Printer) indent() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.indentStr += "  "
 }
 
-// UnIndent decreases the left indentation level by one, down to a minimum of 0.
-func (p *Printer) UnIndent() {
+func (p *Printer) unIndent() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.indentStr) >= 2 {
@@ -97,8 +94,7 @@ func (p *Printer) UnIndent() {
 	}
 }
 
-// IndentWidth returns the current left indentation width in columns.
-func (p *Printer) IndentWidth() int {
+func (p *Printer) indentWidth() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.indentStr)
@@ -108,10 +104,27 @@ func (p *Printer) IndentWidth() int {
 func (p *Printer) Log(str string) {
 	str = sanitizeTerminal(str)
 	if body, hasNL := strings.CutSuffix(str, "\n"); hasNL {
-		p.Print(colorYellow, body, Reset, "\n")
+		p.Print(colorYellow, body, reset, "\n")
 		return
 	}
-	p.Print(colorYellow, str, Reset)
+	p.Print(colorYellow, str, reset)
+}
+
+// Error writes sanitized msg highlighted in red followed by a newline.
+func (p *Printer) Error(msg string) {
+	p.Print(colorRed, sanitizeTerminal(msg), reset, "\n")
+}
+
+// ContextID writes a formatted "--context-id <id>" line when id is non-empty.
+func (p *Printer) ContextID(id string) {
+	if id != "" {
+		p.Print(colorPurple, "--context-id ", sanitizeTerminal(id), reset, "\n")
+	}
+}
+
+// Bell rings the terminal bell.
+func (p *Printer) Bell() {
+	p.Print(bell)
 }
 
 // Print writes strs atomically to the configured writer with no added color or newline.

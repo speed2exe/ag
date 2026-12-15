@@ -34,7 +34,9 @@ type OutputFnArgs struct{ Args string }
 
 // OutputErr reports an error from the LLM stream or runtime. It also implements
 // Message so stream errors are preserved in conversation history.
-type OutputErr struct{ Err string }
+type OutputErr struct {
+	Err string `json:"Err"`
+}
 
 // TokenUsage reports token consumption for a single model generation call.
 type TokenUsage struct {
@@ -63,26 +65,34 @@ type Log struct {
 type Spin struct{}
 
 // UserPrompt is a prompt submitted by the user.
-type UserPrompt struct{ Text string }
+type UserPrompt struct {
+	Text string `json:"Text"`
+}
 
 // AgentResponse is the accumulated response text from a model turn.
-type AgentResponse struct{ Text string }
+type AgentResponse struct {
+	Text string `json:"Text"`
+}
 
 // ToolCall holds a single tool invocation and its JSON-encoded result.
 type ToolCall struct {
-	CallId string
-	Name   string
-	Args   string
-	Result string
+	CallId string `json:"CallId"`
+	Name   string `json:"Name"`
+	Args   string `json:"Args"`
+	Result string `json:"Result"`
 }
 
 // ToolCalls is a batch of tool invocations executed in a single model turn.
 // It implements both Event (for streaming results) and Message (for history).
-type ToolCalls struct{ Items []*ToolCall }
+type ToolCalls struct {
+	Items []*ToolCall `json:"Items"`
+}
 
 // Summary is a condensed handoff summary replacing older conversation history.
 // It implements both Event (for streaming summary chunks) and Message (for history).
-type Summary struct{ Text string }
+type Summary struct {
+	Text string `json:"Text"`
+}
 
 func (*OutputText) isEvent()      {}
 func (*OutputReasoning) isEvent() {}

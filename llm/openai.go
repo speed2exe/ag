@@ -11,7 +11,6 @@ import (
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/responses"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -20,17 +19,18 @@ type openaiClient struct {
 	model  string
 }
 
-func newOpenAIClient(s *setting.Settings) *openaiClient {
+// NewOpenAI constructs a Model backed by the OpenAI Responses API.
+func NewOpenAI(apiKey, baseURL, model string) Model {
 	var opts []option.RequestOption
-	if s.OpenAIApiKey != "" {
-		opts = append(opts, option.WithAPIKey(s.OpenAIApiKey))
+	if apiKey != "" {
+		opts = append(opts, option.WithAPIKey(apiKey))
 	}
-	if s.OpenAIBaseURL != "" {
-		opts = append(opts, option.WithBaseURL(s.OpenAIBaseURL))
+	if baseURL != "" {
+		opts = append(opts, option.WithBaseURL(baseURL))
 	}
 	return &openaiClient{
 		client: openai.NewClient(opts...),
-		model:  s.OpenAIModel,
+		model:  model,
 	}
 }
 

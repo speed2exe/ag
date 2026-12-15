@@ -205,7 +205,7 @@ func TestArtifactSinkStreamsWithFinalChunkFlag(t *testing.T) {
 		t.Fatalf("after first write: err=%v stopped=%v emitted=%d, want 0 (1-chunk lookahead)", sink.err, sink.stopped, len(*emittedPtr))
 	}
 	sink.handle(&models.OutputText{Text: "world"})
-	if sink.err != nil || sink.stopped || !sink.finish(false) {
+	if sink.err != nil || sink.stopped || !sink.flush() {
 		t.Fatalf("finish failed: err=%v stopped=%v", sink.err, sink.stopped)
 	}
 	emitted := *emittedPtr
@@ -250,7 +250,7 @@ func TestArtifactSinkJSONMode(t *testing.T) {
 			for _, ev := range tc.events {
 				sink.handle(ev)
 			}
-			if sink.err != nil || sink.stopped || !sink.finish(false) {
+			if sink.err != nil || sink.stopped || !sink.flush() {
 				t.Fatalf("err=%v stopped=%v", sink.err, sink.stopped)
 			}
 			artifacts := *artifactsPtr
@@ -372,12 +372,6 @@ func TestRequestInputStopsAgentLoopImmediately(t *testing.T) {
 	exec := newAgentExecutor(ag, st, []string{defaultOutputMimeType})
 
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("deploy it"))
-	sendReq := &a2a.SendMessageRequest{Message: msg}
-	ctx, _, err := exec.Before(t.Context(), nil, &a2asrv.Request{Payload: sendReq})
-	if err != nil {
-		t.Fatalf("Before: %v", err)
-	}
-
 	execCtx := &a2asrv.ExecutorContext{
 		TaskID:              "task-1",
 		ContextID:           "ctx-1",
@@ -385,7 +379,7 @@ func TestRequestInputStopsAgentLoopImmediately(t *testing.T) {
 		AcceptedOutputModes: []string{defaultOutputMimeType},
 	}
 	var finalStatus *a2a.TaskStatusUpdateEvent
-	for ev, err := range exec.Execute(ctx, execCtx) {
+	for ev, err := range exec.Execute(t.Context(), execCtx) {
 		if err != nil {
 			t.Fatalf("Execute error: %v", err)
 		}
@@ -400,7 +394,7 @@ func TestRequestInputStopsAgentLoopImmediately(t *testing.T) {
 	if finalStatus == nil || finalStatus.Status.State != a2a.TaskStateInputRequired {
 		t.Fatalf("final status = %#v, want TaskStateInputRequired", finalStatus)
 	}
-	ctxID, err := st.GetSession(a2aSessionPrefix + scopedContextKey(ctx, "ctx-1"))
+	ctxID, err := st.GetSession(a2aSessionPrefix + scopedContextKey(t.Context(), "ctx-1"))
 	if err != nil || ctxID == "" {
 		t.Fatalf("expected persisted session mapping, got (%q, %v)", ctxID, err)
 	}
@@ -413,5 +407,27 @@ func TestRequestInputStopsAgentLoopImmediately(t *testing.T) {
 	}
 	if _, ok := msgs[1].(*models.ToolCalls); !ok {
 		t.Fatalf("msgs[1] = %T, want *models.ToolCalls", msgs[1])
+	}
+}
+
+func TestArtifactSinkFailureDropsUnstartedTextBuffer(t *testing.T) {
+	var events []a2a.Event
+	sink := &artifactSink{
+		execCtx:         &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"},
+		outputMediaType: defaultOutputMimeType,
+		yield: func(ev a2a.Event, _ error) bool {
+			events = append(events, ev)
+			return true
+		},
+	}
+	sink.handle(&models.OutputText{Text: "partial"})
+	sink.handle(&models.OutputErr{Err: "boom"})
+	sink.conclude()
+
+	if len(events) != 1 {
+		t.Fatalf("events = %#v, want only TaskStateFailed (no unstarted artifact)", events)
+	}
+	if su, ok := events[0].(*a2a.TaskStatusUpdateEvent); !ok || su.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("events[0] = %#v, want TaskStateFailed", events[0])
 	}
 }

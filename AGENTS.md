@@ -41,8 +41,8 @@ go build ./... && go vet ./... && go test -race ./...
 
 ## Repository Layout
 
-- `cmd/cli/` — Interactive/piped CLI entrypoint, REPL loop, session persistence,
-  and subagent render coordination (`main.go`).
+- `cmd/cli/` — Interactive/piped CLI entrypoint, REPL loop, and session
+  persistence (`main.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
 - `app/` — Shared runtime and streaming agentic turn engine used by both `cmd/cli`
@@ -62,12 +62,13 @@ go build ./... && go vet ./... && go test -race ./...
     artifact streaming, and the `a2a_request_input` tool), plus send validation
     and A2A message formatting
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
-- `llm/` — `Model` interface, factory, and shared streaming/history helpers &
+- `llm/` — `Model` interface and shared streaming/history helpers &
   generic `thoughtCache` (`llm.go`), plus provider clients (`anthropic.go`,
   `openai.go`, `gemini.go`).
 - `render/` — Thread-safe ANSI terminal writer with indentation (`printer.go`,
-  `Printer`), streaming event renderer with line-wrap/cursor rewriting and
-  tool-call formatting (`event_printer.go`, `EventPrinter`), ANSI sanitization
+  `Printer`), streaming event renderer with line-wrap/cursor rewriting,
+  tool-call formatting, and subagent render coordination (`event_printer.go`,
+  `EventPrinter`), ANSI sanitization
   (`sanitize.go`), and Markdown and fenced code block formatting (`markdown.go`).
 - `models/` — Sealed `Event`, `Message`, and built-in tool names & output
   structs (`models.go`).

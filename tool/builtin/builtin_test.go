@@ -328,5 +328,12 @@ func TestLuaEmptyResultPreservedAndNonStringErrors(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "unknown lua error") || !strings.Contains(err.Error(), "table:") {
 			t.Fatalf("err = %v, want formatted table error", err)
 		}
+		_, err = callTool(t, t.Context(), Lua(), models.LuaInput{
+			Name:   "throwing_tostring.lua",
+			Script: `error(setmetatable({}, {__tostring = function() error("tostring failed") end}))`,
+		})
+		if err == nil || !strings.Contains(err.Error(), "tostring failed") {
+			t.Fatalf("err = %v, want protected tostring error", err)
+		}
 	})
 }

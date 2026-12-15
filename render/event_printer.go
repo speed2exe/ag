@@ -50,7 +50,7 @@ type EventPrinter struct {
 
 	totalTokens models.TokenUsage
 	spinStop    chan struct{}
-	spinDone    chan struct{}
+	spinWG      sync.WaitGroup
 }
 
 // NewEventPrinter returns an EventPrinter writing to p.
@@ -58,21 +58,46 @@ func NewEventPrinter(p *Printer) *EventPrinter {
 	return &EventPrinter{printer: p}
 }
 
+// SubagentObserver returns a callback compatible with app.TurnObserver that
+// coordinates indented terminal rendering for nested subagent runs sharing this
+// EventPrinter's Printer.
+func (ep *EventPrinter) SubagentObserver() func() (func(models.Event), func(string)) {
+	active := ep
+	return func() (func(models.Event), func(string)) {
+		prev := active
+		prev.FinishCurrentOutput()
+		ep.printer.indent()
+		child := NewEventPrinter(ep.printer)
+		active = child
+
+		done := false
+		return child.Print, func(ctxID string) {
+			if done {
+				return
+			}
+			done = true
+			child.FinishCurrentOutput()
+			ep.printer.ContextID(ctxID)
+			ep.printer.unIndent()
+			active = prev
+		}
+	}
+}
+
 func (ep *EventPrinter) spin() {
 	if !ep.printer.IsTTY() || ep.spinStop != nil {
 		return
 	}
-	stop, done := make(chan struct{}), make(chan struct{})
-	ep.spinStop, ep.spinDone = stop, done
+	stop := make(chan struct{})
+	ep.spinStop = stop
 	start := time.Now()
-	go func() {
-		defer close(done)
+	ep.spinWG.Go(func() {
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
 		printElapsed := func(suffix string) {
-			ep.printer.Print(clearLine, colorYellow,
-				fmt.Sprintf("\r[Elapsed: %s]", time.Since(start).Truncate(time.Millisecond)),
-				Reset, suffix)
+			ep.printer.Print("\r", clearLine, colorYellow,
+				"[Elapsed: ", time.Since(start).Truncate(time.Millisecond).String(), "]",
+				reset, suffix)
 		}
 		for {
 			select {
@@ -83,19 +108,19 @@ func (ep *EventPrinter) spin() {
 				printElapsed("")
 			}
 		}
-	}()
+	})
 }
 
 func (ep *EventPrinter) stopSpinner() {
 	if ep.spinStop != nil {
 		close(ep.spinStop)
-		<-ep.spinDone
-		ep.spinStop, ep.spinDone = nil, nil
+		ep.spinWG.Wait()
+		ep.spinStop = nil
 	}
 }
 
 func badge(bgColor string) string {
-	return bgColor + " " + Reset + " "
+	return bgColor + " " + reset + " "
 }
 
 func (ep *EventPrinter) appendRewrite(s string) {
@@ -127,24 +152,25 @@ func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 	case outputFnCall:
 		if next != outputFnArgs {
 			ep.toolCallName = ""
-			ep.printer.Print(Reset, "\n")
+			ep.printer.Print(reset, "\n")
 		}
 	case outputText, outputSummary:
 		if text := ep.takeRewrite(); text == "" || !ep.rewriteTTY(rewriteSpec{
-			rawText:     text,
-			markdown:    text,
-			prefix:      badge(bgWhite),
-			prefixWidth: badgeWidth,
-			errLabel:    "markdown",
+			rawText:       text,
+			markdown:      text,
+			prefix:        badge(bgWhite),
+			prefixWidth:   badgeWidth,
+			rawPrefixCols: badgeWidth,
+			errLabel:      "markdown",
 		}) {
 			ep.printer.Print("\n")
 		}
 	case outputFnArgs:
 		if !ep.rewriteFnArgs() {
-			ep.printer.Print(Reset, "\n")
+			ep.printer.Print(reset, "\n")
 		}
 	case outputReasoning, outputErr:
-		ep.printer.Print(Reset, "\n")
+		ep.printer.Print(reset, "\n")
 	}
 	if len(header) > 0 {
 		ep.printer.Print(header...)
@@ -190,7 +216,7 @@ func (ep *EventPrinter) Print(event models.Event) {
 		}
 		ep.printer.Print(sanitizeTerminal(e.Args))
 	case *models.OutputErr:
-		ep.enterOutput(outputErr, badge(bgRed), ColorRed)
+		ep.enterOutput(outputErr, badge(bgRed), colorRed)
 		ep.printer.Print(sanitizeTerminal(e.Err))
 	case *models.Spin:
 		ep.enterOutput(outputNone)
@@ -199,15 +225,15 @@ func (ep *EventPrinter) Print(event models.Event) {
 		ep.enterOutput(outputNone)
 		bg, fg := bgYellow, colorYellow
 		if e.Warn {
-			bg, fg = bgRed, ColorRed
+			bg, fg = bgRed, colorRed
 		}
-		ep.printer.Print(badge(bg), fg, sanitizeTerminal(e.Text), Reset, "\n")
+		ep.printer.Print(badge(bg), fg, sanitizeTerminal(e.Text), reset, "\n")
 	case *models.TokenUsage:
 		ep.enterOutput(outputNone)
 		ep.totalTokens.Add(*e)
 		ep.printer.Print(badge(bgYellow), colorYellow,
 			"tokens "+formatTokens(*e)+" | total "+formatTokens(ep.totalTokens),
-			Reset, "\n",
+			reset, "\n",
 		)
 	case *models.ToolCalls:
 		ep.enterOutput(outputNone)
@@ -229,25 +255,25 @@ func (ep *EventPrinter) FinishCurrentOutput() {
 }
 
 type rewriteSpec struct {
-	rawText     string
-	markdown    string
-	prefix      string
-	prefixWidth int // visual columns of inline prefix on line 1 (0 if prefix ends with \n)
-	extraCols   int // visual columns of raw header preceding rawText on line 1 (beyond badgeWidth)
-	trimLeft    bool
-	errLabel    string
+	rawText       string
+	markdown      string
+	prefix        string
+	prefixWidth   int // visual columns of inline prefix on line 1 (0 if prefix ends with \n)
+	rawPrefixCols int // visual columns of raw header preceding rawText on line 1
+	trimLeft      bool
+	errLabel      string
 }
 
 func (ep *EventPrinter) rewriteTTY(spec rewriteSpec) bool {
-	termWidth, leftOffset := ep.printer.Width(), ep.printer.IndentWidth()
+	termWidth, leftOffset := ep.printer.width(), ep.printer.indentWidth()
 	rendered, err := renderMarkdown(termWidth-leftOffset-spec.prefixWidth, spec.markdown, spec.trimLeft)
 	if err != nil {
 		slog.Error("failed to render output", "kind", spec.errLabel, "err", err)
 		return false
 	}
-	lines := countTextLines(spec.rawText, termWidth, leftOffset, badgeWidth+leftOffset+spec.extraCols)
+	lines := countTextLines(spec.rawText, termWidth, leftOffset, leftOffset+spec.rawPrefixCols)
 	clear := strings.Repeat(clearLine+up1Line, lines) + clearLine + "\r"
-	ep.printer.Print(clear, spec.prefix, rendered, Reset, "\n")
+	ep.printer.Print(clear, spec.prefix, rendered, reset, "\n")
 	return true
 }
 
@@ -292,22 +318,19 @@ func countTextLines(text string, termWidth, leftOffset, initialCol int) int {
 	return lines
 }
 
-func unmarshalJSON[T any](raw, label string) (T, bool) {
+func unmarshalJSON[T any](raw string) (T, error) {
 	var v T
-	if err := json.Unmarshal([]byte(raw), &v); err != nil {
-		slog.Error("invalid JSON", "kind", label, "err", err)
-		return v, false
-	}
-	return v, true
+	err := json.Unmarshal([]byte(raw), &v)
+	return v, err
 }
 
 func formatCommandOutput(exitCode int, stderr, stdout string, result any) string {
 	var sb strings.Builder
 	if exitCode != 0 {
-		fmt.Fprintf(&sb, "%s %v %s", bgRed, exitCode, Reset)
+		fmt.Fprintf(&sb, "%s %v %s", bgRed, exitCode, reset)
 	}
 	if stderr != "" {
-		fmt.Fprintf(&sb, "%s %s %s", ColorRed, sanitizeTerminal(stderr), Reset)
+		fmt.Fprintf(&sb, "%s %s %s", colorRed, sanitizeTerminal(stderr), reset)
 	}
 	if stdout != "" {
 		if exitCode != 0 && stderr == "" {
@@ -328,21 +351,21 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 
 func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 	printResult := func(s string) {
-		ep.printer.Print(colorGreen, "< ", Reset, strings.TrimRightFunc(s, unicode.IsSpace), "\n")
+		ep.printer.Print(colorGreen, "< ", reset, strings.TrimRightFunc(s, unicode.IsSpace), "\n")
 	}
 	switch toolCall.Name {
 	case models.BashToolName:
-		if out, ok := unmarshalJSON[models.BashOutput](toolCall.Result, "bash output"); ok {
+		if out, err := unmarshalJSON[models.BashOutput](toolCall.Result); err == nil {
 			printResult(formatCommandOutput(out.ExitCode, out.Stderr, out.Stdout, nil))
 			return
 		}
 	case models.LuaToolName:
-		if out, ok := unmarshalJSON[models.LuaOutput](toolCall.Result, "lua output"); ok {
+		if out, err := unmarshalJSON[models.LuaOutput](toolCall.Result); err == nil {
 			printResult(formatCommandOutput(0, out.Stderr, out.Stdout, out.Result))
 			return
 		}
 	case models.AgentToolName:
-		if out, ok := unmarshalJSON[models.AgentOutput](toolCall.Result, "agent output"); ok {
+		if out, err := unmarshalJSON[models.AgentOutput](toolCall.Result); err == nil {
 			// Subagent output was already streamed interactively via SubagentObserver;
 			// only roll its token usage into the parent total.
 			ep.totalTokens.Add(out.Tokens)
@@ -363,27 +386,29 @@ func (ep *EventPrinter) rewriteFnArgs() bool {
 	var prefixWidth int
 	switch toolName {
 	case models.BashToolName:
-		in, ok := unmarshalJSON[models.BashInput](rawArgs, "bash input")
-		if !ok {
+		in, err := unmarshalJSON[models.BashInput](rawArgs)
+		if err != nil {
+			slog.Error("invalid JSON", "kind", "bash input", "err", err)
 			return false
 		}
-		code, header, prefixWidth = in.Command, colorBlue+"$ "+Reset, badgeWidth
+		code, header, prefixWidth = in.Command, colorBlue+"$ "+reset, badgeWidth
 	case models.LuaToolName:
-		in, ok := unmarshalJSON[models.LuaInput](rawArgs, "lua input")
-		if !ok {
+		in, err := unmarshalJSON[models.LuaInput](rawArgs)
+		if err != nil {
+			slog.Error("invalid JSON", "kind", "lua input", "err", err)
 			return false
 		}
-		code, header = in.Script, ColorPurple+"$ "+sanitizeTerminal(in.Name)+Reset+"\n"
+		code, header = in.Script, colorPurple+"$ "+sanitizeTerminal(in.Name)+reset+"\n"
 	default:
 		return false
 	}
 	return ep.rewriteTTY(rewriteSpec{
-		rawText:     sanitizeTerminal(rawArgs),
-		markdown:    fencedCodeBlock(toolName, sanitizeTerminal(code)),
-		prefix:      header,
-		prefixWidth: prefixWidth,
-		extraCols:   len(toolName),
-		trimLeft:    true,
-		errLabel:    toolName + " code block",
+		rawText:       sanitizeTerminal(rawArgs),
+		markdown:      fencedCodeBlock(toolName, sanitizeTerminal(code)),
+		prefix:        header,
+		prefixWidth:   prefixWidth,
+		rawPrefixCols: badgeWidth + len(toolName),
+		trimLeft:      true,
+		errLabel:      toolName + " code block",
 	})
 }

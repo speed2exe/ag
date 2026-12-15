@@ -62,9 +62,7 @@ func Bash() *tool.Tool {
 				if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 					exitCode = exitErr.ExitCode()
 				} else if errors.Is(err, exec.ErrWaitDelay) {
-					if cmd.Cancel != nil {
-						_ = cmd.Cancel()
-					}
+					_ = killProcessGroup(cmd)
 				} else {
 					return nil, fmt.Errorf("failed to run bash command: %w", err)
 				}

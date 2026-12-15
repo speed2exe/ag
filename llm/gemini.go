@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
@@ -26,15 +25,16 @@ type geminiClient struct {
 	thoughts thoughtCache[interactions.Step]
 }
 
-func newGeminiClient(s *setting.Settings) (*geminiClient, error) {
+// NewGemini constructs a Model backed by the Gemini Interactions API.
+func NewGemini(apiKey, baseURL, model string) (Model, error) {
 	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
-		APIKey:      s.GeminiApiKey,
-		HTTPOptions: genai.HTTPOptions{BaseURL: s.GeminiBaseURL},
+		APIKey:      apiKey,
+		HTTPOptions: genai.HTTPOptions{BaseURL: baseURL},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gemini client: %w", err)
 	}
-	return &geminiClient{client: client, model: s.GeminiModel}, nil
+	return &geminiClient{client: client, model: model}, nil
 }
 
 // GenerateStream streams a Gemini Interactions API response as models.Event values.

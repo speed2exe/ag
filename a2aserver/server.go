@@ -119,7 +119,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	if authCfg.enabled() {
 		interceptors = append(interceptors, authCfg)
 	}
-	interceptors = append(interceptors, cardEnforcer, out.executor)
+	interceptors = append(interceptors, cardEnforcer, sendValidator{outputModes: out.executor.outputModes})
 
 	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
 		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,

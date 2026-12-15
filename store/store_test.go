@@ -87,9 +87,11 @@ func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 		t.Fatalf("LoadContext missing err = %v, want ErrContextNotFound", err)
 	}
 
-	// Nil message should fail without creating a partial context.
-	if err := s.SaveContext("ctx-bad", []models.Message{&models.UserPrompt{Text: "ok"}, nil}); err == nil {
-		t.Fatal("expected error saving nil message, got nil")
+	// Untyped and typed nil messages should fail without creating a partial context.
+	for _, bad := range []models.Message{nil, (*models.UserPrompt)(nil)} {
+		if err := s.SaveContext("ctx-bad", []models.Message{&models.UserPrompt{Text: "ok"}, bad}); err == nil {
+			t.Fatalf("expected error saving %T nil message, got nil", bad)
+		}
 	}
 	if _, err := s.LoadContext("ctx-bad"); !errors.Is(err, ErrContextNotFound) {
 		t.Fatalf("expected ctx-bad not to exist after failed SaveContext, got err=%v", err)

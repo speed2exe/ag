@@ -80,22 +80,20 @@ func TestTaskStoreAuthenticatorAndPagination(t *testing.T) {
 }
 
 func TestSkillsFromLoaded(t *testing.T) {
-	loaded := &skill.Skills{
-		SkillByFilePath: map[string]*skill.Skill{
-			"/a/SKILL.md": {
-				FilePath: "/a/SKILL.md",
-				Frontmatter: map[string]any{
-					"name":        " foo ",
-					"description": " Foo skill ",
-					"category":    " dev ",
-					"tags":        []any{"go", " ", 123},
-					"examples":    []any{"run foo"},
-				},
+	loaded := skill.FromSkills([]*skill.Skill{
+		{
+			FilePath: "/a/SKILL.md",
+			Frontmatter: map[string]any{
+				"name":        " foo ",
+				"description": " Foo skill ",
+				"category":    " dev ",
+				"tags":        []any{"go", " ", 123},
+				"examples":    []any{"run foo"},
 			},
-			"/b/SKILL.md": {FilePath: "/b/SKILL.md", Frontmatter: map[string]any{"name": "foo"}},
-			"/c/SKILL.md": {FilePath: "/c/SKILL.md", Frontmatter: map[string]any{"name": "foo-2"}},
 		},
-	}
+		{FilePath: "/b/SKILL.md", Frontmatter: map[string]any{"name": "foo"}},
+		{FilePath: "/c/SKILL.md", Frontmatter: map[string]any{"name": "foo-2"}},
+	}, nil)
 	got := skillsFromLoaded(loaded)
 	if len(got) != 3 {
 		t.Fatalf("len(got) = %d, want 3", len(got))
@@ -156,7 +154,7 @@ func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
 }
 
 func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *testing.T) {
-	v := &agentExecutor{outputModes: parseOutputModes([]string{"text/plain"})}
+	v := sendValidator{outputModes: parseOutputModes([]string{"text/plain"})}
 
 	var refs []a2a.TaskID
 	for i := range 30 {
@@ -248,31 +246,5 @@ func TestValidatedPushConfigStoreRejectsEmptyHostname(t *testing.T) {
 	s := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
 	if _, err := s.Save(t.Context(), "t1", &a2a.PushConfig{URL: "http://:8080/hook"}); !errors.Is(err, a2a.ErrInvalidParams) {
 		t.Fatalf("Save(empty hostname) err = %v, want ErrInvalidParams", err)
-	}
-}
-
-func TestCloneCardIndependence(t *testing.T) {
-	orig := &a2a.AgentCard{
-		Name:                 "agent",
-		DefaultInputModes:    []string{"text/plain"},
-		DefaultOutputModes:   []string{"text/plain"},
-		SupportedInterfaces:  []*a2a.AgentInterface{{URL: "https://a.example/rpc"}},
-		Skills:               []a2a.AgentSkill{{ID: "s1", Tags: []string{"t1"}}},
-		SecuritySchemes:      a2a.NamedSecuritySchemes{"bearer": a2a.HTTPAuthSecurityScheme{Scheme: "bearer"}},
-		SecurityRequirements: []a2a.SecurityRequirements{{"bearer": {}}},
-	}
-	cp := cloneCard(orig)
-	cp.DefaultInputModes[0] = "mutated"
-	cp.SupportedInterfaces[0].URL = "https://b.example/rpc"
-	cp.Skills[0].Tags[0] = "mutated"
-	cp.SecuritySchemes["other"] = a2a.APIKeySecurityScheme{Name: "x"}
-	cp.SecurityRequirements[0]["bearer"] = []string{"scope"}
-
-	if orig.DefaultInputModes[0] != "text/plain" ||
-		orig.SupportedInterfaces[0].URL != "https://a.example/rpc" ||
-		orig.Skills[0].Tags[0] != "t1" ||
-		len(orig.SecuritySchemes) != 1 ||
-		len(orig.SecurityRequirements[0]["bearer"]) != 0 {
-		t.Fatalf("cloneCard aliased original card: %+v", orig)
 	}
 }

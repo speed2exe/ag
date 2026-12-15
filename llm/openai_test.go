@@ -41,7 +41,7 @@ func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
 	}
 }
 
-func TestGenerateStreamValidationAndSyncPanics(t *testing.T) {
+func TestGenerateStreamEmptyInput(t *testing.T) {
 	srv, hits := serveSSEData(t, nil)
 	assertEmptyInputError(t, newOpenAITestClient(srv.URL), hits, &models.UserPrompt{Text: ""})
 }

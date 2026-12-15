@@ -4,6 +4,7 @@
 package a2a
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -210,6 +211,9 @@ func parseAgentCard(body []byte) (*a2acore.AgentCard, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !bytes.Contains(body, []byte(`"url"`)) {
+		return card, nil
+	}
 	var legacy struct {
 		URL                 string                  `json:"url"`
 		PreferredTransport  string                  `json:"preferredTransport"`
@@ -237,7 +241,7 @@ func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL strin
 	if !ok || (statusErr.StatusCode != http.StatusNotFound && statusErr.StatusCode != http.StatusMethodNotAllowed) {
 		return nil, err
 	}
-	if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "file" && (u.Path == "" || u.Path == "/") {
+	if u, parseErr := url.Parse(rawURL); parseErr == nil && (u.Path == "" || u.Path == "/") {
 		if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(legacyAgentCardPath)); legacyErr == nil {
 			return legacyCard, nil
 		}
@@ -301,15 +305,15 @@ func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
 
 func grpcTransportFactory(newTransport func(*grpc.ClientConn) a2aclient.Transport) a2aclient.TransportFactory {
 	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2acore.AgentCard, iface *a2acore.AgentInterface) (a2aclient.Transport, error) {
-		_, target, useTLS, ok := parseInterfaceEndpoint(iface.URL, a2acore.TransportProtocolGRPC)
+		ep, ok := parseInterfaceEndpoint(iface.URL, a2acore.TransportProtocolGRPC)
 		if !ok {
 			return nil, fmt.Errorf("invalid gRPC endpoint %q", iface.URL)
 		}
 		creds := insecure.NewCredentials()
-		if useTLS {
+		if ep.useTLS {
 			creds = credentials.NewTLS(&tls.Config{})
 		}
-		conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
+		conn, err := grpc.NewClient(ep.grpcTarget, grpc.WithTransportCredentials(creds))
 		if err != nil {
 			return nil, err
 		}
@@ -331,8 +335,8 @@ func filterSafeInterfaces(rawURL string, card *a2acore.AgentCard) error {
 		if iface == nil {
 			return true
 		}
-		host, _, useTLS, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
-		return !ok || (requireTLS && !useTLS) || (!isFileCard && !strings.EqualFold(host, baseHost))
+		ep, ok := parseInterfaceEndpoint(iface.URL, iface.ProtocolBinding)
+		return !ok || (requireTLS && !ep.useTLS) || (!isFileCard && !strings.EqualFold(ep.host, baseHost))
 	})
 	if len(card.SupportedInterfaces) == 0 {
 		if isFileCard {
@@ -348,39 +352,53 @@ func validPort(p string) bool {
 	return err == nil && port > 0
 }
 
-func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (host, grpcTarget string, useTLS, ok bool) {
-	schemelessGRPC := !strings.Contains(rawURL, "://") && protocol == a2acore.TransportProtocolGRPC
+type parsedEndpoint struct {
+	host       string
+	grpcTarget string
+	useTLS     bool
+}
+
+func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (parsedEndpoint, bool) {
+	isGRPC := protocol == a2acore.TransportProtocolGRPC
+	schemelessGRPC := isGRPC && !strings.Contains(rawURL, "://")
 	if schemelessGRPC {
 		rawURL = "grpc://" + rawURL
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
-		return "", "", false, false
+		return parsedEndpoint{}, false
 	}
-	if port := u.Port(); port != "" && !validPort(port) {
-		return "", "", false, false
+	port := u.Port()
+	if port != "" && !validPort(port) {
+		return parsedEndpoint{}, false
 	}
-	host = u.Hostname()
+	if isGRPC && (u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && (schemelessGRPC || u.Path != "/"))) {
+		return parsedEndpoint{}, false
+	}
+
+	host := u.Hostname()
 	if schemelessGRPC {
-		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Port() == "" {
-			return "", "", false, false
+		if port == "" {
+			return parsedEndpoint{}, false
 		}
 		addr, addrErr := netip.ParseAddr(host)
 		loopback := strings.EqualFold(host, "localhost") || (addrErr == nil && addr.IsLoopback())
-		return host, u.Host, !loopback, true
+		return parsedEndpoint{host: host, grpcTarget: u.Host, useTLS: !loopback}, true
 	}
+
+	var useTLS bool
 	var defaultPort string
 	switch {
-	case u.Scheme == "https", u.Scheme == "grpcs" && protocol == a2acore.TransportProtocolGRPC:
+	case u.Scheme == "https", u.Scheme == "grpcs" && isGRPC:
 		useTLS, defaultPort = true, "443"
-	case u.Scheme == "http", u.Scheme == "grpc" && protocol == a2acore.TransportProtocolGRPC:
+	case u.Scheme == "http", u.Scheme == "grpc" && isGRPC:
 		useTLS, defaultPort = false, "80"
 	default:
-		return "", "", false, false
+		return parsedEndpoint{}, false
 	}
-	if protocol == a2acore.TransportProtocolGRPC &&
-		(u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "") {
-		return "", "", false, false
+	ep := parsedEndpoint{host: host, useTLS: useTLS}
+	if isGRPC {
+		ep.grpcTarget = net.JoinHostPort(host, cmp.Or(port, defaultPort))
 	}
-	return host, net.JoinHostPort(host, cmp.Or(u.Port(), defaultPort)), useTLS, true
+	return ep, true
 }

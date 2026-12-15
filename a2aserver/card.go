@@ -3,7 +3,6 @@ package a2aserver
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,14 +38,16 @@ func buildAgentCards(
 	}
 
 	var toolNames []string
-	for _, t := range tools {
-		if t != nil && t.Name != requestInputToolName {
-			toolNames = append(toolNames, t.Name)
+	if s.A2aServerExtendedCardPath == "" && auth.enabled() {
+		for _, t := range tools {
+			if t != nil && t.Name != requestInputToolName {
+				toolNames = append(toolNames, t.Name)
+			}
 		}
+		slices.Sort(toolNames)
 	}
-	slices.Sort(toolNames)
 
-	hasExtended := s.A2aServerExtendedCardPath != "" || (auth.enabled() && len(toolNames) > 0)
+	hasExtended := s.A2aServerExtendedCardPath != "" || len(toolNames) > 0
 	secSchemes, secReqs := auth.security()
 
 	publicCard = &a2a.AgentCard{
@@ -71,13 +72,14 @@ func buildAgentCards(
 	}
 
 	if hasExtended {
-		extendedCard = cloneCard(publicCard)
+		cp := *publicCard
+		extendedCard = &cp
 		if s.A2aServerExtendedCardPath != "" {
 			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err
 			}
 		} else {
-			extendedCard.Skills = append(extendedCard.Skills, a2a.AgentSkill{
+			extendedCard.Skills = append(slices.Clone(publicCard.Skills), a2a.AgentSkill{
 				ID:          "agent_tools",
 				Name:        "Agent Tools",
 				Description: "Authenticated tool capabilities available to this agent: " + strings.Join(toolNames, ", "),
@@ -89,6 +91,8 @@ func buildAgentCards(
 	return publicCard, extendedCard, nil
 }
 
+var cardParser = a2av0.NewAgentCardParser()
+
 func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	if path == "" {
 		return nil
@@ -96,7 +100,7 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	data, err := os.ReadFile(path)
 	var override *a2a.AgentCard
 	if err == nil {
-		override, err = a2av0.NewAgentCardParser()(data)
+		override, err = cardParser(data)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
@@ -136,54 +140,6 @@ func buildInterfaces(httpBaseURL, grpcTarget string, compatV0 bool) []*a2a.Agent
 		appendSet(pathV0JSONRPC, a2av0.Version)
 	}
 	return ifaces
-}
-
-func cloneCard(c *a2a.AgentCard) *a2a.AgentCard {
-	cp := *c
-	if len(c.SupportedInterfaces) > 0 {
-		cp.SupportedInterfaces = make([]*a2a.AgentInterface, len(c.SupportedInterfaces))
-		for i, iface := range c.SupportedInterfaces {
-			if iface != nil {
-				cp.SupportedInterfaces[i] = new(*iface)
-			}
-		}
-	}
-	cp.DefaultInputModes = slices.Clone(c.DefaultInputModes)
-	cp.DefaultOutputModes = slices.Clone(c.DefaultOutputModes)
-	if len(c.Skills) > 0 {
-		cp.Skills = make([]a2a.AgentSkill, len(c.Skills))
-		for i, sk := range c.Skills {
-			sk.Tags = slices.Clone(sk.Tags)
-			sk.Examples = slices.Clone(sk.Examples)
-			sk.InputModes = slices.Clone(sk.InputModes)
-			sk.OutputModes = slices.Clone(sk.OutputModes)
-			sk.SecurityRequirements = cloneSecurityRequirements(sk.SecurityRequirements)
-			cp.Skills[i] = sk
-		}
-	}
-	cp.SecuritySchemes = maps.Clone(c.SecuritySchemes)
-	cp.SecurityRequirements = cloneSecurityRequirements(c.SecurityRequirements)
-	cp.Signatures = slices.Clone(c.Signatures)
-	cp.Capabilities.Extensions = slices.Clone(c.Capabilities.Extensions)
-	return &cp
-}
-
-func cloneSecurityRequirements(reqs []a2a.SecurityRequirements) []a2a.SecurityRequirements {
-	if len(reqs) == 0 {
-		return nil
-	}
-	out := make([]a2a.SecurityRequirements, len(reqs))
-	for i, req := range reqs {
-		if req == nil {
-			continue
-		}
-		cloned := make(a2a.SecurityRequirements, len(req))
-		for k, scopes := range req {
-			cloned[k] = slices.Clone(scopes)
-		}
-		out[i] = cloned
-	}
-	return out
 }
 
 func replaceSlice[S ~[]E, E any](dst *S, src S) {

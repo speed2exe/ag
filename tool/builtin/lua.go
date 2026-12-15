@@ -74,6 +74,11 @@ static void ag_lua_close(ag_lua_session *sess) {
 	}
 }
 
+static int ag_lua_tostring(lua_State *L) {
+	luaL_tolstring(L, 1, NULL);
+	return 1;
+}
+
 static const char *ag_lua_run(
 	ag_lua_session *sess,
 	const char *setup,
@@ -125,7 +130,18 @@ static const char *ag_lua_run(
 		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
 	}
 	if (status != LUA_OK) {
-		const char *msg = luaL_tolstring(sess->state, -1, NULL);
+		const char *msg = NULL;
+		if (lua_type(sess->state, -1) == LUA_TSTRING) {
+			msg = lua_tostring(sess->state, -1);
+		} else {
+			lua_pushcfunction(sess->state, ag_lua_tostring);
+			lua_insert(sess->state, -2);
+			if (lua_pcall(sess->state, 1, 1, 0) == LUA_OK) {
+				msg = lua_tostring(sess->state, -1);
+			} else if (lua_type(sess->state, -1) == LUA_TSTRING) {
+				msg = lua_tostring(sess->state, -1);
+			}
+		}
 		err = msg != NULL ? msg : "unknown Lua error";
 	}
 

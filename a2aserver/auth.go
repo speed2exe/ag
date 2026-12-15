@@ -111,6 +111,7 @@ func (c authConfig) taskStoreAuthenticator() taskstore.Authenticator {
 		if requireAuth {
 			return "", a2a.ErrUnauthenticated
 		}
+		// taskstore.InMemory.List rejects empty usernames as unauthenticated.
 		return "anonymous", nil
 	}
 }

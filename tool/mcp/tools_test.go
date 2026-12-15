@@ -73,9 +73,9 @@ func TestConvertGoSDKToolArguments(t *testing.T) {
 	}
 	defer func() { _ = cs.Close() }()
 
-	tl, err := convertGoSDKTool(cs, "srv", &mcp.Tool{Name: "echo"})
+	tl, err := convertTool(cs, "srv", &mcp.Tool{Name: "echo"})
 	if err != nil {
-		t.Fatalf("convertGoSDKTool: %v", err)
+		t.Fatalf("convertTool: %v", err)
 	}
 
 	for _, tc := range []struct {

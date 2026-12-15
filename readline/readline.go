@@ -171,6 +171,7 @@ static int signal_getc(FILE *stream) {
 static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	struct sigaction action = {0};
 	struct sigaction old_actions[HANDLED_SIGNAL_COUNT];
+	int installed[HANDLED_SIGNAL_COUNT] = {0};
 
 	init_sig_pipe();
 	drain_sig_pipe();
@@ -184,7 +185,7 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	sigemptyset(&action.sa_mask);
 
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
-		sigaction(handled_signals[i], &action, &old_actions[i]);
+		installed[i] = sigaction(handled_signals[i], &action, &old_actions[i]) == 0;
 	}
 	rl_getc_func_t *old_getc = rl_getc_function;
 	rl_getc_function = signal_getc;
@@ -193,7 +194,9 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 
 	rl_getc_function = old_getc;
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
-		sigaction(handled_signals[i], &old_actions[i], NULL);
+		if (installed[i]) {
+			sigaction(handled_signals[i], &old_actions[i], NULL);
+		}
 	}
 	int sig = atomic_load(&got_sigs) & AG_SIG_ABORT;
 	if (sig != 0 && rl_last_func != rl_newline) {
@@ -211,6 +214,7 @@ import "C"
 import (
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"unsafe"
 )
@@ -258,11 +262,12 @@ func AddHistory(line string) {
 }
 
 // StifleHistory caps GNU readline's in-memory history list to maxEntries.
+// Non-positive values are ignored (leaving history unstifled).
 func StifleHistory(maxEntries int) {
 	if maxEntries <= 0 {
 		return
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	C.stifle_history(C.int(maxEntries))
+	C.stifle_history(C.int(min(maxEntries, math.MaxInt32)))
 }

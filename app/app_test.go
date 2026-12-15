@@ -135,11 +135,9 @@ func TestRuntimeNewAgentSubagentScopingAndNestedIsolation(t *testing.T) {
 	rt := &Runtime{
 		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 5},
 		model:    model,
-		Skills: &skill.Skills{
-			SkillByFilePath: map[string]*skill.Skill{
-				"/skills/a/SKILL.md": {FilePath: "/skills/a/SKILL.md", Frontmatter: map[string]any{"name": "a"}},
-			},
-		},
+		Skills: skill.FromSkills([]*skill.Skill{
+			{FilePath: "/skills/a/SKILL.md", Frontmatter: map[string]any{"name": "a"}},
+		}, nil),
 		instructions: []string{"base-inst"},
 	}
 

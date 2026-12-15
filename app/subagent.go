@@ -13,7 +13,6 @@ import (
 	"github.com/speed2exe/ag/skill"
 	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/tool/a2a"
 )
 
 // TurnObserver optionally observes a subagent turn's streaming events
@@ -88,7 +87,10 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 	}
 
 	instructions := subSkills.BuildInstructions()
-	if slices.ContainsFunc(in.ToolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
+	if slices.ContainsFunc(r.a2aClients.Tools(), func(t *tool.Tool) bool {
+		_, ok := subTools[t.Name]
+		return ok
+	}) {
 		if s := r.a2aClients.BuildInstructions(); s != "" {
 			instructions = append(instructions, s)
 		}

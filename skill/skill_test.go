@@ -9,38 +9,36 @@ import (
 )
 
 func TestBuildInstructionsDeterministic(t *testing.T) {
-	skills := &Skills{
-		SkillByFilePath: map[string]*Skill{
-			"/b/SKILL.md": {
-				FilePath: "/b/SKILL.md",
-				Frontmatter: map[string]any{
-					"name":        "beta",
-					"version":     "1.0.0",
-					"description": "second skill",
-					"category":    "tools",
-					"metadata": map[string]any{
-						"zeta":  1,
-						"alpha": 2,
-						"mid":   3,
-					},
-				},
-			},
-			"/a/SKILL.md": {
-				FilePath: "/a/SKILL.md",
-				Frontmatter: map[string]any{
-					"name":        "alpha",
-					"version":     "2.0.0",
-					"description": "first skill",
-					"category":    "dev",
-					"metadata": map[string]any{
-						"k3": "v3",
-						"k1": "v1",
-						"k2": "v2",
-					},
+	skills := FromSkills([]*Skill{
+		{
+			FilePath: "/b/SKILL.md",
+			Frontmatter: map[string]any{
+				"name":        "beta",
+				"version":     "1.0.0",
+				"description": "second skill",
+				"category":    "tools",
+				"metadata": map[string]any{
+					"zeta":  1,
+					"alpha": 2,
+					"mid":   3,
 				},
 			},
 		},
-	}
+		{
+			FilePath: "/a/SKILL.md",
+			Frontmatter: map[string]any{
+				"name":        "alpha",
+				"version":     "2.0.0",
+				"description": "first skill",
+				"category":    "dev",
+				"metadata": map[string]any{
+					"k3": "v3",
+					"k1": "v1",
+					"k2": "v2",
+				},
+			},
+		},
+	}, nil)
 
 	first := skills.BuildInstructions()
 	if len(first) != 1 {
@@ -55,26 +53,32 @@ func TestBuildInstructionsDeterministic(t *testing.T) {
 	}
 }
 
-func TestSubsetClonesPreload(t *testing.T) {
-	s := &Skills{
-		SkillByFilePath: map[string]*Skill{
-			"/skills/demo/SKILL.md": {
-				FilePath:    "/skills/demo/SKILL.md",
-				Frontmatter: map[string]any{"name": "demo"},
-			},
+func TestSubsetPreservesPreloadAndIsolates(t *testing.T) {
+	s := FromSkills([]*Skill{
+		{
+			FilePath:    "/skills/demo/SKILL.md",
+			Frontmatter: map[string]any{"name": "demo"},
 		},
-		PreloadSkillByFilePath: map[string]string{
-			"/preload/SKILL.md": "preloaded",
+		{
+			FilePath:    "/skills/other/SKILL.md",
+			Frontmatter: map[string]any{"name": "other"},
 		},
-	}
+	}, []string{"preloaded"})
 
 	sub, err := s.Subset([]string{"/skills/demo/SKILL.md"})
 	if err != nil {
 		t.Fatalf("Subset failed: %v", err)
 	}
-	sub.PreloadSkillByFilePath["/preload/SKILL.md"] = "mutated"
-	if s.PreloadSkillByFilePath["/preload/SKILL.md"] != "preloaded" {
-		t.Fatalf("Subset shared mutable PreloadSkillByFilePath map with parent")
+	if got := sub.Sorted(); len(got) != 1 || got[0].FilePath != "/skills/demo/SKILL.md" {
+		t.Fatalf("sub.Sorted() = %+v, want only /skills/demo/SKILL.md", got)
+	}
+	inst := sub.BuildInstructions()
+	if len(inst) != 2 || inst[0] != "preloaded" || !strings.Contains(inst[1], "demo") || strings.Contains(inst[1], "other") {
+		t.Fatalf("sub.BuildInstructions() = %v, want preloaded + demo only", inst)
+	}
+	inst[0] = "mutated"
+	if got := s.BuildInstructions(); got[0] != "preloaded" {
+		t.Fatalf("mutating BuildInstructions slice mutated parent: %v", got)
 	}
 }
 
@@ -100,11 +104,9 @@ func TestLoadSkillSkipsNonUTF8FilePath(t *testing.T) {
 
 	var logs []string
 	skills := New(func(s string) { logs = append(logs, s) }, []string{dir}, nil)
-	if _, ok := skills.SkillByFilePath[goodPath]; !ok {
-		t.Fatalf("expected valid skill %q to be loaded", goodPath)
-	}
-	if _, ok := skills.SkillByFilePath[badPath]; ok {
-		t.Fatalf("expected non-UTF-8 skill %q to be skipped", badPath)
+	loaded := skills.Sorted()
+	if len(loaded) != 1 || loaded[0].FilePath != goodPath {
+		t.Fatalf("Sorted() = %+v, want only %q", loaded, goodPath)
 	}
 	instructions := skills.BuildInstructions()
 	if len(instructions) != 1 || !strings.Contains(instructions[0], goodPath) {

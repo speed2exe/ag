@@ -1,6 +1,7 @@
 package a2aserver
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -18,6 +19,36 @@ const (
 	maxInlineRawBytes     = 1 << 20   // 1 MiB max inline UTF-8 raw part
 	maxRelatedTasksBytes  = 256 << 10 // 256 KiB cap across all referenced tasks
 )
+
+// sendValidator validates SendMessage / SendStreamingMessage parameters
+// before a2asrv creates or mutates any stored task.
+type sendValidator struct {
+	a2asrv.PassthroughCallInterceptor
+	outputModes []string
+}
+
+func (v sendValidator) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
+	if req == nil {
+		return ctx, nil, nil
+	}
+	sendReq, _ := req.Payload.(*a2a.SendMessageRequest)
+	if sendReq == nil {
+		return ctx, nil, nil
+	}
+	var accepted []string
+	if sendReq.Config != nil {
+		accepted = sendReq.Config.AcceptedOutputModes
+	}
+	_, msgText, err := prepareSend(v.outputModes, accepted, sendReq.Message)
+	if err != nil {
+		return ctx, nil, err
+	}
+	hasRef := slices.ContainsFunc(sendReq.Message.ReferenceTasks, func(id a2a.TaskID) bool { return id != "" })
+	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
+		return ctx, nil, fmt.Errorf("message contains no usable content: %w", a2a.ErrInvalidParams)
+	}
+	return ctx, nil, nil
+}
 
 func prepareSend(supportedOutputModes, acceptedOutputModes []string, msg *a2a.Message) (outputMediaType, msgText string, err error) {
 	if msg == nil {

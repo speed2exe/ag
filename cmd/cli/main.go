@@ -14,7 +14,6 @@ import (
 	"syscall"
 
 	"github.com/speed2exe/ag/app"
-	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/readline"
 	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
@@ -27,7 +26,7 @@ func main() {
 	defer stop()
 	p := render.NewPrinter(os.Stdout)
 	if err := mainErr(ctx, p); err != nil {
-		p.Print(render.ColorRed, err.Error(), render.Reset, "\n")
+		p.Error(err.Error())
 		os.Exit(1)
 	}
 }
@@ -44,8 +43,8 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 	}
 	defer rt.Close()
 
-	subObs := newSubagentObserver(p)
-	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: subObs.observe})
+	ep := render.NewEventPrinter(p)
+	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: ep.SubagentObserver()})
 	ctxId := resolveInitialContextId(rt.Store, settings)
 
 	processPrompt := func(userPrompt string, bellOnDone bool) {
@@ -53,14 +52,14 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
 
-		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, subObs.active.Print)
-		subObs.active.FinishCurrentOutput()
+		nextCtxId := agent.Run(turnCtx, ctxId, userPrompt, ep.Print)
+		ep.FinishCurrentOutput()
 		if turnCtx.Err() != nil && ctx.Err() == nil && p.IsTTY() {
 			p.Print("^C\n")
 		}
-		printContextID(p, nextCtxId)
+		p.ContextID(nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
-			p.Print(render.Bell)
+			p.Bell()
 		}
 		if nextCtxId != "" {
 			ctxId = nextCtxId
@@ -140,41 +139,4 @@ func resolveInitialContextId(st *store.Store, settings *setting.Settings) string
 		slog.Warn("failed to load session", "key", settings.SessionKey, "err", err)
 	}
 	return cmp.Or(sessCtxId, settings.ContextId)
-}
-
-func printContextID(p *render.Printer, ctxID string) {
-	if ctxID != "" {
-		p.Print(render.ColorPurple, "--context-id ", ctxID, render.Reset, "\n")
-	}
-}
-
-// subagentObserver coordinates terminal rendering and indentation between the
-// root agent and any nested subagents running during a turn.
-type subagentObserver struct {
-	p      *render.Printer
-	active *render.EventPrinter
-}
-
-func newSubagentObserver(p *render.Printer) *subagentObserver {
-	return &subagentObserver{p: p, active: render.NewEventPrinter(p)}
-}
-
-func (o *subagentObserver) observe() (func(models.Event), func(string)) {
-	prev := o.active
-	prev.FinishCurrentOutput()
-	o.p.Indent()
-	ep := render.NewEventPrinter(o.p)
-	o.active = ep
-
-	done := false
-	return ep.Print, func(ctxID string) {
-		if done {
-			return
-		}
-		done = true
-		ep.FinishCurrentOutput()
-		printContextID(o.p, ctxID)
-		o.p.UnIndent()
-		o.active = prev
-	}
 }

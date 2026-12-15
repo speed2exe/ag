@@ -183,23 +183,6 @@ func TestWalkMessagesPanicsOnInvalidMessages(t *testing.T) {
 	walkMessages([]models.Message{&unknownMessage{}}, messageHandler{})
 }
 
-func TestThoughtCacheBoundsSize(t *testing.T) {
-	var c thoughtCache[string]
-	items := []string{"sig"}
-
-	for i := range maxCachedThoughts {
-		c.put(fmt.Sprintf("call-%d", i), items)
-	}
-	// Adding one past the cap clears older entries and retains the newest.
-	c.put("call-overflow", items)
-	if len(c.get("call-0")) != 0 {
-		t.Fatal("expected old entries to be cleared past cap")
-	}
-	if len(c.get("call-overflow")) != 1 {
-		t.Fatal("expected newest entry to remain cached")
-	}
-}
-
 type sseFrame struct{ name, data string }
 
 func serveSSE(t *testing.T, frames []sseFrame) (*httptest.Server, *int) {
@@ -298,19 +281,23 @@ func TestRunStreamPropagatesEmitPanicAndSkipsCanceledFn(t *testing.T) {
 		}
 	})
 
-	t.Run("panic inside caller emit propagates", func(t *testing.T) {
+	t.Run("panic inside caller emit propagates without re-invoking emit", func(t *testing.T) {
 		var caught any
+		calls := 0
 		func() {
 			defer func() { caught = recover() }()
 			runStream(t.Context(), func(models.Event) {
-				panic("caller boom")
+				calls++
+				if calls == 1 {
+					panic("caller boom")
+				}
 			}, func(emit eventSender) error {
 				emit(&models.OutputText{Text: "hi"})
 				return nil
 			})
 		}()
-		if caught != "caller boom" {
-			t.Fatalf("recovered = %v, want %q", caught, "caller boom")
+		if caught != "caller boom" || calls != 1 {
+			t.Fatalf("recovered = %v (calls=%d), want %q (calls=1)", caught, calls, "caller boom")
 		}
 	})
 }

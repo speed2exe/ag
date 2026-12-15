@@ -80,6 +80,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 		tools   []*tool.Tool
 		logs    []string
 	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "ag", Version: "1.0.0"}, nil)
 	results := make([]serverResult, len(serverNames))
 	var wg sync.WaitGroup
 	for i, serverName := range serverNames {
@@ -91,7 +92,7 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 			recLog := func(format string, args ...any) {
 				r.logs = append(r.logs, fmt.Sprintf(format, args...))
 			}
-			session, tools, err := connectServer(serverCtx, recLog, serverName, cfg)
+			session, tools, err := connectServer(serverCtx, client, recLog, serverName, cfg)
 			if err != nil {
 				recLog("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
 				return
@@ -174,13 +175,13 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 	}
 }
 
-func connectServer(ctx context.Context, logf func(string, ...any), serverName string, cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {
+func connectServer(ctx context.Context, client *mcp.Client, logf func(string, ...any), serverName string, cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {
 	transport, err := buildTransport(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "ag", Version: "1.0.0"}, nil).Connect(ctx, transport, nil)
+	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to connect: %w", err)
 	}
@@ -194,7 +195,7 @@ func connectServer(ctx context.Context, logf func(string, ...any), serverName st
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to list tools: %w", err)
 		}
-		t, err := convertGoSDKTool(session, serverName, mt)
+		t, err := convertTool(session, serverName, mt)
 		if err != nil {
 			logf("warning: MCP config server %q: failed to convert tool %q: %v; skipping\n", serverName, mt.Name, err)
 			continue
@@ -223,7 +224,7 @@ func (headers headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-func convertGoSDKTool(session *mcp.ClientSession, serverName string, mt *mcp.Tool) (*tool.Tool, error) {
+func convertTool(session *mcp.ClientSession, serverName string, mt *mcp.Tool) (*tool.Tool, error) {
 	schema := []byte(`{"type":"object"}`)
 	if mt.InputSchema != nil {
 		var err error

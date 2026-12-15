@@ -11,7 +11,6 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -26,14 +25,15 @@ type anthropicClient struct {
 	thoughts thoughtCache[anthropic.ContentBlockParamUnion]
 }
 
-func newAnthropicClient(s *setting.Settings) *anthropicClient {
+// NewAnthropic constructs a Model backed by the Anthropic Messages API.
+func NewAnthropic(baseURL, model string) Model {
 	var opts []option.RequestOption
-	if s.AnthropicBaseUrl != "" {
-		opts = append(opts, option.WithBaseURL(s.AnthropicBaseUrl))
+	if baseURL != "" {
+		opts = append(opts, option.WithBaseURL(baseURL))
 	}
 	return &anthropicClient{
 		client: anthropic.NewClient(opts...),
-		model:  s.AnthropicModel,
+		model:  model,
 	}
 }
 

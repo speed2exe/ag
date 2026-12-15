@@ -112,7 +112,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 		return nil, fmt.Errorf("failed to initialize sqlite store: %w", err)
 	}
 
-	rt.model, err = llm.New(settings)
+	rt.model, err = newModel(settings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
@@ -271,4 +271,17 @@ func (r *Runtime) loadAgentsMD() string {
 		return ""
 	}
 	return "The following project instructions come from " + filename + " files found in this project:\n\n" + strings.Join(sections, "\n\n")
+}
+
+func newModel(s *setting.Settings) (llm.Model, error) {
+	switch s.LlmProvider {
+	case setting.LlmProviderAnthropic:
+		return llm.NewAnthropic(s.AnthropicBaseUrl, s.AnthropicModel), nil
+	case setting.LlmProviderOpenAI:
+		return llm.NewOpenAI(s.OpenAIApiKey, s.OpenAIBaseURL, s.OpenAIModel), nil
+	case setting.LlmProviderGemini:
+		return llm.NewGemini(s.GeminiApiKey, s.GeminiBaseURL, s.GeminiModel)
+	default:
+		return nil, fmt.Errorf("unsupported llm provider: %s", s.LlmProvider)
+	}
 }

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/setting"
 	"google.golang.org/genai/interactions/models/interactions"
 )
 
@@ -248,11 +247,7 @@ func TestGeminiGenerateStreamSSEAndValidation(t *testing.T) {
 		interactionCompleted("int_sse", interactions.InteractionSseEventInteractionStatusCompleted, geminiUsage(70, 0, 20, 0)),
 	})
 
-	c, err := newGeminiClient(&setting.Settings{
-		GeminiApiKey:  "test-key",
-		GeminiBaseURL: srv.URL,
-		GeminiModel:   "gemini-2.5-flash",
-	})
+	c, err := NewGemini("test-key", srv.URL, "gemini-2.5-flash")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
