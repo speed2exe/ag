@@ -72,8 +72,7 @@ func buildAgentCards(
 	}
 
 	if hasExtended {
-		cp := *publicCard
-		extendedCard = &cp
+		extendedCard = new(*publicCard)
 		if s.A2aServerExtendedCardPath != "" {
 			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err

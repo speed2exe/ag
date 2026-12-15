@@ -312,22 +312,17 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 		}
 		return nil
 	}
-	now := time.Now().UnixNano()
-	if maxCount < 0 {
-		if _, err := s.db.Exec(`INSERT INTO history (prompt, created_at) VALUES (?, ?)`, prompt, now); err != nil {
-			return fmt.Errorf("failed to insert history prompt: %w", err)
-		}
-		return nil
-	}
 	return s.withTx(func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`INSERT INTO history (prompt, created_at) VALUES (?, ?)`, prompt, now); err != nil {
+		if _, err := tx.Exec(`INSERT INTO history (prompt, created_at) VALUES (?, ?)`, prompt, time.Now().UnixNano()); err != nil {
 			return fmt.Errorf("failed to insert history prompt: %w", err)
 		}
-		if _, err := tx.Exec(
-			`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
-			maxCount,
-		); err != nil {
-			return fmt.Errorf("failed to prune history: %w", err)
+		if maxCount > 0 {
+			if _, err := tx.Exec(
+				`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
+				maxCount,
+			); err != nil {
+				return fmt.Errorf("failed to prune history: %w", err)
+			}
 		}
 		return nil
 	})

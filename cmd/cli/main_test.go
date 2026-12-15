@@ -27,14 +27,20 @@ func TestResolveInitialContextId(t *testing.T) {
 		{"explicit context id without session", false, setting.Settings{ContextId: "ctx-explicit"}, "ctx-explicit"},
 		{"matching session returns stored context id", false, setting.Settings{SessionKey: "work"}, "ctx-work"},
 		{"missing session returns empty", false, setting.Settings{SessionKey: "missing"}, ""},
-		{"store error falls back to explicit context id", true, setting.Settings{SessionKey: "work", ContextId: "ctx-fallback"}, "ctx-fallback"},
+		{"store error returns empty", true, setting.Settings{SessionKey: "work"}, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			s := st
 			if tc.closeStore {
-				_ = st.Close()
+				closed, err := store.Open(":memory:")
+				if err != nil {
+					t.Fatalf("store.Open: %v", err)
+				}
+				_ = closed.Close()
+				s = closed
 			}
-			if got := resolveInitialContextId(st, &tc.settings); got != tc.want {
+			if got := resolveInitialContextId(s, &tc.settings); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})

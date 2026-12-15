@@ -158,6 +158,9 @@ func (s *geminiStreamState) commitHopUsage() {
 }
 
 func (s *geminiStreamState) handleInteractionStatus(status interactions.InteractionSseEventInteractionStatus, u *interactions.Usage, isCompletedEvent bool) error {
+	if s.hopEnded && status != interactions.InteractionSseEventInteractionStatusRequiresContinuation {
+		s.commitHopUsage()
+	}
 	if u != nil {
 		setPositive(&s.hopUsage.InputTokens, deref(u.TotalInputTokens))
 		setPositive(&s.hopUsage.InputTokensCached, deref(u.TotalCachedTokens))

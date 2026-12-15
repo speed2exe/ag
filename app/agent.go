@@ -62,6 +62,9 @@ func newTurnRunner(agent *Agent, onEvent func(models.Event)) *turnRunner {
 }
 
 func (r *turnRunner) allowContext(contextId string) {
+	if contextId == "" {
+		return
+	}
 	if r.ctxScope == nil {
 		r.ctxScope = make(map[string]bool)
 	}
@@ -101,15 +104,11 @@ func agentOutputs(items []*models.ToolCall) iter.Seq[models.AgentOutput] {
 }
 
 func (r *turnRunner) initHistory(ctxId string, messages []models.Message) {
-	if ctxId != "" {
-		r.allowContext(ctxId)
-	}
+	r.allowContext(ctxId)
 	for _, msg := range messages {
 		if tcs, ok := msg.(*models.ToolCalls); ok && tcs != nil {
 			for out := range agentOutputs(tcs.Items) {
-				if out.ContextId != "" {
-					r.allowContext(out.ContextId)
-				}
+				r.allowContext(out.ContextId)
 			}
 		}
 	}

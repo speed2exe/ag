@@ -130,18 +130,12 @@ static const char *ag_lua_run(
 		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
 	}
 	if (status != LUA_OK) {
-		const char *msg = NULL;
-		if (lua_type(sess->state, -1) == LUA_TSTRING) {
-			msg = lua_tostring(sess->state, -1);
-		} else {
+		if (lua_type(sess->state, -1) != LUA_TSTRING) {
 			lua_pushcfunction(sess->state, ag_lua_tostring);
 			lua_insert(sess->state, -2);
-			if (lua_pcall(sess->state, 1, 1, 0) == LUA_OK) {
-				msg = lua_tostring(sess->state, -1);
-			} else if (lua_type(sess->state, -1) == LUA_TSTRING) {
-				msg = lua_tostring(sess->state, -1);
-			}
+			lua_pcall(sess->state, 1, 1, 0);
 		}
+		const char *msg = lua_type(sess->state, -1) == LUA_TSTRING ? lua_tostring(sess->state, -1) : NULL;
 		err = msg != NULL ? msg : "unknown Lua error";
 	}
 

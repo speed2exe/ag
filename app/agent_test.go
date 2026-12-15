@@ -405,10 +405,6 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 	})
 
 	t.Run("runToolLoop backs off auto-compaction after manual failure at threshold", func(t *testing.T) {
-		noopTool := &tool.Tool{
-			Name: "noop",
-			Call: func(context.Context, []byte) ([]byte, error) { return []byte("ok"), nil },
-		}
 		compactTool := compactTool()
 		model := &fakeModel{
 			callEvents: [][]models.Event{
@@ -421,7 +417,7 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 		}
 		runner := newRunner(&Agent{
 			Model:                   model,
-			Tools:                   []*tool.Tool{noopTool, compactTool},
+			Tools:                   []*tool.Tool{noopTool("noop"), compactTool},
 			MaxStepsAfterUserPrompt: 3,
 		}, &models.UserPrompt{Text: "go"})
 		runner.runToolLoop(t.Context())

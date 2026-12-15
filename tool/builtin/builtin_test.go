@@ -133,7 +133,7 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 	t.Run("sandbox disables dangerous globals and C loaders", func(t *testing.T) {
 		out := mustCallLua(t, t.Context(), "sandbox.lua", `
 			return {
-				debug = debug == nil and not pcall(require, debug),
+				debug = debug == nil and not pcall(require, "debug"),
 				exec = os.execute == nil,
 				exit = os.exit == nil,
 				locale = os.setlocale == nil,
@@ -296,7 +296,7 @@ func TestLuaEmptyResultPreservedAndNonStringErrors(t *testing.T) {
 			{`return ""`, `"result":""`},
 			{`return {}`, `"result":{}`},
 		} {
-			raw, err := callTool(t, t.Context(), Lua(), models.LuaInput{Name: "empty.lua", Script: tc.script})
+			raw, err := callLua(t, t.Context(), "empty.lua", tc.script)
 			if err != nil {
 				t.Fatalf("Call(%q): %v", tc.script, err)
 			}
@@ -304,7 +304,7 @@ func TestLuaEmptyResultPreservedAndNonStringErrors(t *testing.T) {
 				t.Fatalf("Call(%q) JSON = %s, want substring %s", tc.script, raw, tc.want)
 			}
 		}
-		raw, err := callTool(t, t.Context(), Lua(), models.LuaInput{Name: "nil.lua", Script: `return nil`})
+		raw, err := callLua(t, t.Context(), "nil.lua", `return nil`)
 		if err != nil {
 			t.Fatalf("Call(return nil): %v", err)
 		}
@@ -314,26 +314,19 @@ func TestLuaEmptyResultPreservedAndNonStringErrors(t *testing.T) {
 	})
 
 	t.Run("non-string Lua errors use tostring/metamethod", func(t *testing.T) {
-		_, err := callTool(t, t.Context(), Lua(), models.LuaInput{
-			Name:   "meta_err.lua",
-			Script: `error(setmetatable({}, {__tostring = function() return "custom meta error" end}))`,
-		})
-		if err == nil || !strings.Contains(err.Error(), "custom meta error") {
-			t.Fatalf("err = %v, want substring %q", err, "custom meta error")
-		}
-		_, err = callTool(t, t.Context(), Lua(), models.LuaInput{
-			Name:   "table_err.lua",
-			Script: `error({code = 42})`,
-		})
-		if err == nil || strings.Contains(err.Error(), "unknown lua error") || !strings.Contains(err.Error(), "table:") {
-			t.Fatalf("err = %v, want formatted table error", err)
-		}
-		_, err = callTool(t, t.Context(), Lua(), models.LuaInput{
-			Name:   "throwing_tostring.lua",
-			Script: `error(setmetatable({}, {__tostring = function() error("tostring failed") end}))`,
-		})
-		if err == nil || !strings.Contains(err.Error(), "tostring failed") {
-			t.Fatalf("err = %v, want protected tostring error", err)
+		for _, tc := range []struct {
+			name   string
+			script string
+			want   string
+		}{
+			{"meta_err.lua", `error(setmetatable({}, {__tostring = function() return "custom meta error" end}))`, "custom meta error"},
+			{"table_err.lua", `error({code = 42})`, "table:"},
+			{"throwing_tostring.lua", `error(setmetatable({}, {__tostring = function() error("tostring failed") end}))`, "tostring failed"},
+		} {
+			_, err := callLua(t, t.Context(), tc.name, tc.script)
+			if err == nil || strings.Contains(err.Error(), "unknown Lua error") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err = %v, want substring %q", tc.name, err, tc.want)
+			}
 		}
 	})
 }

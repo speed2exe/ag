@@ -88,8 +88,7 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 
 	instructions := subSkills.BuildInstructions()
 	if slices.ContainsFunc(r.a2aClients.Tools(), func(t *tool.Tool) bool {
-		_, ok := subTools[t.Name]
-		return ok
+		return subTools[t.Name] == t
 	}) {
 		if s := r.a2aClients.BuildInstructions(); s != "" {
 			instructions = append(instructions, s)

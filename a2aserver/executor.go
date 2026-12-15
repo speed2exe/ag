@@ -111,7 +111,9 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	defer func() {
 		if !sink.stopped && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
 			if taskSubmitted {
-				sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
+				if sink.closeStartedArtifact() {
+					sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
+				}
 			} else {
 				yield(nil, errServerShuttingDown)
 			}
@@ -148,9 +150,16 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		}
 	}
 
-	genCtx := context.WithValue(streamCtx, inputRequestKey{}, func(req *requestInputInput) { sink.inputReq = req })
+	genCtx := context.WithValue(streamCtx, inputRequestKey{}, func(req *requestInputInput) {
+		if sink.inputReq == nil {
+			sink.inputReq = req
+		}
+	})
 	nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
 	if runCtx.Err() != nil || sink.stopped {
+		if !sink.stopped && ctx.Err() == nil {
+			sink.closeStartedArtifact()
+		}
 		return
 	}
 
@@ -301,8 +310,8 @@ func (a *artifactSink) handle(rawEv models.Event) {
 		a.pending = ev.Text
 	case *models.ToolCalls:
 		if a.inputReq != nil {
-			// Stop the agent loop immediately after recording the tool call so no
-			// extra LLM turn or follow-up tool calls run before input-required.
+			// Stop the agent loop after recording the tool batch so no extra LLM turn
+			// runs before transitioning to input-required.
 			a.stopStream()
 			return
 		}
@@ -349,7 +358,7 @@ func (a *artifactSink) conclude() {
 // closeStartedArtifact finalizes an already-started streaming artifact with
 // LastChunk=true without creating a new artifact when nothing was streamed yet.
 func (a *artifactSink) closeStartedArtifact() bool {
-	if a.artifactID == "" || a.outputMediaType == jsonOutputMimeType {
+	if a.artifactID == "" {
 		return true
 	}
 	return a.flushPendingText()

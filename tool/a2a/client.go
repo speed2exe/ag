@@ -4,7 +4,6 @@
 package a2a
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -210,9 +209,6 @@ func parseAgentCard(body []byte) (*a2acore.AgentCard, error) {
 	card, err := baseCardParser(body)
 	if err != nil {
 		return nil, err
-	}
-	if !bytes.Contains(body, []byte(`"url"`)) {
-		return card, nil
 	}
 	var legacy struct {
 		URL                 string                  `json:"url"`

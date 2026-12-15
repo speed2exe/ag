@@ -34,15 +34,11 @@ type Skills struct {
 // New loads on-demand and preloaded skills from the configured paths.
 func New(log func(string), skillPaths, preloadSkillPaths []string) *Skills {
 	loaded := loadFromPaths(log, skillPaths, "loaded", loadSkillFile)
-	preloadedMap := loadFromPaths(log, preloadSkillPaths, "preloaded", func(path string) (string, error) {
+	preloaded := loadFromPaths(log, preloadSkillPaths, "preloaded", func(path string) (string, error) {
 		contents, err := os.ReadFile(path)
 		return string(contents), err
 	})
-	preloaded := make([]string, 0, len(preloadedMap))
-	for _, path := range slices.Sorted(maps.Keys(preloadedMap)) {
-		preloaded = append(preloaded, preloadedMap[path])
-	}
-	return FromSkills(slices.Collect(maps.Values(loaded)), preloaded)
+	return FromSkills(loaded, preloaded)
 }
 
 // FromSkills constructs an immutable Skills collection from pre-built skills
@@ -80,30 +76,24 @@ func (s *Skills) Sorted() []*Skill {
 // Subset returns a new Skills containing only the requested on-demand skill
 // paths while preserving any preloaded skills from s.
 func (s *Skills) Subset(paths []string) (*Skills, error) {
-	var preloaded []string
-	if s != nil {
-		preloaded = s.preloaded
-	}
-	if len(paths) == 0 {
-		return &Skills{preloaded: preloaded}, nil
+	if s == nil {
+		if len(paths) > 0 {
+			return nil, fmt.Errorf("skill %s not found", paths[0])
+		}
+		return &Skills{}, nil
 	}
 	selected := make([]*Skill, 0, len(paths))
 	for _, path := range paths {
-		var sk *Skill
-		if s != nil {
-			sk = s.byPath[path]
-			if sk == nil && len(s.byCanonical) > 0 {
-				sk = s.byCanonical[canonicalKey(path)]
-			}
+		sk := s.byPath[path]
+		if sk == nil && len(s.byCanonical) > 0 {
+			sk = s.byCanonical[canonicalKey(path)]
 		}
 		if sk == nil {
 			return nil, fmt.Errorf("skill %s not found", path)
 		}
 		selected = append(selected, sk)
 	}
-	sub := FromSkills(selected, nil)
-	sub.preloaded = preloaded
-	return sub, nil
+	return FromSkills(selected, s.preloaded), nil
 }
 
 // BuildInstructions returns system prompt fragments for preloaded and on-demand skills.
@@ -132,7 +122,7 @@ func canonicalKey(p string) string {
 	return filepath.Clean(p)
 }
 
-func loadFromPaths[T any](log func(string), roots []string, verb string, parse func(string) (T, error)) map[string]T {
+func loadFromPaths[T any](log func(string), roots []string, verb string, parse func(string) (T, error)) []T {
 	logf := func(format string, args ...any) {
 		if log != nil {
 			log(fmt.Sprintf(format, args...))
@@ -182,7 +172,11 @@ func loadFromPaths[T any](log func(string), roots []string, verb string, parse f
 		walk(root)
 		logf("%s %d skills from %s\n", verb, len(result)-before, root)
 	}
-	return result
+	out := make([]T, 0, len(result))
+	for _, path := range slices.Sorted(maps.Keys(result)) {
+		out = append(out, result[path])
+	}
+	return out
 }
 
 // loadSkillFile parses SKILL.md content according to the Agent Skills specification.

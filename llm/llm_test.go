@@ -16,11 +16,11 @@ import (
 
 func TestStreamSkipsEmitWhenContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
 
 	runStream(ctx, func(ev models.Event) {
 		t.Fatalf("unexpected event on canceled stream: %T", ev)
 	}, func(emit eventSender) error {
+		cancel()
 		for range 20 {
 			emit(&models.OutputText{Text: "x"})
 		}
@@ -30,10 +30,10 @@ func TestStreamSkipsEmitWhenContextCanceled(t *testing.T) {
 
 func TestStreamEmitsErrorOnlyWhenActive(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
 	runStream(ctx, func(ev models.Event) {
 		t.Fatalf("unexpected event on canceled stream: %T", ev)
 	}, func(_ eventSender) error {
+		cancel()
 		return errors.New("boom")
 	})
 

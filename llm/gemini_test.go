@@ -219,6 +219,15 @@ func TestGeminiSSEStateMachine(t *testing.T) {
 			wantUsage:    models.TokenUsage{InputTokens: 200, OutputTokens: 40},
 			wantTerminal: true,
 		},
+		{
+			name: "status_update requires_continuation followed directly by completed commits prior hop",
+			stream: []*interactions.InteractionSSEStreamEvent{
+				statusUpdate("int_1", updateCont, geminiUsage(100, 10, 20, 5)),
+				interactionCompleted("int_2", doneOK, geminiUsage(50, 5, 10, 2)),
+			},
+			wantUsage:    models.TokenUsage{InputTokens: 150, InputTokensCached: 15, OutputTokens: 30, OutputTokensReasoning: 7},
+			wantTerminal: true,
+		},
 	}
 
 	for _, tc := range tests {

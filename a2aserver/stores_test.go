@@ -114,7 +114,7 @@ func TestSkillsFromLoaded(t *testing.T) {
 
 func TestValidatePushConfigRejectsNonHTTP(t *testing.T) {
 	store := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
-	for _, u := range []string{"", "file:///etc/passwd", "gopher://127.0.0.1:70/", "http://", "javascript:alert(1)"} {
+	for _, u := range []string{"", "file:///etc/passwd", "gopher://127.0.0.1:70/", "http://", "http://:8080/hook", "javascript:alert(1)"} {
 		if _, err := store.Save(t.Context(), "t1", &a2a.PushConfig{URL: u}); !errors.Is(err, a2a.ErrInvalidParams) {
 			t.Fatalf("Save(%q) = %v, want ErrInvalidParams", u, err)
 		}
@@ -137,7 +137,7 @@ func TestScopedContextKey(t *testing.T) {
 	}
 }
 
-func TestConsumeEventStreamJSONOverflowReportsError(t *testing.T) {
+func TestArtifactSinkJSONOverflowReportsError(t *testing.T) {
 	streamCtx, cancelStream := context.WithCancel(t.Context())
 	defer cancelStream()
 
@@ -239,12 +239,5 @@ func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	}
 	if _, _, ok := exec.startRun(t.Context(), "t2"); ok {
 		t.Fatal("expected startRun to reject after shutdown")
-	}
-}
-
-func TestValidatedPushConfigStoreRejectsEmptyHostname(t *testing.T) {
-	s := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
-	if _, err := s.Save(t.Context(), "t1", &a2a.PushConfig{URL: "http://:8080/hook"}); !errors.Is(err, a2a.ErrInvalidParams) {
-		t.Fatalf("Save(empty hostname) err = %v, want ErrInvalidParams", err)
 	}
 }

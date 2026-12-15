@@ -2,7 +2,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,7 +36,9 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 		return err
 	}
 
-	rt, err := app.Init(ctx, settings, p.Log)
+	initCtx, stopInit := signal.NotifyContext(ctx, os.Interrupt)
+	rt, err := app.Init(initCtx, settings, p.Log)
+	stopInit()
 	if err != nil {
 		return err
 	}
@@ -138,5 +139,5 @@ func resolveInitialContextId(st *store.Store, settings *setting.Settings) string
 	if err != nil {
 		slog.Warn("failed to load session", "key", settings.SessionKey, "err", err)
 	}
-	return cmp.Or(sessCtxId, settings.ContextId)
+	return sessCtxId
 }

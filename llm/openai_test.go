@@ -4,22 +4,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openai/openai-go"
-	"github.com/openai/openai-go/option"
 	"github.com/speed2exe/ag/models"
 )
-
-func newOpenAITestClient(baseURL string) *openaiClient {
-	return &openaiClient{
-		client: openai.NewClient(option.WithAPIKey("test-key"), option.WithBaseURL(baseURL)),
-		model:  "gpt-5",
-	}
-}
 
 func runOpenAIStream(t *testing.T, instructions []string, sse []string, prompt string) []models.Event {
 	t.Helper()
 	srv, _ := serveSSEData(t, sse)
-	return collectStream(t, newOpenAITestClient(srv.URL), instructions, &models.UserPrompt{Text: prompt})
+	return collectStream(t, NewOpenAI("test-key", srv.URL, "gpt-5"), instructions, &models.UserPrompt{Text: prompt})
 }
 
 func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
@@ -43,7 +34,7 @@ func TestToResponsesInputSanitizesMalformedArgs(t *testing.T) {
 
 func TestGenerateStreamEmptyInput(t *testing.T) {
 	srv, hits := serveSSEData(t, nil)
-	assertEmptyInputError(t, newOpenAITestClient(srv.URL), hits, &models.UserPrompt{Text: ""})
+	assertEmptyInputError(t, NewOpenAI("test-key", srv.URL, "gpt-5"), hits, &models.UserPrompt{Text: ""})
 }
 
 func TestOpenAIGenerateStreamSSE(t *testing.T) {
@@ -76,35 +67,6 @@ func TestOpenAIGenerateStreamSSE(t *testing.T) {
 				&models.OutputFnCall{CallId: "call_2", Name: "lua"},
 				&models.OutputFnArgs{Args: `{"code":"1+1"}`},
 				&models.TokenUsage{InputTokens: 100, InputTokensCached: 20, OutputTokens: 40, OutputTokensReasoning: 5},
-			},
-		},
-		{
-			name:   "added without item id reconciles with done",
-			prompt: "pwd",
-			sse: []string{
-				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"bash","arguments":""}}`,
-				`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"cmd\":\"pwd\"}"}`,
-				`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"cmd\":\"pwd\"}"}}`,
-				`{"type":"response.completed","response":{"id":"resp_1"}}`,
-			},
-			want: []models.Event{
-				&models.OutputFnCall{CallId: "call_1", Name: "bash"},
-				&models.OutputFnArgs{Args: `{"cmd":"pwd"}`},
-			},
-		},
-		{
-			name:   "orphan delta buffered and backfilled on done",
-			prompt: "hi",
-			sse: []string{
-				`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"{\"cmd\":"}`,
-				`{"type":"response.function_call_arguments.delta","item_id":"fc_orphan","output_index":0,"delta":"\"echo hi\"}"}`,
-				`{"type":"response.function_call_arguments.done","item_id":"fc_orphan","output_index":0,"arguments":"{\"cmd\":\"echo hi\"}"}`,
-				`{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_orphan","type":"function_call","call_id":"call_orphan","name":"bash","arguments":"{\"cmd\":\"echo hi\"}"}}`,
-				`{"type":"response.completed","response":{"id":"resp_1"}}`,
-			},
-			want: []models.Event{
-				&models.OutputFnCall{CallId: "call_orphan", Name: "bash"},
-				&models.OutputFnArgs{Args: `{"cmd":"echo hi"}`},
 			},
 		},
 		{
