@@ -71,6 +71,7 @@ func TestTrimANSISpace(t *testing.T) {
 		{"plain", true, "plain"},
 		{"\x1b[31mhi\x1b[32m there  \x1b[0m", false, "\x1b[31mhi\x1b[32m there\x1b[0m"},
 		{"\x1b[31m  hi\x1b[32m there  \x1b[0m", true, "\x1b[31mhi\x1b[32m there\x1b[0m"},
+		{"\x1b[31mhello\x1b[0m\x1b[38;2;248;248;242m \x1b[0m\x1b[38;2;248;248;242m \x1b[0m", false, "\x1b[31mhello\x1b[0m"},
 	}
 	for _, tc := range tests {
 		if got := trimANSISpace(tc.in, tc.trimLeft); got != tc.want {

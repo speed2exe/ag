@@ -124,7 +124,6 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 				lastText = textBuf.String()
 				textBuf.Reset()
 			}
-			lastErr = nil
 			for subOut := range agentOutputs(e.Items) {
 				tokens.Add(subOut.Tokens)
 			}
@@ -132,9 +131,7 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 			lastErr = e
 		}
 	})
-	if contextID != "" {
-		runner.initHistory(contextID, priorMessages)
-	}
+	runner.initHistory(contextID, priorMessages)
 	persistedCtxID = runner.run(ctx, in.Prompt)
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -15,8 +15,6 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-var cardParser = a2av0.NewAgentCardParser()
-
 // buildAgentCards constructs the public and optional authenticated extended
 // AgentCard from server settings, loaded SKILL.md definitions, tools, active
 // transport endpoints, and optional JSON override files.
@@ -97,7 +95,7 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	data, err := os.ReadFile(path)
 	var override *a2a.AgentCard
 	if err == nil {
-		override, err = cardParser(data)
+		override, err = a2av0.NewAgentCardParser()(data)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
