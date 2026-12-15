@@ -94,7 +94,7 @@ func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
 func (r *turnRunner) warnf(ctx context.Context, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	slog.Warn(msg)
-	r.emit(ctx, &models.Log{Text: msg, Kind: models.LogWarn})
+	r.emit(ctx, &models.Log{Text: msg, Warn: true})
 }
 
 func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
@@ -153,7 +153,7 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 	if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
 		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
 		slog.Error(msg)
-		runner.onEvent(&models.Log{Text: msg, Kind: models.LogWarn})
+		runner.onEvent(&models.Log{Text: msg, Warn: true})
 		return ""
 	}
 	slog.Info("saved context", "id", newCtxId)

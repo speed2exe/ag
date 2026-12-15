@@ -19,12 +19,12 @@ import (
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
+	"github.com/speed2exe/ag/skill"
 	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/a2a"
 	"github.com/speed2exe/ag/tool/builtin"
 	"github.com/speed2exe/ag/tool/mcp"
-	"github.com/speed2exe/ag/tool/skill"
 )
 
 func init() {
@@ -38,7 +38,7 @@ type AgentOptions struct {
 	// ExtraInstructions are appended after Runtime.Instructions.
 	ExtraInstructions []string
 	// SubagentObserver optionally observes subagent streaming events (e.g. for CLI rendering).
-	SubagentObserver builtin.TurnObserver
+	SubagentObserver TurnObserver
 	// SubagentExcludedTools lists tool names available to the parent agent that
 	// must not be delegated to subagents.
 	SubagentExcludedTools []string
@@ -150,7 +150,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 // tools and instructions, with isolated recursive subagent delegation.
 func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	allTools := slices.Concat(
-		[]*tool.Tool{builtin.Bash(), builtin.Lua(), builtin.Compact(core.RequestCompact)},
+		[]*tool.Tool{builtin.Bash(), builtin.Lua(), core.CompactTool()},
 		r.McpClients.Tools(),
 		r.A2aClients.Tools(),
 		opts.ExtraTools,
@@ -266,69 +266,4 @@ func (r *Runtime) loadAgentsMD() string {
 		return ""
 	}
 	return "The following project instructions come from " + filename + " files found in this project:\n\n" + strings.Join(sections, "\n\n")
-}
-
-func (r *Runtime) newAgentTool(
-	allowedTools map[string]*tool.Tool,
-	allowedSkills *skill.Skills,
-	observer builtin.TurnObserver,
-	restrictContexts bool,
-) *tool.Tool {
-	return builtin.Agent(func(ctx context.Context, in *models.AgentInput, onEvent func(models.Event)) (string, error) {
-		if err := r.validateSubagentContext(ctx, in.ContextId, restrictContexts); err != nil {
-			return "", err
-		}
-
-		subTools := make(map[string]*tool.Tool, len(in.ToolNames))
-		for _, name := range in.ToolNames {
-			subTool, ok := allowedTools[name]
-			if !ok {
-				return "", fmt.Errorf("tool %s not found", name)
-			}
-			subTools[name] = subTool
-		}
-
-		subSkills, err := allowedSkills.Subset(in.SkillPaths)
-		if err != nil {
-			return "", err
-		}
-
-		// Re-scope the agent tool when delegated so nested subagents cannot
-		// escalate beyond their parent's allow-listed tools, skills, or
-		// conversation lineage.
-		if _, ok := subTools[models.AgentToolName]; ok {
-			subTools[models.AgentToolName] = r.newAgentTool(subTools, subSkills, observer, true)
-		}
-
-		instructions := subSkills.BuildInstructions()
-		if slices.ContainsFunc(in.ToolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
-			if s := r.A2aClients.BuildInstructions(); s != "" {
-				instructions = append(instructions, s)
-			}
-		}
-
-		subAgent := r.buildCoreAgent(subTools, instructions)
-		return subAgent.Run(ctx, in.ContextId, in.Prompts, onEvent), nil
-	}, observer)
-}
-
-func (r *Runtime) validateSubagentContext(ctx context.Context, contextId string, restrictContexts bool) error {
-	if contextId == "" {
-		return nil
-	}
-	if r.Store == nil {
-		return errors.New("context store is not configured")
-	}
-	// Check session/lineage scope before querying the store so
-	// unauthorized callers cannot probe arbitrary context IDs.
-	if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
-		return fmt.Errorf("context %q not found or not accessible", contextId)
-	}
-	if _, err := r.Store.LoadContext(contextId); err != nil {
-		if errors.Is(err, store.ErrContextNotFound) {
-			return fmt.Errorf("context %q not found", contextId)
-		}
-		return fmt.Errorf("failed to load context %q: %w", contextId, err)
-	}
-	return nil
 }

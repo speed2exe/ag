@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/tool"
 )
 
 //go:embed prompts/before_user_prompt.md
@@ -20,20 +21,36 @@ var promptAfterLastUserPrompt string
 //go:embed prompts/compact.md
 var promptCompact string
 
-// RequestCompact schedules conversation compaction for the active Agent.Run
-// loop bound to ctx. It returns false if ctx is not associated with an active loop.
-func RequestCompact(ctx context.Context, instructions string) bool {
-	r := turnFromContext(ctx)
-	if r == nil {
-		return false
+// CompactTool returns the built-in conversation compaction tool, which
+// schedules on-demand history summarization for the active Agent.Run loop.
+func CompactTool() *tool.Tool {
+	type input struct {
+		Instructions string `json:"instructions,omitempty" jsonschema:"Optional guidance on what to prioritize or preserve when compacting the conversation history."`
 	}
-	r.mu.Lock()
-	r.compactRequested = true
-	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
-		r.compactNotes = append(r.compactNotes, trimmed)
+	type output struct {
+		Compacted bool   `json:"compacted"`
+		Message   string `json:"message"`
 	}
-	r.mu.Unlock()
-	return true
+	return tool.NewJSONTool(
+		"compact",
+		`Compact the conversation history into a summary to reduce context size. Use this when the context becomes long or noisy (e.g., after finishing a subtask or accumulating large tool outputs), or when the user asks to compact the conversation.`,
+		func(ctx context.Context, in *input) (*output, error) {
+			r := turnFromContext(ctx)
+			if r == nil {
+				return nil, errors.New("no active conversation to compact")
+			}
+			r.mu.Lock()
+			r.compactRequested = true
+			if trimmed := strings.TrimSpace(in.Instructions); trimmed != "" {
+				r.compactNotes = append(r.compactNotes, trimmed)
+			}
+			r.mu.Unlock()
+			return &output{
+				Compacted: true,
+				Message:   "Conversation compaction scheduled; history will be compacted before the next turn.",
+			}, nil
+		},
+	)
 }
 
 // maybeSummarizeBeforeUserPrompt summarizes prior conversation history when it
@@ -160,7 +177,7 @@ func lastMessageIndex(messages []models.Message, match func(models.Message) bool
 }
 
 func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog string, compact bool) (*models.Summary, bool) {
-	if !r.emit(ctx, &models.Log{Text: startLog, Kind: models.LogSummaryStart}) {
+	if !r.emit(ctx, &models.Log{Text: startLog}) {
 		return nil, false
 	}
 	action, verb := "summarize", "summarizing"
@@ -182,7 +199,7 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 			}
 			switch ev := e.(type) {
 			case *models.OutputText:
-				r.onEvent(ev)
+				r.onEvent(&models.Summary{Text: ev.Text})
 				sb.WriteString(ev.Text)
 			case *models.TokenUsage, *models.OutputReasoning:
 				r.onEvent(ev)
@@ -193,7 +210,7 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 	}
 
 	endLog := func(status string) {
-		r.onEvent(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb), Kind: models.LogSummaryEnd})
+		r.onEvent(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb)})
 	}
 	if ctx.Err() != nil {
 		endLog("Cancelled")

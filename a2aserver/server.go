@@ -26,8 +26,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
-	"github.com/speed2exe/ag/internal/a2acompat"
 	"github.com/speed2exe/ag/tool"
+	toolA2A "github.com/speed2exe/ag/tool/a2a"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -151,44 +151,10 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	}
 
 	if out.grpcListener != nil {
-		out.grpcServer = grpc.NewServer(
-			grpc.MaxRecvMsgSize(maxHTTPRequestBodyBytes),
-			grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
-				defer recoverGRPCPanic(&err)
-				return handler(ctx, req)
-			}),
-			grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
-				defer recoverGRPCPanic(&err)
-				return handler(srv, ss)
-			}),
-		)
-		a2agrpcv1.NewHandler(reqHandler).RegisterWith(out.grpcServer)
-		if s.A2aServerCompatV0 {
-			a2agrpcv0.NewHandler(reqHandler).RegisterWith(out.grpcServer)
-		}
+		out.grpcServer = newGRPCServer(reqHandler, s.A2aServerCompatV0)
 	}
-
 	if logFn != nil {
-		var summary strings.Builder
-		fmt.Fprintf(&summary,
-			"A2A server %q listening on %s\n  Agent Card: %s%s\n  JSON-RPC:   %s%s\n  HTTP+JSON:  %s\n",
-			publicCard.Name, out.httpListener.Addr(), httpBaseURL, a2asrv.WellKnownAgentCardPath, httpBaseURL, pathJSONRPC, httpBaseURL,
-		)
-		if s.A2aServerCompatV0 {
-			fmt.Fprintf(&summary,
-				"  v0.3 Card:  %s%s\n  v0.3 RPC:   %s%s\n  v0.3 REST:  %s%s/...\n",
-				httpBaseURL, a2acompat.LegacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
-			)
-		}
-		if out.grpcListener != nil {
-			fmt.Fprintf(&summary, "  gRPC:       %s\n", out.grpcListener.Addr())
-		}
-		authStatus := "disabled"
-		if authCfg.enabled() {
-			authStatus = "enabled"
-		}
-		fmt.Fprintf(&summary, "  Auth:       %s\n", authStatus)
-		logFn(summary.String())
+		logFn(formatStartupSummary(publicCard.Name, out.httpListener.Addr(), out.grpcListener, httpBaseURL, s.A2aServerCompatV0, authCfg.enabled()))
 	}
 
 	return out, nil
@@ -216,7 +182,7 @@ func buildHTTPMux(
 	var cardHandler http.Handler
 	if compatV0 {
 		cardHandler = a2asrv.NewAgentCardHandler(a2av0.NewStaticAgentCardProducer(publicCard))
-		mux.Handle(a2acompat.LegacyAgentCardPath, cardHandler)
+		mux.Handle(toolA2A.LegacyAgentCardPath, cardHandler)
 		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
 		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
 		mux.Handle(a2av0.RESTPathPrefix+"/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
@@ -303,6 +269,48 @@ func (s *Server) Close() error {
 		}
 	})
 	return nil
+}
+
+func newGRPCServer(reqHandler a2asrv.RequestHandler, compatV0 bool) *grpc.Server {
+	s := grpc.NewServer(
+		grpc.MaxRecvMsgSize(maxHTTPRequestBodyBytes),
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
+			defer recoverGRPCPanic(&err)
+			return handler(ctx, req)
+		}),
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+			defer recoverGRPCPanic(&err)
+			return handler(srv, ss)
+		}),
+	)
+	a2agrpcv1.NewHandler(reqHandler).RegisterWith(s)
+	if compatV0 {
+		a2agrpcv0.NewHandler(reqHandler).RegisterWith(s)
+	}
+	return s
+}
+
+func formatStartupSummary(name string, httpAddr net.Addr, grpcListener net.Listener, httpBaseURL string, compatV0, authEnabled bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b,
+		"A2A server %q listening on %s\n  Agent Card: %s%s\n  JSON-RPC:   %s%s\n  HTTP+JSON:  %s\n",
+		name, httpAddr, httpBaseURL, a2asrv.WellKnownAgentCardPath, httpBaseURL, pathJSONRPC, httpBaseURL,
+	)
+	if compatV0 {
+		fmt.Fprintf(&b,
+			"  v0.3 Card:  %s%s\n  v0.3 RPC:   %s%s\n  v0.3 REST:  %s%s/...\n",
+			httpBaseURL, toolA2A.LegacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
+		)
+	}
+	if grpcListener != nil {
+		fmt.Fprintf(&b, "  gRPC:       %s\n", grpcListener.Addr())
+	}
+	authStatus := "disabled"
+	if authEnabled {
+		authStatus = "enabled"
+	}
+	fmt.Fprintf(&b, "  Auth:       %s\n", authStatus)
+	return b.String()
 }
 
 func recoverPanic(r any) error {

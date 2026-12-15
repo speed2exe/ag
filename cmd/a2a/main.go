@@ -10,7 +10,6 @@ import (
 
 	"github.com/speed2exe/ag/a2aserver"
 	"github.com/speed2exe/ag/app"
-	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/setting"
 )
 
@@ -18,26 +17,26 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	p := printer.New(os.Stderr)
-	if err := mainErr(ctx, p); err != nil {
-		p.Print(printer.ColorRed, err.Error(), printer.Reset, "\n")
+	if err := mainErr(ctx); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func mainErr(ctx context.Context, p *printer.Printer) error {
+func mainErr(ctx context.Context) error {
 	settings, err := setting.Init(true)
 	if err != nil {
 		return err
 	}
 
-	rt, err := app.Init(ctx, settings, p.Log)
+	logStderr := func(s string) { _, _ = fmt.Fprint(os.Stderr, s) }
+	rt, err := app.Init(ctx, settings, logStderr)
 	if err != nil {
 		return err
 	}
 	defer rt.Close()
 
-	srv, err := a2aserver.New(rt, p.Log)
+	srv, err := a2aserver.New(rt, logStderr)
 	if err != nil {
 		return fmt.Errorf("failed to initialize A2A server: %w", err)
 	}
@@ -46,6 +45,6 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 	if err := srv.Serve(ctx); err != nil {
 		return fmt.Errorf("A2A server exited with error: %w", err)
 	}
-	p.Log("A2A server shut down gracefully\n")
+	logStderr("A2A server shut down gracefully\n")
 	return nil
 }

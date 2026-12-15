@@ -46,8 +46,8 @@ go build ./... && go vet ./... && go test -race ./...
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
 - `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
-  `AGENTS.md` discovery, and recursive subagent scoping in `app.go`) used by both
-  `cmd/cli` and `cmd/a2a`.
+  `AGENTS.md` discovery in `app.go`) and recursive `agent` subagent tool
+  (`subagent.go`) used by both `cmd/cli` and `cmd/a2a`.
 - `a2aserver/` — A2A server implementation:
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
     limits, in-memory task/push stores (with caller authentication and URL
@@ -58,45 +58,41 @@ go build ./... && go vet ./... && go test -race ./...
     and A2A message formatting
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
 - `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
-  automatic/on-demand compaction (`compact.go`), and embedded compaction prompts
-  (`prompts/*.md`).
+  automatic/on-demand compaction and `CompactTool` (`compact.go`), and embedded
+  compaction prompts (`prompts/*.md`).
 - `llm/` — `Model` interface, factory, and shared streaming/history helpers &
   generic `thoughtCache` (`llm.go`), plus provider clients (`anthropic.go`,
   `openai.go`, `gemini.go`).
-- `render/` — Streaming ANSI terminal renderer, line-wrap/cursor rewriting, and
+- `render/` — Thread-safe ANSI terminal writer with indentation (`printer.go`,
+  `Printer`), streaming event renderer with line-wrap/cursor rewriting and
   tool-call formatting (`event_printer.go`, `EventPrinter`), ANSI sanitization
-  (`sanitize.go`), and Markdown/JSON/YAML/code formatting (`markdown.go`).
-- `models/` — Sealed `Event`, `Message`, and built-in tool names & input/output
+  (`sanitize.go`), and Markdown and fenced code block formatting (`markdown.go`).
+- `models/` — Sealed `Event`, `Message`, and built-in tool names & output
   structs (`models.go`).
 - `tool/` — `Tool` definition and `NewJSONTool` (`tool.go`), and
   implementations:
-  - `tool/builtin/` — `bash`, `agent` (subagent), `lua` (inline CGo bridge,
-    runner, and value decoder in `lua.go`),
-    `compact` (wired via callback; does not import `core`)
+  - `tool/builtin/` — standalone local execution tools: `bash` (`bash.go`) and
+    `lua` (inline CGo bridge, runner, and value decoder in `lua.go`)
   - `tool/mcp/` — MCP server config loader, transport/session client, and tool
     adapters (`client.go`) for `stdio`, `http`, `sse`
-  - `tool/a2a/` — A2A client discovery, HTTP/gRPC transports & SSRF filtering
-    (`client.go`), and `a2a_`-prefixed tools + message/part conversion
+  - `tool/a2a/` — A2A client discovery, v0.3/v1.0 agent card parsing
+    (`ParseAgentCard`, `LegacyAgentCardPath`), HTTP/gRPC transports & SSRF
+    filtering (`client.go`), and `a2a_`-prefixed tools + message/part conversion
     (`tools.go`)
-  - `tool/skill/` — `SKILL.md` YAML frontmatter/preload loader and instruction
-    builder (`skill.go`)
-- `internal/a2acompat/` — Shared A2A v0.3/v1.0 agent card parser and legacy
-  card path constant used by `tool/a2a` and `a2aserver`.
+- `skill/` — `SKILL.md` YAML frontmatter/preload loader and instruction builder
+  (`skill.go`).
 - `setting/` — Settings struct, stdlib `flag.FlagSet` registration, defaults,
   and CLI/env parsing (`setting.go`).
 - `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
   CGo required) for snapshot conversation contexts, session key mappings, and
   interactive prompt history, with `ErrContextNotFound` sentinel.
-- `printer/` — Thread-safe ANSI terminal writer with indentation support.
 - `readline/` — GNU readline bindings via CGo (`readline.go`).
 
 ## Architecture & Conventions
 
 - **Go 1.27 idioms & `encoding/json/v2`**: Code uses Go 1.27 stdlib features
   including `encoding/json/v2`, `errors.AsType`, `sync.WaitGroup.Go`,
-  `new(expr)`, and `slices`/`maps` helpers. Prefer `encoding/json/v2` for JSON;
-  only import `encoding/json` (aliased as `stdjson`) when interoperating with a
-  third-party type that requires v1 semantics (such as `a2a-go` types).
+  `new(expr)`, and `slices`/`maps` helpers. Use `encoding/json/v2` for JSON.
 - **CGo mandatory**: Compilation requires `CGO_ENABLED=1` (there are no `!cgo`
   fallbacks). `store/` (`github.com/mattn/go-sqlite3`), `readline/` (GNU
   `readline`), and `tool/builtin/lua.go` (C `lua`) all require CGo
@@ -104,29 +100,29 @@ go build ./... && go vet ./... && go test -race ./...
 - **Explicit dependency wiring**: `core.Agent` receives its `Model`, optional
   `ContextStore`, `Tools`, `Instructions`, and step/message limits directly as
   struct fields (no runtime service-locator in `context.Context`). `core`,
-  `app`, and `tool/builtin` are UI-agnostic and do not import `printer` or
-  `render`; `tool/builtin` also does not import `core` (`builtin.Compact` accepts
-  a request callback wired in `app/app.go`). CLI terminal rendering is
-  injected via `app.AgentOptions.SubagentObserver`.
+  `app`, `a2aserver`, and `tool/builtin` are UI-agnostic and do not import
+  `render`; `tool/builtin` also does not import `core`. CLI terminal rendering
+  is injected via `app.AgentOptions.SubagentObserver`.
 - **Adding `models.Message` or `models.Event` types**:
-  - New `models.Message` types must be registered in `store/store.go`
-    (`messageTypes`) and handled in `llm.walkMessages`
-    (`llm/llm.go`) — providers panic and `SaveContext` returns an error on
-    unknown message types.
+  - New `models.Message` types must be handled in `store/store.go`
+    (`messageKind` and `newMessage`) and `llm.walkMessages` (`llm/llm.go`) —
+    providers panic and `SaveContext` returns an error on unknown message types.
   - New `models.Event` types should be checked against `core/core.go`
-    (`runModelStep`) and `render/event_printer.go` (`EventPrinter`).
-- **Adding a built-in tool**: Define its name constant (and any cross-package
-  I/O structs) in `models/models.go`, keep tool-private I/O structs unexported
-  in `tool/builtin/`, build it with `tool.NewJSONTool` in `tool/builtin/`
-  (JSON schema is derived automatically via
+    (`runModelStep`), `render/event_printer.go` (`EventPrinter`), and
+    `a2aserver/executor.go` (`artifactSink`).
+- **Adding a built-in tool**: Define any cross-package name constant or I/O
+  structs in `models/models.go`, build standalone local tools with
+  `tool.NewJSONTool` in `tool/builtin/` (or colocate turn/runtime-coupled tools
+  in `core/` or `app/`), and register it in `(*Runtime).NewAgent` in
+  `app/app.go`. JSON schemas are derived automatically via
   `github.com/google/jsonschema-go/jsonschema` from `json` and `jsonschema`
-  struct tags), and register it in `(*Runtime).NewAgent` in `app/app.go`.
+  struct tags.
 - **Prompt cache determinism**: Keep tools (sorted by `Tool.Name`) and
   instruction/skill lists sorted deterministically, and pass
   `json.Deterministic(true)` to `encoding/json/v2` `json.Marshal` calls (v2
   iterates Go maps in random order by default) so prompts and tool payloads
   stay cacheable across turns.
-- **Subagent isolation**: `(*Runtime).newAgentTool` in `app/app.go` binds
+- **Subagent isolation**: `(*Runtime).newAgentTool` in `app/subagent.go` binds
   each `agent` tool to an immutable allow-listed tool map and `skill.Skills`
   subset, re-scoping nested `agent` tools so subagents cannot escalate beyond
   their parent's permissions.

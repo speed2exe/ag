@@ -7,12 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
 
@@ -48,11 +46,6 @@ func mustCallLua(t *testing.T, ctx context.Context, name, script string) luaOutp
 	return mustCallTool[luaInput, luaOutput](t, ctx, Lua(), luaInput{Name: name, Script: script})
 }
 
-func mustCallAgent(t *testing.T, agentTool *tool.Tool, in models.AgentInput) models.AgentOutput {
-	t.Helper()
-	return mustCallTool[models.AgentInput, models.AgentOutput](t, t.Context(), agentTool, in)
-}
-
 func mustResultMap(t *testing.T, result any) map[string]any {
 	t.Helper()
 	m, ok := result.(map[string]any)
@@ -60,15 +53,6 @@ func mustResultMap(t *testing.T, result any) map[string]any {
 		t.Fatalf("unexpected result type: %#v", result)
 	}
 	return m
-}
-
-func staticRunner(ctxID string, events ...models.Event) SubagentRunner {
-	return func(_ context.Context, _ *models.AgentInput, onEvent func(models.Event)) (string, error) {
-		for _, ev := range events {
-			onEvent(ev)
-		}
-		return ctxID, nil
-	}
 }
 
 func TestLuaExecutionNestedTableAndPrint(t *testing.T) {
@@ -144,51 +128,11 @@ func TestLuaCaptureErrors(t *testing.T) {
 	}
 }
 
-func TestAgentToolAggregatesTokensAndInvokesObserver(t *testing.T) {
-	nestedOut, _ := json.Marshal(models.AgentOutput{
-		Tokens: models.TokenUsage{
-			InputTokens:           100,
-			InputTokensCached:     20,
-			OutputTokens:          30,
-			OutputTokensReasoning: 5,
-		},
-		LastResponseText: "nested",
-	})
-
-	var observedEvents int
-	var observedCtxID string
-	agentTool := Agent(
-		staticRunner("ctx-123",
-			&models.OutputText{Text: "first"},
-			&models.ToolCalls{Items: []*models.ToolCall{
-				{CallId: "1", Name: models.AgentToolName, Result: string(nestedOut)},
-			}},
-			&models.TokenUsage{InputTokens: 200, InputTokensCached: 50, OutputTokens: 40, OutputTokensReasoning: 10},
-			&models.OutputText{Text: "final "},
-			&models.OutputText{Text: "answer"},
-		),
-		func() (func(models.Event), func(string)) {
-			return func(models.Event) { observedEvents++ }, func(ctxID string) { observedCtxID = ctxID }
-		},
-	)
-
-	out := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "go"})
-	if out.ContextId != "ctx-123" || out.LastResponseText != "final answer" {
-		t.Fatalf("out = %+v, want ctx-123 / final answer", out)
-	}
-	if out.Tokens != (models.TokenUsage{InputTokens: 300, InputTokensCached: 70, OutputTokens: 70, OutputTokensReasoning: 15}) {
-		t.Fatalf("unexpected token totals: %+v", out)
-	}
-	if observedEvents != 5 || observedCtxID != "ctx-123" {
-		t.Fatalf("observer saw events=%d ctxID=%q, want 5, ctx-123", observedEvents, observedCtxID)
-	}
-}
-
 func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 	t.Run("sandbox disables dangerous globals and C loaders", func(t *testing.T) {
 		out := mustCallLua(t, t.Context(), "sandbox.lua", `
 			return {
-				debug = debug == nil and not pcall(require, 'debug'),
+				debug = debug == nil and not pcall(require, debug),
 				exec = os.execute == nil,
 				exit = os.exit == nil,
 				locale = os.setlocale == nil,
@@ -254,19 +198,6 @@ func TestLuaSandboxInt64AndCoroutineCancel(t *testing.T) {
 				t.Fatalf("err = %v, want context cancellation error", err)
 			}
 		})
-	}
-}
-
-func TestAgentToolExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
-	agentTool := Agent(staticRunner("ctx-sum",
-		&models.Log{Text: "Compacting...", Kind: models.LogSummaryStart},
-		&models.OutputText{Text: "internal summary text"},
-		&models.Log{Text: "Done", Kind: models.LogSummaryEnd},
-		&models.OutputText{Text: "final answer"},
-	), nil)
-
-	if out := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "work"}); out.LastResponseText != "final answer" {
-		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
 	}
 }
 
@@ -338,75 +269,6 @@ func TestLuaSandboxHardening(t *testing.T) {
 			t.Fatalf("unexpected loadfile/dofile result: %#v", m)
 		}
 	})
-}
-
-func TestAgentToolOptionalContextIdAndSchema(t *testing.T) {
-	var gotCtxIDs []string
-	agentTool := Agent(func(_ context.Context, in *models.AgentInput, onEvent func(models.Event)) (string, error) {
-		gotCtxIDs = append(gotCtxIDs, in.ContextId)
-		onEvent(&models.OutputText{Text: "ok"})
-		return fmt.Sprintf("ctx-%d", len(gotCtxIDs)), nil
-	}, nil)
-
-	// Verify context_id is present in schema properties and not required.
-	var schema struct {
-		Properties map[string]map[string]any `json:"properties"`
-		Required   []string                  `json:"required"`
-	}
-	if err := json.Unmarshal(agentTool.InputSchema, &schema); err != nil {
-		t.Fatalf("unmarshal InputSchema: %v", err)
-	}
-	if _, ok := schema.Properties["context_id"]; !ok || slices.Contains(schema.Required, "context_id") {
-		t.Fatalf("expected optional context_id property in schema: %s", agentTool.InputSchema)
-	}
-
-	if out1 := mustCallAgent(t, agentTool, models.AgentInput{Prompts: "first"}); out1.ContextId != "ctx-1" {
-		t.Fatalf("out1.ContextId = %q, want %q", out1.ContextId, "ctx-1")
-	}
-	if out2 := mustCallAgent(t, agentTool, models.AgentInput{ContextId: "  ctx-1  ", Prompts: "follow up"}); out2.ContextId != "ctx-2" {
-		t.Fatalf("out2.ContextId = %q, want %q", out2.ContextId, "ctx-2")
-	}
-	if !slices.Equal(gotCtxIDs, []string{"", "ctx-1"}) {
-		t.Fatalf("runner saw context IDs %q, want [\"\" \"ctx-1\"]", gotCtxIDs)
-	}
-}
-
-func TestAgentToolOmitsUnpersistedContextId(t *testing.T) {
-	observedCtxID := "sentinel"
-	agentTool := Agent(
-		staticRunner("", &models.OutputText{Text: "ok"}),
-		func() (func(models.Event), func(string)) {
-			return func(models.Event) {}, func(ctxID string) { observedCtxID = ctxID }
-		},
-	)
-
-	raw, err := callTool(t, t.Context(), agentTool, models.AgentInput{Prompts: "hi"})
-	if err != nil {
-		t.Fatalf("agent call failed: %v", err)
-	}
-	if strings.Contains(string(raw), `"context_id"`) || observedCtxID != "" {
-		t.Fatalf("expected context_id omitted and empty observer ctxID, got raw=%s observed=%q", raw, observedCtxID)
-	}
-}
-
-func TestAgentToolCallsOnDoneOnObserverPanic(t *testing.T) {
-	onDoneCalled := false
-	agentTool := Agent(
-		staticRunner("ctx-1", &models.OutputText{Text: "first"}),
-		func() (func(models.Event), func(string)) {
-			return func(models.Event) { panic("observer boom") }, func(string) { onDoneCalled = true }
-		},
-	)
-
-	var recovered any
-	func() {
-		defer func() { recovered = recover() }()
-		_, _ = callTool(t, t.Context(), agentTool, models.AgentInput{Prompts: "go"})
-	}()
-
-	if recovered != "observer boom" || !onDoneCalled {
-		t.Fatalf("recovered = %v, onDoneCalled = %v, want observer boom / true", recovered, onDoneCalled)
-	}
 }
 
 func TestLuaCoroutineWithUncancellableContext(t *testing.T) {

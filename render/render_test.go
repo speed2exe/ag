@@ -10,7 +10,6 @@ import (
 
 	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
 )
 
 func TestCountTextLines(t *testing.T) {
@@ -80,7 +79,7 @@ func TestTrimANSISpace(t *testing.T) {
 
 func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 	var buf bytes.Buffer
-	ep := NewEventPrinter(printer.New(&buf))
+	ep := NewEventPrinter(NewPrinter(&buf))
 	ep.Print(&models.OutputFnCall{CallId: "1", Name: "compact"})
 	ep.Print(&models.OutputFnCall{CallId: "2", Name: "bash"})
 	ep.Print(&models.ToolCalls{Items: []*models.ToolCall{
@@ -99,9 +98,10 @@ func TestEventPrinterConsecutiveFnCallsAndAgentError(t *testing.T) {
 
 func TestEventPrinterSanitizesTerminalEscapes(t *testing.T) {
 	var buf bytes.Buffer
-	ep := NewEventPrinter(printer.New(&buf))
+	ep := NewEventPrinter(NewPrinter(&buf))
 	ep.Print(&models.OutputText{Text: "hello \x1b]52;c;Zm9v\x07\x1b[2Jworld"})
-	ep.Print(&models.Log{Text: "warn \x1b]52;c;YmFy\x07msg", Kind: models.LogWarn})
+	ep.Print(&models.Summary{Text: "sum \x1b]52;c;YmF6\x07line"})
+	ep.Print(&models.Log{Text: "warn \x1b]52;c;YmFy\x07msg", Warn: true})
 	ep.FinishCurrentOutput()
 
 	out := buf.String()
@@ -109,13 +109,13 @@ func TestEventPrinterSanitizesTerminalEscapes(t *testing.T) {
 		t.Fatalf("untrusted terminal escape leaked into output: %q", out)
 	}
 	plain := xansi.Strip(out)
-	if !strings.Contains(plain, "hello") || !strings.Contains(plain, "world") || !strings.Contains(plain, "warn msg") {
+	if !strings.Contains(plain, "hello") || !strings.Contains(plain, "world") || !strings.Contains(plain, "sum line") || !strings.Contains(plain, "warn msg") {
 		t.Fatalf("expected sanitized text content, got %q", plain)
 	}
 }
 
 func TestEventPrinterConcurrentPrintAndFinish(t *testing.T) {
-	ep := NewEventPrinter(printer.New(io.Discard))
+	ep := NewEventPrinter(NewPrinter(io.Discard))
 
 	var wg sync.WaitGroup
 	wg.Go(func() {

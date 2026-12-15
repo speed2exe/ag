@@ -6,14 +6,14 @@ import (
 	"testing"
 
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
+	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/store"
 )
 
 func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
 	var buf bytes.Buffer
-	p := printer.New(&buf)
+	p := render.NewPrinter(&buf)
 	obs := newSubagentObserver(p)
 	assertIndent := func(want int) {
 		t.Helper()
@@ -51,7 +51,7 @@ func TestSubagentObserverLifecycleAndNesting(t *testing.T) {
 
 func TestSubagentObserverEmptyContextIdSkipsBanner(t *testing.T) {
 	var buf bytes.Buffer
-	obs := newSubagentObserver(printer.New(&buf))
+	obs := newSubagentObserver(render.NewPrinter(&buf))
 
 	_, onDone := obs.observe()
 	onDone("")

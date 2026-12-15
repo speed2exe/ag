@@ -10,10 +10,10 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
-	"github.com/speed2exe/ag/internal/a2acompat"
 	"github.com/speed2exe/ag/setting"
+	"github.com/speed2exe/ag/skill"
 	"github.com/speed2exe/ag/tool"
-	"github.com/speed2exe/ag/tool/skill"
+	toolA2A "github.com/speed2exe/ag/tool/a2a"
 )
 
 // buildAgentCards constructs the public and optional authenticated extended
@@ -93,7 +93,7 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	data, err := os.ReadFile(path)
 	var override *a2a.AgentCard
 	if err == nil {
-		override, err = a2acompat.ParseAgentCard(data)
+		override, err = toolA2A.ParseAgentCard(data)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)

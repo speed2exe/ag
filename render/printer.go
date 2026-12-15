@@ -1,6 +1,4 @@
-// Package printer provides thread-safe ANSI terminal output with nested
-// indentation support.
-package printer
+package render
 
 import (
 	"bytes"
@@ -12,6 +10,28 @@ import (
 	"sync"
 
 	"golang.org/x/term"
+)
+
+// ANSI escape sequences used by render and CLI callers.
+const (
+	Reset       = "\033[0m"
+	ColorRed    = "\033[31m"
+	ColorPurple = "\033[35m"
+	Bell        = "\a"
+
+	colorGreen       = "\033[32m"
+	colorYellow      = "\033[33m"
+	colorBlue        = "\033[34m"
+	colorCyan        = "\033[36m"
+	colorBrightBlack = "\033[90m"
+
+	bgRed         = "\033[41m"
+	bgYellow      = "\033[43m"
+	bgWhite       = "\033[47m"
+	bgBrightBlack = "\033[100m"
+
+	clearLine = "\033[2K"
+	up1Line   = "\033[1A"
 )
 
 // Printer wraps an io.Writer in a mutex-protected writer with optional left
@@ -26,8 +46,8 @@ type Printer struct {
 	atLineStart bool
 }
 
-// New creates a Printer writing to w.
-func New(w io.Writer) *Printer {
+// NewPrinter creates a Printer writing to w.
+func NewPrinter(w io.Writer) *Printer {
 	ttyFD := -1
 	if f, ok := w.(*os.File); ok {
 		if fd := int(f.Fd()); term.IsTerminal(fd) {
@@ -87,10 +107,10 @@ func (p *Printer) IndentWidth() int {
 // Log writes str highlighted in yellow.
 func (p *Printer) Log(str string) {
 	if body, hasNL := strings.CutSuffix(str, "\n"); hasNL {
-		p.Print(ColorYellow, body, Reset, "\n")
+		p.Print(colorYellow, body, Reset, "\n")
 		return
 	}
-	p.Print(ColorYellow, str, Reset)
+	p.Print(colorYellow, str, Reset)
 }
 
 // Print writes strs atomically to the configured writer with no added color or newline.
@@ -120,26 +140,3 @@ func (p *Printer) Print(strs ...string) {
 		}
 	}
 }
-
-// ANSI escape sequences for terminal colors, backgrounds, and cursor control.
-const (
-	Reset = "\033[0m"
-
-	ColorRed         = "\033[31m"
-	ColorGreen       = "\033[32m"
-	ColorYellow      = "\033[33m"
-	ColorBlue        = "\033[34m"
-	ColorPurple      = "\033[35m"
-	ColorCyan        = "\033[36m"
-	ColorBrightBlack = "\033[90m"
-
-	BgRed         = "\033[41m"
-	BgYellow      = "\033[43m"
-	BgWhite       = "\033[47m"
-	BgBrightBlack = "\033[100m"
-
-	ClearLine = "\033[2K"
-	Up1Line   = "\033[1A"
-
-	Bell = "\a"
-)

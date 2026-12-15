@@ -6,7 +6,7 @@
 //   - Message: conversation history entries persisted by store.Store and
 //     translated by each LLM provider in package llm.
 //
-// OutputErr and ToolCalls intentionally implement both Event and Message.
+// OutputErr, ToolCalls, and Summary intentionally implement both Event and Message.
 package models
 
 // Event is a sealed interface implemented by all items streamed from LLM
@@ -52,22 +52,10 @@ func (u *TokenUsage) Add(other TokenUsage) {
 	u.OutputTokensReasoning += other.OutputTokensReasoning
 }
 
-// LogKind categorizes a Log lifecycle event so consumers (such as terminal
-// renderers and A2A servers) can handle warnings and summarization boundaries
-// without parsing English text.
-type LogKind int
-
-const (
-	_ LogKind = iota
-	LogWarn
-	LogSummaryStart
-	LogSummaryEnd
-)
-
 // Log carries a status, warning, or progress message (e.g. summarization start/finish).
 type Log struct {
 	Text string
-	Kind LogKind
+	Warn bool
 }
 
 // Spin instructs terminal renderers to show an elapsed-time spinner while
@@ -96,6 +84,7 @@ type ToolCall struct {
 type ToolCalls struct{ Items []*ToolCall }
 
 // Summary is a condensed handoff summary replacing older conversation history.
+// It implements both Event (for streaming summary chunks) and Message (for history).
 type Summary struct{ Text string }
 
 func (*OutputText) isEvent()      {}
@@ -107,6 +96,7 @@ func (*TokenUsage) isEvent()      {}
 func (*Log) isEvent()             {}
 func (*Spin) isEvent()            {}
 func (*ToolCalls) isEvent()       {}
+func (*Summary) isEvent()         {}
 
 func (*OutputErr) isMessage()      {}
 func (*UserPrompt) isMessage()     {}
@@ -115,21 +105,12 @@ func (*AgentResponse) isMessage()  {}
 func (*ToolCalls) isMessage()      {}
 func (*Summary) isMessage()        {}
 
-// Built-in tool names registered with the agent runtime.
+// Built-in tool names referenced across packages.
 const (
-	BashToolName    = "bash"
-	AgentToolName   = "agent"
-	LuaToolName     = "lua"
-	CompactToolName = "compact"
+	BashToolName  = "bash"
+	AgentToolName = "agent"
+	LuaToolName   = "lua"
 )
-
-// AgentInput is the JSON input schema for the agent (subagent) built-in tool.
-type AgentInput struct {
-	ContextId  string   `json:"context_id,omitempty" jsonschema:"Optional context ID to continue an existing conversation (for example, the context_id returned by a previous agent tool call). Omit to start a fresh subagent context."`
-	ToolNames  []string `json:"tool_names,omitempty"`
-	SkillPaths []string `json:"skill_paths,omitempty"`
-	Prompts    string   `json:"prompt"`
-}
 
 // AgentOutput is the JSON output returned by the agent built-in tool.
 type AgentOutput struct {

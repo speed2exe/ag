@@ -13,7 +13,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/tool/skill"
+	"github.com/speed2exe/ag/skill"
 )
 
 func authCtx(t *testing.T, name string) context.Context {

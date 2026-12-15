@@ -102,117 +102,117 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 // and status update events.
 func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		prompt, err := assemblePrompt(execCtx, msgText)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
+		e.execute(ctx, execCtx, yield)
+	}
+}
 
-		runCtx, cleanupRun, ok := e.startRun(ctx, execCtx.TaskID)
-		if !ok {
-			yield(nil, errServerShuttingDown)
-			return
-		}
-		defer cleanupRun()
+func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorContext, yield func(a2a.Event, error) bool) {
+	outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
+	if err != nil {
+		yield(nil, err)
+		return
+	}
+	prompt, err := assemblePrompt(execCtx, msgText)
+	if err != nil {
+		yield(nil, err)
+		return
+	}
 
-		streamCtx, cancelStream := context.WithCancel(runCtx)
-		defer cancelStream()
-		sink := &artifactSink{
-			runCtx:          runCtx,
-			cancelStream:    cancelStream,
-			execCtx:         execCtx,
-			outputMediaType: outputMediaType,
-			yield:           yield,
-		}
+	runCtx, cleanupRun, ok := e.startRun(ctx, execCtx.TaskID)
+	if !ok {
+		yield(nil, errServerShuttingDown)
+		return
+	}
+	defer cleanupRun()
 
-		taskSubmitted := execCtx.StoredTask != nil
-		defer func() {
-			if !sink.stopped && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
-				if taskSubmitted {
-					sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
-				} else {
-					yield(nil, errServerShuttingDown)
-				}
-			}
-		}()
+	streamCtx, cancelStream := context.WithCancel(runCtx)
+	defer cancelStream()
+	sink := &artifactSink{
+		runCtx:          runCtx,
+		cancelStream:    cancelStream,
+		execCtx:         execCtx,
+		outputMediaType: outputMediaType,
+		yield:           yield,
+	}
 
-		if !taskSubmitted {
-			if runCtx.Err() != nil {
-				return
-			}
-			submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
-			submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
-			if !sink.emit(submitted) {
-				return
-			}
-			taskSubmitted = true
-		}
-
-		// Serialize turns per context before transitioning from submitted to working.
-		sessionKey := a2aSessionPrefix + scopedContextKey(ctx, execCtx.ContextID)
-		unlock, err := e.ctxLocks.lock(runCtx, sessionKey)
-		if err != nil {
-			return
-		}
-		defer unlock()
-		if runCtx.Err() != nil || !sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil)) {
-			return
-		}
-
-		var prevAgCtxID string
-		if e.store != nil {
-			if prevAgCtxID, err = e.store.GetSession(sessionKey); err != nil {
-				slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
+	taskSubmitted := execCtx.StoredTask != nil
+	defer func() {
+		if !sink.stopped && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
+			if taskSubmitted {
+				sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
+			} else {
+				yield(nil, errServerShuttingDown)
 			}
 		}
+	}()
 
-		genCtx := context.WithValue(streamCtx, inputRequestKey{}, &sink.inputReq)
-		nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
-		if runCtx.Err() != nil || sink.stopped {
-			return
-		}
-
-		emitFinal := func(ev a2a.Event) {
-			sink.stopped = true
-			yield(ev, nil)
-		}
-		if sink.err != nil {
-			slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", sink.err)
-			clientMsg := genericFailureMessage
-			if errors.Is(sink.err, errJSONResponseTooLarge) {
-				clientMsg = sink.err.Error()
-			}
-			if sink.finish(true) {
-				errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
-				emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
-			}
-			return
-		}
-		if nextAgCtxID != "" && e.store != nil {
-			if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
-				slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
-			}
-		}
+	if !taskSubmitted {
 		if runCtx.Err() != nil {
 			return
 		}
-		if req := sink.inputReq.Load(); req != nil {
-			// Avoid duplicating the clarification question as a separate "response"
-			// artifact if nothing has been streamed out yet; if an artifact was
-			// already started, finalize it cleanly with LastChunk=true.
-			if sink.artifactID == "" || sink.finish(false) {
-				emitFinal(buildInputRequiredEvent(execCtx, outputMediaType, req))
-			}
+		submitted := a2a.NewSubmittedTask(execCtx, execCtx.Message)
+		submitted.Status.Timestamp = new(time.Now().UTC().Truncate(time.Millisecond))
+		if !sink.emit(submitted) {
 			return
 		}
-		if sink.finish(false) {
-			emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
+		taskSubmitted = true
+	}
+
+	// Serialize turns per context before transitioning from submitted to working.
+	sessionKey := a2aSessionPrefix + scopedContextKey(ctx, execCtx.ContextID)
+	unlock, err := e.ctxLocks.lock(runCtx, sessionKey)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if runCtx.Err() != nil || !sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil)) {
+		return
+	}
+
+	var prevAgCtxID string
+	if e.store != nil {
+		if prevAgCtxID, err = e.store.GetSession(sessionKey); err != nil {
+			slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
 		}
+	}
+
+	genCtx := context.WithValue(streamCtx, inputRequestKey{}, &sink.inputReq)
+	nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
+	if runCtx.Err() != nil || sink.stopped {
+		return
+	}
+
+	if sink.err != nil {
+		slog.Error("a2aserver: task execution failed", "taskID", execCtx.TaskID, "err", sink.err)
+		clientMsg := genericFailureMessage
+		if errors.Is(sink.err, errJSONResponseTooLarge) {
+			clientMsg = sink.err.Error()
+		}
+		if sink.finish(true) {
+			errMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(clientMsg))
+			sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, errMsg))
+		}
+		return
+	}
+	if nextAgCtxID != "" && e.store != nil {
+		if err := e.store.SaveSession(sessionKey, nextAgCtxID); err != nil {
+			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
+		}
+	}
+	if runCtx.Err() != nil {
+		return
+	}
+	if req := sink.inputReq.Load(); req != nil {
+		// Avoid duplicating the clarification question as a separate "response"
+		// artifact if nothing has been streamed out yet; if an artifact was
+		// already started, finalize it cleanly with LastChunk=true.
+		if sink.artifactID == "" || sink.finish(false) {
+			sink.emitFinal(buildInputRequiredEvent(execCtx, outputMediaType, req))
+		}
+		return
+	}
+	if sink.finish(false) {
+		sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
 	}
 }
 
@@ -300,7 +300,6 @@ type artifactSink struct {
 	buf          strings.Builder
 	fallbackText string
 	artifactID   a2a.ArtifactID
-	inSummary    bool
 	err          error
 	stopped      bool
 }
@@ -316,18 +315,22 @@ func (a *artifactSink) emit(ev a2a.Event) bool {
 	return false
 }
 
+func (a *artifactSink) emitFinal(ev a2a.Event) {
+	a.stopped = true
+	a.yield(ev, nil)
+}
+
 func (a *artifactSink) handle(rawEv models.Event) {
 	if a.stopped || a.err != nil || (a.runCtx != nil && a.runCtx.Err() != nil) {
 		return
 	}
 	switch ev := rawEv.(type) {
 	case *models.Log:
-		if ev.Kind == models.LogSummaryStart || ev.Kind == models.LogSummaryEnd {
-			a.inSummary = ev.Kind == models.LogSummaryStart
+		if !ev.Warn {
 			a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil))
 		}
 	case *models.OutputText:
-		if a.inSummary || ev.Text == "" || (a.artifactID == "" && a.inputReq.Load() != nil) {
+		if ev.Text == "" || (a.artifactID == "" && a.inputReq.Load() != nil) {
 			return
 		}
 		if a.outputMediaType == jsonOutputMimeType {
@@ -346,7 +349,6 @@ func (a *artifactSink) handle(rawEv models.Event) {
 		}
 		a.pending = ev.Text
 	case *models.ToolCalls:
-		a.inSummary = false
 		// In JSON mode, discard intermediate preamble text before tool calls so it
 		// does not corrupt the final step's JSON payload.
 		if a.outputMediaType == jsonOutputMimeType && a.buf.Len() > 0 {

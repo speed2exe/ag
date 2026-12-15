@@ -89,7 +89,7 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 	contextID := agent.Run(t.Context(), "missing-ctx", "hi", func(ev models.Event) {
 		switch e := ev.(type) {
 		case *models.Log:
-			if e.Kind == models.LogWarn && strings.Contains(e.Text, "missing-ctx") {
+			if e.Warn && strings.Contains(e.Text, "missing-ctx") {
 				gotWarn = true
 			}
 		case *models.OutputText:
@@ -97,7 +97,7 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 		}
 	})
 	if !gotWarn {
-		t.Fatal("expected LogWarn event on LoadContext failure")
+		t.Fatal("expected warning Log event on LoadContext failure")
 	}
 	if gotText != "hello back" {
 		t.Fatalf("gotText = %q, want %q", gotText, "hello back")
@@ -408,17 +408,11 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 			Name: "noop",
 			Call: func(context.Context, []byte) ([]byte, error) { return []byte("ok"), nil },
 		}
-		compactTool := &tool.Tool{
-			Name: models.CompactToolName,
-			Call: func(ctx context.Context, _ []byte) ([]byte, error) {
-				RequestCompact(ctx, "")
-				return []byte("scheduled"), nil
-			},
-		}
+		compactTool := CompactTool()
 		model := &fakeModel{
 			callEvents: [][]models.Event{
 				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},
-				{&models.OutputFnCall{CallId: "c2", Name: models.CompactToolName}},
+				{&models.OutputFnCall{CallId: "c2", Name: compactTool.Name}},
 				{&models.OutputErr{Err: "compact boom"}},
 				{&models.OutputFnCall{CallId: "c3", Name: "noop"}},
 				{&models.OutputText{Text: "done"}},

@@ -1,4 +1,4 @@
-package printer
+package render
 
 import (
 	"bytes"
@@ -8,7 +8,7 @@ import (
 
 func TestPrinterIndentAndCRLF(t *testing.T) {
 	var buf bytes.Buffer
-	p := New(&buf)
+	p := NewPrinter(&buf)
 	p.Indent()
 	if got := p.IndentWidth(); got != 2 {
 		t.Fatalf("IndentWidth() = %d, want 2", got)
@@ -32,13 +32,13 @@ func TestPrinterIndentAndCRLF(t *testing.T) {
 }
 
 func TestPrinterDiscardNoPanic(t *testing.T) {
-	p := New(io.Discard)
+	p := NewPrinter(io.Discard)
 	p.Print("hello", " ", "world")
 }
 
 func TestPrinterUnIndentAfterNewlineNoStraySpaces(t *testing.T) {
 	var buf bytes.Buffer
-	p := New(&buf)
+	p := NewPrinter(&buf)
 
 	p.Print("parent\n")
 	p.Indent()

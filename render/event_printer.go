@@ -12,7 +12,6 @@ import (
 
 	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
 )
 
 const (
@@ -41,7 +40,7 @@ const (
 // EventPrinter is safe for concurrent use.
 type EventPrinter struct {
 	mu      sync.Mutex
-	printer *printer.Printer
+	printer *Printer
 
 	currentOutput outputKind
 
@@ -54,7 +53,7 @@ type EventPrinter struct {
 }
 
 // NewEventPrinter returns an EventPrinter writing to p.
-func NewEventPrinter(p *printer.Printer) *EventPrinter {
+func NewEventPrinter(p *Printer) *EventPrinter {
 	return &EventPrinter{printer: p}
 }
 
@@ -70,9 +69,9 @@ func (ep *EventPrinter) spin() {
 		ticker := time.NewTicker(spinnerInterval)
 		defer ticker.Stop()
 		printElapsed := func(suffix string) {
-			ep.printer.Print(printer.ClearLine, printer.ColorYellow,
+			ep.printer.Print(clearLine, colorYellow,
 				fmt.Sprintf("\r[Elapsed: %s]", time.Since(start).Truncate(time.Millisecond)),
-				printer.Reset, suffix)
+				Reset, suffix)
 		}
 		for {
 			select {
@@ -95,7 +94,7 @@ func (ep *EventPrinter) stopSpinner() {
 }
 
 func badge(bgColor string) string {
-	return bgColor + " " + printer.Reset + " "
+	return bgColor + " " + Reset + " "
 }
 
 func (ep *EventPrinter) appendRewrite(s string) {
@@ -127,22 +126,29 @@ func (ep *EventPrinter) enterOutput(next outputKind, header ...string) {
 	case outputFnCall:
 		if next != outputFnArgs {
 			ep.toolCallName = ""
-			ep.printer.Print(printer.Reset, "\n")
+			ep.printer.Print(Reset, "\n")
 		}
 	case outputText:
-		if text := ep.takeRewrite(); text == "" || !ep.rewriteTTY(text, text, 0, false, "markdown", badge(printer.BgWhite)) {
+		if text := ep.takeRewrite(); text == "" || !ep.rewriteTTY(text, text, 0, false, "markdown", badge(bgWhite)) {
 			ep.printer.Print("\n")
 		}
 	case outputFnArgs:
 		if !ep.rewriteFnArgs() {
-			ep.printer.Print(printer.Reset, "\n")
+			ep.printer.Print(Reset, "\n")
 		}
 	case outputReasoning, outputErr:
-		ep.printer.Print(printer.Reset, "\n")
+		ep.printer.Print(Reset, "\n")
 	}
 	if len(header) > 0 {
 		ep.printer.Print(header...)
 	}
+}
+
+func (ep *EventPrinter) printText(text string) {
+	ep.enterOutput(outputText, badge(bgWhite))
+	safe := sanitizeTerminal(text)
+	ep.appendRewrite(safe)
+	ep.printer.Print(safe)
 }
 
 func formatTokens(u models.TokenUsage) string {
@@ -161,41 +167,40 @@ func (ep *EventPrinter) Print(event models.Event) {
 
 	switch e := event.(type) {
 	case *models.OutputText:
-		ep.enterOutput(outputText, badge(printer.BgWhite))
-		safe := sanitizeTerminal(e.Text)
-		ep.appendRewrite(safe)
-		ep.printer.Print(safe)
+		ep.printText(e.Text)
+	case *models.Summary:
+		ep.printText(e.Text)
 	case *models.OutputReasoning:
-		ep.enterOutput(outputReasoning, badge(printer.BgBrightBlack), printer.ColorBrightBlack)
+		ep.enterOutput(outputReasoning, badge(bgBrightBlack), colorBrightBlack)
 		ep.printer.Print(sanitizeTerminal(e.Reasoning))
 	case *models.OutputFnCall:
-		ep.enterOutput(outputFnCall, printer.ColorBlue, "$ ", printer.ColorGreen, sanitizeTerminal(e.Name))
+		ep.enterOutput(outputFnCall, colorBlue, "$ ", colorGreen, sanitizeTerminal(e.Name))
 		ep.toolCallName = e.Name
 	case *models.OutputFnArgs:
-		ep.enterOutput(outputFnArgs, printer.ColorCyan)
+		ep.enterOutput(outputFnArgs, colorCyan)
 		if ep.toolCallName == models.BashToolName || ep.toolCallName == models.LuaToolName {
 			ep.appendRewrite(e.Args)
 		}
 		ep.printer.Print(sanitizeTerminal(e.Args))
 	case *models.OutputErr:
-		ep.enterOutput(outputErr, badge(printer.BgRed), printer.ColorRed)
+		ep.enterOutput(outputErr, badge(bgRed), ColorRed)
 		ep.printer.Print(sanitizeTerminal(e.Err))
 	case *models.Spin:
 		ep.enterOutput(outputNone)
 		ep.spin()
 	case *models.Log:
 		ep.enterOutput(outputNone)
-		bg, fg := printer.BgYellow, printer.ColorYellow
-		if e.Kind == models.LogWarn {
-			bg, fg = printer.BgRed, printer.ColorRed
+		bg, fg := bgYellow, colorYellow
+		if e.Warn {
+			bg, fg = bgRed, ColorRed
 		}
-		ep.printer.Print(badge(bg), fg, sanitizeTerminal(e.Text), printer.Reset, "\n")
+		ep.printer.Print(badge(bg), fg, sanitizeTerminal(e.Text), Reset, "\n")
 	case *models.TokenUsage:
 		ep.enterOutput(outputNone)
 		ep.totalTokens.Add(*e)
-		ep.printer.Print(badge(printer.BgYellow), printer.ColorYellow,
+		ep.printer.Print(badge(bgYellow), colorYellow,
 			"tokens "+formatTokens(*e)+" | total "+formatTokens(ep.totalTokens),
-			printer.Reset, "\n",
+			Reset, "\n",
 		)
 	case *models.ToolCalls:
 		ep.enterOutput(outputNone)
@@ -224,8 +229,8 @@ func (ep *EventPrinter) rewriteTTY(rawText, markdown string, extraCols int, trim
 		return false
 	}
 	lines := countTextLines(rawText, termWidth, leftOffset, badgeWidth+leftOffset+extraCols)
-	clear := strings.Repeat(printer.ClearLine+printer.Up1Line, lines) + printer.ClearLine + "\r"
-	ep.printer.Print(clear, prefix, rendered, printer.Reset, "\n")
+	clear := strings.Repeat(clearLine+up1Line, lines) + clearLine + "\r"
+	ep.printer.Print(clear, prefix, rendered, Reset, "\n")
 	return true
 }
 
@@ -281,7 +286,7 @@ func unmarshalJSON[T any](raw, label string) (T, bool) {
 
 func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 	printResult := func(s string) {
-		ep.printer.Print(printer.ColorGreen, "< ", printer.Reset, strings.TrimRightFunc(s, unicode.IsSpace), "\n")
+		ep.printer.Print(colorGreen, "< ", Reset, strings.TrimRightFunc(s, unicode.IsSpace), "\n")
 	}
 	switch toolCall.Name {
 	case models.BashToolName, models.LuaToolName:
@@ -294,10 +299,10 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 		if out, parsed := unmarshalJSON[cmdOut](toolCall.Result, toolCall.Name+" output"); parsed {
 			var sb strings.Builder
 			if out.ExitCode != 0 {
-				fmt.Fprintf(&sb, "%s %v %s", printer.BgRed, out.ExitCode, printer.Reset)
+				fmt.Fprintf(&sb, "%s %v %s", bgRed, out.ExitCode, Reset)
 			}
 			if out.Stderr != "" {
-				fmt.Fprintf(&sb, "%s %s %s", printer.ColorRed, sanitizeTerminal(out.Stderr), printer.Reset)
+				fmt.Fprintf(&sb, "%s %s %s", ColorRed, sanitizeTerminal(out.Stderr), Reset)
 			}
 			sb.WriteString(sanitizeTerminal(out.Stdout))
 			if k := out.Result.Kind(); k != 0 && k != 'n' {
@@ -336,9 +341,9 @@ func (ep *EventPrinter) rewriteFnArgs() bool {
 	if !parsed {
 		return false
 	}
-	code, header := in.Command, printer.ColorBlue+"$ "+printer.Reset
+	code, header := in.Command, colorBlue+"$ "+Reset
 	if toolName == models.LuaToolName {
-		code, header = in.Script, printer.ColorPurple+"$ "+sanitizeTerminal(in.Name)+printer.Reset+"\n"
+		code, header = in.Script, ColorPurple+"$ "+sanitizeTerminal(in.Name)+Reset+"\n"
 	}
 	return ep.rewriteTTY(
 		sanitizeTerminal(rawArgs),

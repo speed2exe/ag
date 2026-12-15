@@ -16,7 +16,6 @@ import (
 
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/models"
-	"github.com/speed2exe/ag/printer"
 	"github.com/speed2exe/ag/readline"
 	"github.com/speed2exe/ag/render"
 	"github.com/speed2exe/ag/setting"
@@ -27,14 +26,14 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	p := printer.New(os.Stdout)
+	p := render.NewPrinter(os.Stdout)
 	if err := mainErr(ctx, p); err != nil {
-		p.Print(printer.ColorRed, err.Error(), printer.Reset, "\n")
+		p.Print(render.ColorRed, err.Error(), render.Reset, "\n")
 		os.Exit(1)
 	}
 }
 
-func mainErr(ctx context.Context, p *printer.Printer) error {
+func mainErr(ctx context.Context, p *render.Printer) error {
 	settings, err := setting.Init(false)
 	if err != nil {
 		return err
@@ -60,9 +59,9 @@ func mainErr(ctx context.Context, p *printer.Printer) error {
 		if turnCtx.Err() != nil && ctx.Err() == nil && p.IsTTY() {
 			p.Print("^C\n")
 		}
-		subObs.finish(nextCtxId)
+		printContextID(p, nextCtxId)
 		if turnCtx.Err() == nil && bellOnDone {
-			p.Print(printer.Bell)
+			p.Print(render.Bell)
 		}
 		if nextCtxId != "" {
 			ctxId = nextCtxId
@@ -144,22 +143,21 @@ func resolveInitialContextId(st *store.Store, settings *setting.Settings) string
 	return cmp.Or(sessCtxId, settings.ContextId)
 }
 
+func printContextID(p *render.Printer, ctxID string) {
+	if ctxID != "" {
+		p.Print(render.ColorPurple, "--context-id ", ctxID, render.Reset, "\n")
+	}
+}
+
 // subagentObserver coordinates terminal rendering and indentation between the
 // root agent and any nested subagents running during a turn.
 type subagentObserver struct {
-	p      *printer.Printer
+	p      *render.Printer
 	active *render.EventPrinter
 }
 
-func newSubagentObserver(p *printer.Printer) *subagentObserver {
+func newSubagentObserver(p *render.Printer) *subagentObserver {
 	return &subagentObserver{p: p, active: render.NewEventPrinter(p)}
-}
-
-func (o *subagentObserver) finish(ctxID string) {
-	o.active.FinishCurrentOutput()
-	if ctxID != "" {
-		o.p.Print(printer.ColorPurple, "--context-id ", ctxID, printer.Reset, "\n")
-	}
 }
 
 func (o *subagentObserver) observe() (func(models.Event), func(string)) {
@@ -172,7 +170,8 @@ func (o *subagentObserver) observe() (func(models.Event), func(string)) {
 	var once sync.Once
 	return ep.Print, func(ctxID string) {
 		once.Do(func() {
-			o.finish(ctxID)
+			ep.FinishCurrentOutput()
+			printContextID(o.p, ctxID)
 			o.p.UnIndent()
 			o.active = prev
 		})

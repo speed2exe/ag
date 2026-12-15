@@ -1,3 +1,5 @@
+// Package builtin provides the built-in local execution tools: bash and lua
+// (C Lua via CGo).
 package builtin
 
 import (
