@@ -13,8 +13,9 @@ import (
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/skill"
 	"github.com/speed2exe/ag/tool"
-	toolA2A "github.com/speed2exe/ag/tool/a2a"
 )
+
+var cardParser = a2av0.NewAgentCardParser()
 
 // buildAgentCards constructs the public and optional authenticated extended
 // AgentCard from server settings, loaded SKILL.md definitions, tools, active
@@ -38,7 +39,15 @@ func buildAgentCards(
 		}}
 	}
 
-	hasExtended := auth.enabled() || s.A2aServerExtendedCardPath != ""
+	var toolNames []string
+	for _, t := range tools {
+		if t != nil && t.Name != requestInputToolName {
+			toolNames = append(toolNames, t.Name)
+		}
+	}
+	slices.Sort(toolNames)
+
+	hasExtended := s.A2aServerExtendedCardPath != "" || (auth.enabled() && len(toolNames) > 0)
 	secSchemes, secReqs := auth.security()
 
 	publicCard = &a2a.AgentCard{
@@ -68,12 +77,7 @@ func buildAgentCards(
 			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err
 			}
-		} else if len(tools) > 0 {
-			toolNames := make([]string, 0, len(tools))
-			for _, t := range tools {
-				toolNames = append(toolNames, t.Name)
-			}
-			slices.Sort(toolNames)
+		} else {
 			extendedCard.Skills = append(slices.Clone(publicCard.Skills), a2a.AgentSkill{
 				ID:          "agent_tools",
 				Name:        "Agent Tools",
@@ -93,7 +97,7 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	data, err := os.ReadFile(path)
 	var override *a2a.AgentCard
 	if err == nil {
-		override, err = toolA2A.ParseAgentCard(data)
+		override, err = cardParser(data)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)

@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/speed2exe/ag/llm"
@@ -50,37 +49,27 @@ func turnFromContext(ctx context.Context) *turnRunner {
 // during the turn).
 func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
 	r := turnFromContext(ctx)
-	if r == nil || contextId == "" {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.ctxScope[contextId]
+	return r != nil && contextId != "" && r.ctxScope[contextId]
 }
 
-// turnRunner holds all mutable state for a single Agent.Run invocation:
-// messages is the active conversation history sent to the LLM and persisted to
-// ContextStore, and mu guards concurrent access to ctxScope and on-demand
-// compaction requests.
+// turnRunner holds all mutable state for a single Agent.Run invocation.
+// All steps, tool calls, and event callbacks run sequentially on one goroutine.
 type turnRunner struct {
 	agent    *Agent
 	onEvent  func(models.Event)
 	messages []models.Message
 	step     int
 
-	mu               sync.Mutex
 	ctxScope         map[string]bool
 	compactRequested bool
 	compactNotes     []string
 }
 
 func (r *turnRunner) allowContext(contextId string) {
-	r.mu.Lock()
 	if r.ctxScope == nil {
 		r.ctxScope = make(map[string]bool)
 	}
 	r.ctxScope[contextId] = true
-	r.mu.Unlock()
 }
 
 func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
@@ -200,22 +189,17 @@ func (r *turnRunner) runToolLoop(ctx context.Context) {
 
 func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, ok bool) {
 	var (
-		buf         strings.Builder
-		isReasoning bool
+		textBuf     strings.Builder
 		hasErr      bool
 		currentTool *models.ToolCall
 		currentArgs strings.Builder
 	)
-	flushBuf := func() {
-		if buf.Len() == 0 {
+	flushText := func() {
+		if textBuf.Len() == 0 {
 			return
 		}
-		if isReasoning {
-			messages = append(messages, &models.AgentReasoning{Reasoning: buf.String()})
-		} else {
-			messages = append(messages, &models.AgentResponse{Text: buf.String()})
-		}
-		buf.Reset()
+		messages = append(messages, &models.AgentResponse{Text: textBuf.String()})
+		textBuf.Reset()
 	}
 	flushTool := func() {
 		if currentTool == nil {
@@ -229,14 +213,6 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		currentTool = nil
 		currentArgs.Reset()
 	}
-	writeOutput := func(reasoning bool, text string) {
-		flushTool()
-		if isReasoning != reasoning {
-			flushBuf()
-			isReasoning = reasoning
-		}
-		buf.WriteString(text)
-	}
 
 	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), func(ev models.Event) {
 		if !r.emit(ctx, ev) {
@@ -244,7 +220,7 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		}
 		switch e := ev.(type) {
 		case *models.OutputFnCall:
-			flushBuf()
+			flushText()
 			flushTool()
 			if e.CallId != "" && e.Name != "" {
 				currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
@@ -253,12 +229,11 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 			if currentTool != nil {
 				currentArgs.WriteString(e.Args)
 			}
-		case *models.OutputReasoning:
-			writeOutput(true, e.Reasoning)
 		case *models.OutputText:
-			writeOutput(false, e.Text)
+			flushTool()
+			textBuf.WriteString(e.Text)
 		case *models.OutputErr:
-			flushBuf()
+			flushText()
 			messages = append(messages, e)
 			hasErr = true
 		}
@@ -266,7 +241,7 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 	if ctx.Err() != nil {
 		return nil, nil, false
 	}
-	flushBuf()
+	flushText()
 	if hasErr {
 		return messages, nil, true
 	}

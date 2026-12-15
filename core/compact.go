@@ -39,12 +39,10 @@ func CompactTool() *tool.Tool {
 			if r == nil {
 				return nil, errors.New("no active conversation to compact")
 			}
-			r.mu.Lock()
 			r.compactRequested = true
 			if trimmed := strings.TrimSpace(in.Instructions); trimmed != "" {
 				r.compactNotes = append(r.compactNotes, trimmed)
 			}
-			r.mu.Unlock()
 			return &output{
 				Compacted: true,
 				Message:   "Conversation compaction scheduled; history will be compacted before the next turn.",
@@ -100,11 +98,9 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 // compact tool or when completed loop steps reach MaxStepsAfterUserPrompt.
 // Returns false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
-	r.mu.Lock()
 	requested, notes := r.compactRequested, r.compactNotes
 	r.compactRequested = false
 	r.compactNotes = nil
-	r.mu.Unlock()
 	maxSteps := r.agent.MaxStepsAfterUserPrompt
 	if !requested && (maxSteps <= 0 || r.step < maxSteps) {
 		return true

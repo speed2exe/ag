@@ -53,21 +53,33 @@ func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 	mustSaveContext(t, s, "ctx1",
 		&models.Summary{Text: "prev summary"},
 		&models.UserPrompt{Text: "hi"},
-		&models.AgentReasoning{Reasoning: "thinking"},
 		&models.ToolCalls{Items: []*models.ToolCall{{CallId: "1", Name: "bash", Args: "{}", Result: "ok"}}},
 		&models.AgentResponse{Text: "hello"},
 		&models.OutputErr{Err: "warn"},
 	)
 
 	msgs := mustLoadContext(t, s, "ctx1")
-	if len(msgs) != 6 {
-		t.Fatalf("len(msgs) = %d, want 6", len(msgs))
+	if len(msgs) != 5 {
+		t.Fatalf("len(msgs) = %d, want 5", len(msgs))
 	}
 	if got, ok := msgs[0].(*models.Summary); !ok || got.Text != "prev summary" {
 		t.Fatalf("msgs[0] = %#v, want Summary(prev summary)", msgs[0])
 	}
-	if got, ok := msgs[5].(*models.OutputErr); !ok || got.Err != "warn" {
-		t.Fatalf("msgs[5] = %#v, want OutputErr(warn)", msgs[5])
+	if got, ok := msgs[4].(*models.OutputErr); !ok || got.Err != "warn" {
+		t.Fatalf("msgs[4] = %#v, want OutputErr(warn)", msgs[4])
+	}
+	if exists, err := s.HasContext("ctx1"); err != nil || !exists {
+		t.Fatalf("HasContext(ctx1) = (%v, %v), want (true, nil)", exists, err)
+	}
+	if exists, err := s.HasContext("missing"); err != nil || exists {
+		t.Fatalf("HasContext(missing) = (%v, %v), want (false, nil)", exists, err)
+	}
+	// Legacy agent_reasoning rows in existing databases are skipped on load.
+	if _, err := s.db.Exec(`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES ('ctx1', 99, 'agent_reasoning', '{"Reasoning":"old"}')`); err != nil {
+		t.Fatalf("insert legacy agent_reasoning: %v", err)
+	}
+	if len(mustLoadContext(t, s, "ctx1")) != 5 {
+		t.Fatalf("legacy agent_reasoning row was not skipped")
 	}
 
 	// Empty context is valid and loads as empty slice.

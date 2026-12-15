@@ -52,16 +52,16 @@ type AgentOptions struct {
 
 // Runtime bundles initialized agent dependencies shared by CLI and server binaries.
 type Runtime struct {
-	Settings     *setting.Settings
-	Model        llm.Model
-	Skills       *skill.Skills
-	A2aClients   *a2a.Clients
-	McpClients   *mcp.Clients
-	Store        *store.Store
-	Instructions []string
+	Settings *setting.Settings
+	Skills   *skill.Skills
+	Store    *store.Store
 
-	logFn   func(string)
-	logFile *os.File
+	model        llm.Model
+	a2aClients   *a2a.Clients
+	mcpClients   *mcp.Clients
+	instructions []string
+	logFn        func(string)
+	logFile      *os.File
 }
 
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
@@ -112,15 +112,15 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 		return nil, fmt.Errorf("failed to initialize sqlite store: %w", err)
 	}
 
-	rt.Model, err = llm.New(settings)
+	rt.model, err = llm.New(settings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
 
 	var initWg sync.WaitGroup
 	initWg.Go(func() { rt.Skills = skill.New(rt.logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
-	initWg.Go(func() { rt.A2aClients = a2a.New(ctx, rt.logFn, settings.A2aUrls) })
-	initWg.Go(func() { rt.McpClients = mcp.New(ctx, rt.logFn, settings.McpConfPaths) })
+	initWg.Go(func() { rt.a2aClients = a2a.New(ctx, rt.logFn, settings.A2aUrls) })
+	initWg.Go(func() { rt.mcpClients = mcp.New(ctx, rt.logFn, settings.McpConfPaths) })
 	if settings.ContextTtl > 0 {
 		initWg.Go(func() {
 			removed, err := rt.Store.RemoveOldContexts(settings.ContextTtl)
@@ -137,10 +137,10 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 		return nil, err
 	}
 
-	rt.Instructions = slices.DeleteFunc(slices.Concat(
+	rt.instructions = slices.DeleteFunc(slices.Concat(
 		[]string{rt.loadInstructionFile(settings.InstructionPath), rt.loadAgentsMD()},
 		rt.Skills.BuildInstructions(),
-		[]string{rt.A2aClients.BuildInstructions()},
+		[]string{rt.a2aClients.BuildInstructions()},
 	), func(s string) bool { return s == "" })
 
 	return rt, nil
@@ -151,17 +151,16 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	allTools := slices.Concat(
 		[]*tool.Tool{builtin.Bash(), builtin.Lua(), core.CompactTool()},
-		r.McpClients.Tools(),
-		r.A2aClients.Tools(),
+		r.mcpClients.Tools(),
+		r.a2aClients.Tools(),
 		opts.ExtraTools,
 	)
 	toolsByName := make(map[string]*tool.Tool, len(allTools)+1)
-	toolsByName[models.AgentToolName] = nil // sentinel; re-scoped inside newAgentTool
 	for _, t := range allTools {
 		if t == nil {
 			continue
 		}
-		if _, exists := toolsByName[t.Name]; exists {
+		if _, exists := toolsByName[t.Name]; exists || t.Name == models.AgentToolName {
 			r.logf("warning: tool %s already exists, skipping\n", t.Name)
 			continue
 		}
@@ -172,14 +171,15 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	for _, name := range opts.SubagentExcludedTools {
 		delete(subagentAllowed, name)
 	}
-	toolsByName[models.AgentToolName] = r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts)
+	allowNested := !slices.Contains(opts.SubagentExcludedTools, models.AgentToolName)
+	toolsByName[models.AgentToolName] = r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts, allowNested)
 
-	return r.buildCoreAgent(toolsByName, slices.Concat(r.Instructions, opts.ExtraInstructions))
+	return r.buildCoreAgent(toolsByName, slices.Concat(r.instructions, opts.ExtraInstructions))
 }
 
 func (r *Runtime) buildCoreAgent(toolsByName map[string]*tool.Tool, instructions []string) *core.Agent {
 	agent := &core.Agent{
-		Model: r.Model,
+		Model: r.model,
 		Tools: slices.SortedFunc(maps.Values(toolsByName), func(a, b *tool.Tool) int {
 			return cmp.Compare(a.Name, b.Name)
 		}),
@@ -207,8 +207,8 @@ func (r *Runtime) Close() {
 	if r == nil {
 		return
 	}
-	r.A2aClients.Close()
-	r.McpClients.Close()
+	r.a2aClients.Close()
+	r.mcpClients.Close()
 	if err := r.Store.Close(); err != nil {
 		slog.Warn("failed to close sqlite store", "err", err)
 	}

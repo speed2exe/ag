@@ -80,7 +80,6 @@ func TestWalkMessagesDedupAndRoles(t *testing.T) {
 	users, assistants, batches := collectWalk([]models.Message{
 		&models.UserPrompt{Text: "u1"},
 		&models.Summary{Text: "s1"},
-		&models.AgentReasoning{Reasoning: "secret"},
 		&models.AgentResponse{Text: "a1"},
 		&models.OutputErr{Err: "e1"},
 		&models.ToolCalls{},

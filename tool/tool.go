@@ -15,8 +15,7 @@ import (
 
 // Tool represents an executable tool exposed to an LLM.
 // InputSchema is a JSON Schema document describing the expected JSON object
-// passed to Call. Call receives raw JSON arguments and returns JSON-encoded
-// output bytes.
+// passed to Call. Call receives raw JSON arguments and returns output bytes.
 type Tool struct {
 	Name        string
 	Description string
@@ -63,7 +62,7 @@ func NewJSONToolWithSchema[Input, Output any](
 			}
 			output, err := call(ctx, &input)
 			if err != nil {
-				return nil, fmt.Errorf("tool call failed: %w", err)
+				return nil, err
 			}
 			bs, err := json.Marshal(output, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
 			if err != nil {

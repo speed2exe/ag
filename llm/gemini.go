@@ -37,6 +37,71 @@ func newGeminiClient(s *setting.Settings) (*geminiClient, error) {
 	return &geminiClient{client: client, model: s.GeminiModel}, nil
 }
 
+// GenerateStream streams a Gemini Interactions API response as models.Event values.
+func (c *geminiClient) GenerateStream(
+	ctx context.Context,
+	instructions []string,
+	tools []*tool.Tool,
+	messages []models.Message,
+	emit func(models.Event),
+) {
+	steps := c.toSteps(messages)
+	runStream(ctx, emit, func(send eventSender) error {
+		if len(steps) == 0 {
+			return errors.New("no non-empty messages to send to Gemini API")
+		}
+		geminiTools, err := mapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
+			fn := interactions.Function{
+				Name:       new(t.Name),
+				Parameters: params,
+			}
+			if t.Description != "" {
+				fn.Description = new(t.Description)
+			}
+			return interactions.NewTool(fn)
+		})
+		if err != nil {
+			return err
+		}
+		body := interactions.CreateModelInteraction{
+			Model:  interactions.Model(c.model),
+			Input:  new(interactions.NewInteractionsInput(steps)),
+			Tools:  geminiTools,
+			Stream: new(true),
+			GenerationConfig: &interactions.GenerationConfig{
+				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
+			},
+		}
+		if joined := joinInstructions(instructions); joined != "" {
+			body.SystemInstruction = new(joined)
+		}
+		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
+			Body: operations.NewCreateInteractionRequestBody(body),
+		})
+		if err != nil {
+			return fmt.Errorf("interaction error: %w", err)
+		}
+		stream := res.GetInteractionSSEStreamEvent()
+		if stream == nil {
+			return errors.New("interaction error: empty response stream")
+		}
+
+		state := geminiStreamState{thoughts: &c.thoughts, emit: send}
+		defer func() {
+			send.usage(state.totalUsage())
+		}()
+		if err := drainStream(ctx, stream, func() error {
+			return state.handleSSEEvent(stream.Value())
+		}); err != nil {
+			return err
+		}
+		if !state.terminalCompleted {
+			return errors.New("stream truncated: ended before interaction.completed")
+		}
+		return nil
+	})
+}
+
 type pendingFnCall struct {
 	index                   int
 	callID, name, startArgs string
@@ -112,71 +177,6 @@ func (s *geminiStreamState) handleInteractionStatus(status interactions.Interact
 		}
 	}
 	return nil
-}
-
-// GenerateStream streams a Gemini Interactions API response as models.Event values.
-func (c *geminiClient) GenerateStream(
-	ctx context.Context,
-	instructions []string,
-	tools []*tool.Tool,
-	messages []models.Message,
-	emit func(models.Event),
-) {
-	steps := c.toSteps(messages)
-	runStream(ctx, emit, func(send eventSender) error {
-		if len(steps) == 0 {
-			return errors.New("no non-empty messages to send to Gemini API")
-		}
-		geminiTools, err := mapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
-			fn := interactions.Function{
-				Name:       new(t.Name),
-				Parameters: params,
-			}
-			if t.Description != "" {
-				fn.Description = new(t.Description)
-			}
-			return interactions.NewTool(fn)
-		})
-		if err != nil {
-			return err
-		}
-		body := interactions.CreateModelInteraction{
-			Model:  interactions.Model(c.model),
-			Input:  new(interactions.NewInteractionsInput(steps)),
-			Tools:  geminiTools,
-			Stream: new(true),
-			GenerationConfig: &interactions.GenerationConfig{
-				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
-			},
-		}
-		if joined := joinInstructions(instructions); joined != "" {
-			body.SystemInstruction = new(joined)
-		}
-		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
-			Body: operations.NewCreateInteractionRequestBody(body),
-		})
-		if err != nil {
-			return fmt.Errorf("interaction error: %w", err)
-		}
-		stream := res.GetInteractionSSEStreamEvent()
-		if stream == nil {
-			return errors.New("interaction error: empty response stream")
-		}
-
-		state := geminiStreamState{thoughts: &c.thoughts, emit: send}
-		defer func() {
-			send.usage(state.totalUsage())
-		}()
-		if err := drainStream(ctx, stream, func() error {
-			return state.handleSSEEvent(stream.Value())
-		}); err != nil {
-			return err
-		}
-		if !state.terminalCompleted {
-			return errors.New("stream truncated: ended before interaction.completed")
-		}
-		return nil
-	})
 }
 
 func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStreamEvent) error {

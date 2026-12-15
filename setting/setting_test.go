@@ -10,11 +10,10 @@ import (
 )
 
 func parseConfig(a2aServer bool, argv []string, env map[string]string) (*Settings, error) {
-	s, _, err := parse("ag", a2aServer, argv, func(k string) (string, bool) {
+	return parse("ag", a2aServer, argv, func(k string) (string, bool) {
 		v, ok := env[k]
 		return v, ok
-	})
-	return s, err
+	}, nil)
 }
 
 func mustParse(t *testing.T, a2aServer bool, argv []string, env map[string]string) *Settings {

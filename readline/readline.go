@@ -18,7 +18,14 @@ package readline
 #include <stdatomic.h>
 #include <unistd.h>
 
-static atomic_int got_sigs = 0; // bitmask: 1 = SIGINT, 2 = SIGTERM/SIGHUP, 4 = SIGWINCH
+enum {
+	AG_SIG_INT   = 1 << 0,
+	AG_SIG_TERM  = 1 << 1,
+	AG_SIG_WINCH = 1 << 2,
+	AG_SIG_ABORT = AG_SIG_INT | AG_SIG_TERM,
+};
+
+static atomic_int got_sigs = 0;
 static int sig_pipe_read = -1;
 static atomic_int sig_pipe_write = -1;
 
@@ -68,7 +75,7 @@ static void drain_sig_pipe(void) {
 
 static void native_signal_handler(int signo) {
 	int saved_errno = errno;
-	int bit = signo == SIGWINCH ? 4 : signo == SIGINT ? 1 : 2;
+	int bit = signo == SIGWINCH ? AG_SIG_WINCH : signo == SIGINT ? AG_SIG_INT : AG_SIG_TERM;
 	atomic_fetch_or(&got_sigs, bit);
 	int wfd = atomic_load(&sig_pipe_write);
 	if (wfd >= 0) {
@@ -86,17 +93,17 @@ static void native_signal_handler(int signo) {
 // '\n' on the first abort so readline dispatches rl_newline once, or EOF if
 // rl_done is already set (breaking internal readers such as bracketed paste).
 static int handle_pending_signals(void) {
-	if (atomic_fetch_and(&got_sigs, ~4) & 4) {
+	if (atomic_fetch_and(&got_sigs, ~AG_SIG_WINCH) & AG_SIG_WINCH) {
 		rl_resize_terminal();
 	}
-	int sig = atomic_load(&got_sigs) & 3;
+	int sig = atomic_load(&got_sigs) & AG_SIG_ABORT;
 	if (sig == 0) {
 		return 0;
 	}
 	if (rl_done) {
 		return EOF;
 	}
-	if (sig & 1) {
+	if (sig & AG_SIG_INT) {
 		rl_echo_signal_char(SIGINT);
 	}
 	// Setting rl_done and returning '\n' normally dispatches to rl_newline,
@@ -117,22 +124,15 @@ static int signal_getc(FILE *stream) {
 	if (in_fd < 0) {
 		return EOF;
 	}
+	struct pollfd fds[2] = {
+		{.fd = in_fd, .events = POLLIN},
+		{.fd = sig_pipe_read, .events = POLLIN},
+	};
+	nfds_t nfds = sig_pipe_read >= 0 ? 2 : 1;
 	for (;;) {
 		int abort_ch = handle_pending_signals();
 		if (abort_ch != 0) {
 			return abort_ch;
-		}
-
-		struct pollfd fds[2];
-		nfds_t nfds = 1;
-		fds[0].fd = in_fd;
-		fds[0].events = POLLIN;
-		fds[0].revents = 0;
-		if (sig_pipe_read >= 0) {
-			fds[1].fd = sig_pipe_read;
-			fds[1].events = POLLIN;
-			fds[1].revents = 0;
-			nfds = 2;
 		}
 
 		int n = poll(fds, nfds, -1);
@@ -145,10 +145,7 @@ static int signal_getc(FILE *stream) {
 
 		if (nfds == 2 && (fds[1].revents & POLLIN)) {
 			drain_sig_pipe();
-			abort_ch = handle_pending_signals();
-			if (abort_ch != 0) {
-				return abort_ch;
-			}
+			continue;
 		}
 
 		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
@@ -198,7 +195,7 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		sigaction(handled_signals[i], &old_actions[i], NULL);
 	}
-	int sig = got_sigs & 3;
+	int sig = got_sigs & AG_SIG_ABORT;
 	if (sig != 0 && line != NULL && rl_last_func != rl_newline) {
 		// Modal states (e.g. Ctrl+R incremental search) consume the synthetic
 		// '\n' without running rl_newline; advance one line.
@@ -237,10 +234,10 @@ func ReadLine(prompt string) (string, error) {
 	var sig C.int
 	line := C.read_line_with_signals(promptCStr, &sig)
 	defer C.free(unsafe.Pointer(line))
-	if sig&2 != 0 || line == nil {
+	if sig&C.AG_SIG_TERM != 0 || line == nil {
 		return "", io.EOF
 	}
-	if sig&1 != 0 {
+	if sig&C.AG_SIG_INT != 0 {
 		return "", ErrInterrupt
 	}
 

@@ -27,19 +27,19 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/tool"
-	toolA2A "github.com/speed2exe/ag/tool/a2a"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 const (
-	pathJSONRPC             = "/jsonrpc"
-	pathV0JSONRPC           = "/v0/jsonrpc"
-	httpReadHeaderTimeout   = 30 * time.Second
-	httpIdleTimeout         = 120 * time.Second
-	shutdownTimeout         = 10 * time.Second
-	maxHTTPRequestBodyBytes = 16 << 20 // 16 MiB pre-auth body limit
+	pathJSONRPC           = "/jsonrpc"
+	pathV0JSONRPC         = "/v0/jsonrpc"
+	legacyAgentCardPath   = "/.well-known/agent.json"
+	httpReadHeaderTimeout = 30 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+	shutdownTimeout       = 10 * time.Second
+	maxRequestBodyBytes   = 16 << 20 // 16 MiB pre-auth request limit
 )
 
 // Server runs an A2A-compliant server backed by an ag Runtime.
@@ -75,7 +75,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	out := &Server{}
 	defer func() {
 		if err != nil {
-			_ = out.Close()
+			out.Close()
 		}
 	}()
 	out.httpListener, err = net.Listen("tcp", s.A2aServerAddr)
@@ -144,7 +144,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	}
 
 	out.httpServer = &http.Server{
-		Handler:           http.MaxBytesHandler(buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...), maxHTTPRequestBodyBytes),
+		Handler:           http.MaxBytesHandler(buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...), maxRequestBodyBytes),
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 		IdleTimeout:       httpIdleTimeout,
 		// WriteTimeout is intentionally 0 so SSE streams are not terminated.
@@ -182,7 +182,7 @@ func buildHTTPMux(
 	var cardHandler http.Handler
 	if compatV0 {
 		cardHandler = a2asrv.NewAgentCardHandler(a2av0.NewStaticAgentCardProducer(publicCard))
-		mux.Handle(toolA2A.LegacyAgentCardPath, cardHandler)
+		mux.Handle(legacyAgentCardPath, cardHandler)
 		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
 		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
 		mux.Handle(a2av0.RESTPathPrefix+"/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
@@ -217,7 +217,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	})
 
-	if s.grpcServer != nil && s.grpcListener != nil {
+	if s.grpcServer != nil {
 		wg.Go(func() {
 			defer cancel()
 			if err := s.grpcServer.Serve(s.grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -227,13 +227,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 
 	<-serveCtx.Done()
-	_ = s.Close()
+	s.Close()
 	wg.Wait()
 	return errors.Join(httpErr, grpcErr)
 }
 
 // Close stops the server and closes any bound listeners.
-func (s *Server) Close() error {
+func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
@@ -268,12 +268,11 @@ func (s *Server) Close() error {
 			_ = s.grpcListener.Close()
 		}
 	})
-	return nil
 }
 
 func newGRPCServer(reqHandler a2asrv.RequestHandler, compatV0 bool) *grpc.Server {
 	s := grpc.NewServer(
-		grpc.MaxRecvMsgSize(maxHTTPRequestBodyBytes),
+		grpc.MaxRecvMsgSize(maxRequestBodyBytes),
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
 			defer recoverGRPCPanic(&err)
 			return handler(ctx, req)
@@ -299,7 +298,7 @@ func formatStartupSummary(name string, httpAddr net.Addr, grpcListener net.Liste
 	if compatV0 {
 		fmt.Fprintf(&b,
 			"  v0.3 Card:  %s%s\n  v0.3 RPC:   %s%s\n  v0.3 REST:  %s%s/...\n",
-			httpBaseURL, toolA2A.LegacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
+			httpBaseURL, legacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
 		)
 	}
 	if grpcListener != nil {

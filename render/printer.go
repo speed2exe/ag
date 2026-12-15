@@ -104,8 +104,9 @@ func (p *Printer) IndentWidth() int {
 	return len(p.indentStr)
 }
 
-// Log writes str highlighted in yellow.
+// Log writes sanitized str highlighted in yellow.
 func (p *Printer) Log(str string) {
+	str = sanitizeTerminal(str)
 	if body, hasNL := strings.CutSuffix(str, "\n"); hasNL {
 		p.Print(colorYellow, body, Reset, "\n")
 		return
@@ -137,6 +138,9 @@ func (p *Printer) Print(strs ...string) {
 	if p.buf.Len() > 0 {
 		if _, err := p.output.Write(p.buf.Bytes()); err != nil {
 			slog.Error("failed to write output stream", "err", err)
+		}
+		if p.buf.Cap() > 64*1024 {
+			p.buf = bytes.Buffer{}
 		}
 	}
 }

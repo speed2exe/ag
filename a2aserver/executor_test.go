@@ -121,9 +121,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	}
 
 	closeStart := time.Now()
-	if err := srv.Close(); err != nil {
-		t.Fatalf("srv.Close: %v", err)
-	}
+	srv.Close()
 	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
 		t.Fatalf("srv.Close took %v, want fast graceful shutdown", elapsed)
 	}
@@ -317,17 +315,13 @@ func TestServeAndCloseDoNotDeadlock(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := newTestServer(t, http.NewServeMux(), nil)
 			if closeBeforeServe {
-				if err := srv.Close(); err != nil {
-					t.Fatalf("Close: %v", err)
-				}
+				srv.Close()
 			}
 			done := make(chan error, 1)
 			go func() { done <- srv.Serve(t.Context()) }()
 			if !closeBeforeServe {
 				time.Sleep(20 * time.Millisecond)
-				if err := srv.Close(); err != nil {
-					t.Fatalf("Close: %v", err)
-				}
+				srv.Close()
 			}
 			select {
 			case err := <-done:
@@ -346,7 +340,7 @@ func TestInputRequiredSkipsTextAndJSONBuffering(t *testing.T) {
 		t.Run(mediaType, func(t *testing.T) {
 			sink, artifacts := newRecordingArtifactSink(mediaType)
 			sink.runCtx = t.Context()
-			sink.inputReq.Store(&requestInputInput{Prompt: "Need confirmation"})
+			sink.inputReq = &requestInputInput{Prompt: "Need confirmation"}
 			sink.handle(&models.OutputText{Text: `{"ignored": true}`})
 			sink.handle(&models.OutputText{Text: "more ignored text"})
 			if sink.err != nil || sink.stopped || len(*artifacts) != 0 || sink.artifactID != "" || sink.buf.Len() != 0 {

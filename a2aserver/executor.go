@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -73,6 +72,13 @@ func newAgentExecutor(
 	}
 }
 
+type preparedSendKey struct{}
+
+type preparedSend struct {
+	outputMediaType string
+	msgText         string
+}
+
 // Before validates SendMessage / SendStreamingMessage parameters (output modes,
 // message parts, non-empty content) before a2asrv mutates any stored task.
 func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *a2asrv.Request) (context.Context, any, error) {
@@ -87,7 +93,7 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	_, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message)
+	outputMediaType, msgText, err := prepareSend(e.outputModes, accepted, sendReq.Message)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -95,7 +101,7 @@ func (e *agentExecutor) Before(ctx context.Context, _ *a2asrv.CallContext, req *
 	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no supported content: %w", a2a.ErrInvalidParams)
 	}
-	return ctx, nil, nil
+	return context.WithValue(ctx, preparedSendKey{}, preparedSend{outputMediaType, msgText}), nil, nil
 }
 
 // Execute runs one agent turn for execCtx and emits A2A lifecycle, artifact,
@@ -107,11 +113,16 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 }
 
 func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorContext, yield func(a2a.Event, error) bool) {
-	outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
-	if err != nil {
-		yield(nil, err)
-		return
+	prep, ok := ctx.Value(preparedSendKey{}).(preparedSend)
+	if !ok {
+		var err error
+		prep.outputMediaType, prep.msgText, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
 	}
+	outputMediaType, msgText := prep.outputMediaType, prep.msgText
 	prompt, err := assemblePrompt(execCtx, msgText)
 	if err != nil {
 		yield(nil, err)
@@ -199,15 +210,12 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 		}
 	}
-	if runCtx.Err() != nil {
-		return
-	}
-	if req := sink.inputReq.Load(); req != nil {
+	if sink.inputReq != nil {
 		// Avoid duplicating the clarification question as a separate "response"
 		// artifact if nothing has been streamed out yet; if an artifact was
 		// already started, finalize it cleanly with LastChunk=true.
 		if sink.artifactID == "" || sink.finish(false) {
-			sink.emitFinal(buildInputRequiredEvent(execCtx, outputMediaType, req))
+			sink.emitFinal(buildInputRequiredEvent(execCtx, outputMediaType, sink.inputReq))
 		}
 		return
 	}
@@ -293,7 +301,7 @@ type artifactSink struct {
 	cancelStream    context.CancelFunc
 	execCtx         *a2asrv.ExecutorContext
 	outputMediaType string
-	inputReq        atomic.Pointer[requestInputInput]
+	inputReq        *requestInputInput
 	yield           func(a2a.Event, error) bool
 
 	pending      string
@@ -316,6 +324,9 @@ func (a *artifactSink) emit(ev a2a.Event) bool {
 }
 
 func (a *artifactSink) emitFinal(ev a2a.Event) {
+	if a.stopped {
+		return
+	}
 	a.stopped = true
 	a.yield(ev, nil)
 }
@@ -330,7 +341,7 @@ func (a *artifactSink) handle(rawEv models.Event) {
 			a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil))
 		}
 	case *models.OutputText:
-		if ev.Text == "" || (a.artifactID == "" && a.inputReq.Load() != nil) {
+		if ev.Text == "" || a.inputReq != nil {
 			return
 		}
 		if a.outputMediaType == jsonOutputMimeType {
@@ -468,11 +479,11 @@ func requestInputTool() *tool.Tool {
 			if prompt == "" {
 				return nil, errors.New("prompt is required")
 			}
-			req, _ := ctx.Value(inputRequestKey{}).(*atomic.Pointer[requestInputInput])
+			req, _ := ctx.Value(inputRequestKey{}).(**requestInputInput)
 			if req == nil {
 				return nil, errors.New("not running inside an A2A task execution")
 			}
-			req.Store(&requestInputInput{Prompt: prompt, Metadata: in.Metadata})
+			*req = &requestInputInput{Prompt: prompt, Metadata: in.Metadata}
 			return &output{
 				Message: "Input request recorded. Do not call more tools; conclude your response concisely with the question for the caller so the task transitions to input-required.",
 			}, nil

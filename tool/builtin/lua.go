@@ -274,6 +274,9 @@ func executeLua(ctx context.Context, input *luaInput) (*luaOutput, error) {
 
 	result, err := captureLuaResult(ctx, sess.state)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to capture Lua result: %w", err)
 	}
 	stdout, err := readLuaFile(sess.streams[C.AG_STREAM_STDOUT])
@@ -312,13 +315,11 @@ type luaDecoder struct {
 }
 
 var (
-	errLuaMaxDepth       = errors.New("Lua return values exceed maximum nesting depth")
 	errLuaResultTooLarge = errors.New("Lua return values exceed maximum size")
 	errLuaNonFinite      = errors.New("Lua return values cannot contain non-finite numbers")
 	errLuaCyclicTable    = errors.New("Lua return values cannot contain cyclic tables")
 	errLuaInvalidKey     = errors.New("Lua return value table keys must be strings or positive integer indices")
 	errLuaMixedTable     = errors.New("Lua return value tables cannot mix object and array keys")
-	errLuaNonContigArray = errors.New("Lua return value arrays must use contiguous integer keys starting at 1")
 )
 
 func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
@@ -361,15 +362,17 @@ func (d *luaDecoder) readString(index C.int) (string, error) {
 }
 
 func (d *luaDecoder) readValue(index C.int, depth int) (any, error) {
-	if err := d.ctx.Err(); err != nil {
-		return nil, err
+	if (luaMaxResultNodes-d.nodes)&0xff == 0 {
+		if err := d.ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if d.nodes <= 0 {
 		return nil, errLuaResultTooLarge
 	}
 	d.nodes--
 	if depth > luaMaxTableDepth {
-		return nil, errLuaMaxDepth
+		return nil, errors.New("Lua return values exceed maximum nesting depth")
 	}
 	switch typ := C.lua_type(d.state, index); typ {
 	case C.LUA_TNIL:
@@ -468,7 +471,7 @@ func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
 	for i := range values {
 		value, ok := arr[i+1]
 		if !ok {
-			return nil, errLuaNonContigArray
+			return nil, errors.New("Lua return value arrays must use contiguous integer keys starting at 1")
 		}
 		values[i] = value
 	}

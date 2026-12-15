@@ -71,7 +71,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	httpClient := newHTTPClient()
 	resolver := &agentcard.Resolver{
 		Client:     httpClient,
-		CardParser: ParseAgentCard,
+		CardParser: parseAgentCard,
 	}
 	factory := newClientFactory(httpClient)
 
@@ -198,15 +198,14 @@ func (c *Clients) summary() string {
 	return strings.Join(parts, ", ")
 }
 
-// LegacyAgentCardPath is the A2A v0.3 well-known agent card endpoint path.
-const LegacyAgentCardPath = "/.well-known/agent.json"
+const legacyAgentCardPath = "/.well-known/agent.json"
 
 var baseCardParser = a2av0.NewAgentCardParser()
 
-// ParseAgentCard parses both A2A v1.0 and v0.3 agent cards. Per the v0.3 spec,
+// parseAgentCard parses both A2A v1.0 and v0.3 agent cards. Per the v0.3 spec,
 // if a card specifies "url" without "preferredTransport", a primary JSON-RPC
 // interface is synthesized.
-func ParseAgentCard(body []byte) (*a2acore.AgentCard, error) {
+func parseAgentCard(body []byte) (*a2acore.AgentCard, error) {
 	card, err := baseCardParser(body)
 	if err != nil {
 		return nil, err
@@ -235,7 +234,7 @@ func resolveCard(ctx context.Context, resolver *agentcard.Resolver, rawURL strin
 	// Fallback to the v0.3 well-known path (/.well-known/agent.json) for base URLs.
 	if ctx.Err() == nil {
 		if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Scheme != "file" && (u.Path == "" || u.Path == "/") {
-			if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(LegacyAgentCardPath)); legacyErr == nil {
+			if legacyCard, legacyErr := resolver.Resolve(ctx, rawURL, agentcard.WithPath(legacyAgentCardPath)); legacyErr == nil {
 				return legacyCard, nil
 			}
 		}

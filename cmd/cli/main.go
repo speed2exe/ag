@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/speed2exe/ag/app"
@@ -34,7 +33,7 @@ func main() {
 }
 
 func mainErr(ctx context.Context, p *render.Printer) error {
-	settings, err := setting.Init(false)
+	settings, err := setting.InitCLI()
 	if err != nil {
 		return err
 	}
@@ -167,13 +166,15 @@ func (o *subagentObserver) observe() (func(models.Event), func(string)) {
 	ep := render.NewEventPrinter(o.p)
 	o.active = ep
 
-	var once sync.Once
+	done := false
 	return ep.Print, func(ctxID string) {
-		once.Do(func() {
-			ep.FinishCurrentOutput()
-			printContextID(o.p, ctxID)
-			o.p.UnIndent()
-			o.active = prev
-		})
+		if done {
+			return
+		}
+		done = true
+		ep.FinishCurrentOutput()
+		printContextID(o.p, ctxID)
+		o.p.UnIndent()
+		o.active = prev
 	}
 }

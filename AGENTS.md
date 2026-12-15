@@ -76,7 +76,7 @@ go build ./... && go vet ./... && go test -race ./...
   - `tool/mcp/` — MCP server config loader, transport/session client, and tool
     adapters (`client.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery, v0.3/v1.0 agent card parsing
-    (`ParseAgentCard`, `LegacyAgentCardPath`), HTTP/gRPC transports & SSRF
+    (`parseAgentCard`, `legacyAgentCardPath`), HTTP/gRPC transports & SSRF
     filtering (`client.go`), and `a2a_`-prefixed tools + message/part conversion
     (`tools.go`)
 - `skill/` — `SKILL.md` YAML frontmatter/preload loader and instruction builder

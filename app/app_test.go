@@ -47,7 +47,7 @@ func newTestAgentTool(t *testing.T, model llm.Model, st *store.Store, opts Agent
 	t.Helper()
 	rt := &Runtime{
 		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 5},
-		Model:    model,
+		model:    model,
 		Store:    st,
 	}
 	return findAgentTool(t, rt.NewAgent(opts).Tools)
@@ -126,7 +126,7 @@ func TestRuntimeNewAgentSubagentScopingAndNestedIsolation(t *testing.T) {
 			// First subagent delegates nested subagent attempting to escalate to "lua" (not in its allowed tools).
 			return callAgentEvents("c1", agentInput{
 				ToolNames: []string{models.LuaToolName},
-				Prompts:   "try escalate",
+				Prompt:    "try escalate",
 			})
 		}
 		return []models.Event{&models.OutputText{Text: "nested=" + lastToolResult(messages)}}
@@ -134,13 +134,13 @@ func TestRuntimeNewAgentSubagentScopingAndNestedIsolation(t *testing.T) {
 
 	rt := &Runtime{
 		Settings: &setting.Settings{MaxStepsAfterUserPrompt: 5},
-		Model:    model,
+		model:    model,
 		Skills: &skill.Skills{
 			SkillByFilePath: map[string]*skill.Skill{
 				"/skills/a/SKILL.md": {FilePath: "/skills/a/SKILL.md", Frontmatter: map[string]any{"name": "a"}},
 			},
 		},
-		Instructions: []string{"base-inst"},
+		instructions: []string{"base-inst"},
 	}
 
 	agent := rt.NewAgent(AgentOptions{
@@ -154,7 +154,7 @@ func TestRuntimeNewAgentSubagentScopingAndNestedIsolation(t *testing.T) {
 	out := callAgent(t, findAgentTool(t, agent.Tools), agentInput{
 		ToolNames:  []string{models.AgentToolName, "custom_extra"},
 		SkillPaths: []string{"/skills/a/SKILL.md"},
-		Prompts:    "delegate",
+		Prompt:     "delegate",
 	})
 	if !strings.Contains(out.LastResponseText, "tool lua not found") {
 		t.Fatalf("expected nested subagent escalation to fail, got %q", out.LastResponseText)
@@ -194,7 +194,7 @@ func TestSubagentExcludedTools(t *testing.T) {
 			rt := &Runtime{}
 			if !tc.nilSettings {
 				rt.Settings = &setting.Settings{MaxStepsAfterUserPrompt: 5}
-				rt.Model = stubModel(func(_ []string, tools []*tool.Tool, _ []models.Message) []models.Event {
+				rt.model = stubModel(func(_ []string, tools []*tool.Tool, _ []models.Message) []models.Event {
 					for _, tl := range tools {
 						seenTools = append(seenTools, tl.Name)
 					}
@@ -207,14 +207,14 @@ func TestSubagentExcludedTools(t *testing.T) {
 			})
 			agentTool := findAgentTool(t, agent.Tools)
 			if _, err := callAgentRaw(t, t.Context(), agentTool, agentInput{
-				Prompts:   "hi",
+				Prompt:    "hi",
 				ToolNames: []string{tc.excludeName},
 			}); err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
 				t.Fatalf("expected error excluding %q (substr %q), got %v", tc.excludeName, tc.wantErrSub, err)
 			}
 			if tc.allowedTool != "" {
 				if _, err := callAgentRaw(t, t.Context(), agentTool, agentInput{
-					Prompts:   "hi",
+					Prompt:    "hi",
 					ToolNames: []string{tc.allowedTool},
 				}); err != nil {
 					t.Fatalf("expected delegation with %q to succeed, got %v", tc.allowedTool, err)
@@ -242,7 +242,7 @@ func TestSubagentAggregatesTokensAndInvokesObserver(t *testing.T) {
 		if step == 1 {
 			return append(
 				[]models.Event{&models.OutputText{Text: "first"}},
-				callAgentEvents("c1", agentInput{Prompts: "nested"})...,
+				callAgentEvents("c1", agentInput{Prompt: "nested"})...,
 			)
 		}
 		return []models.Event{
@@ -264,7 +264,7 @@ func TestSubagentAggregatesTokensAndInvokesObserver(t *testing.T) {
 
 	out := callAgent(t, agentTool, agentInput{
 		ToolNames: []string{models.AgentToolName},
-		Prompts:   "go",
+		Prompt:    "go",
 	})
 	if out.ContextId == "" || out.LastResponseText != "final answer" {
 		t.Fatalf("out = %+v, want non-empty ContextId and final answer", out)
@@ -290,7 +290,7 @@ func TestSubagentExcludesCompactionSummaryFromLastResponseText(t *testing.T) {
 		}
 	}), nil, AgentOptions{})
 
-	if out := callAgent(t, agentTool, agentInput{Prompts: "work"}); out.LastResponseText != "final answer" {
+	if out := callAgent(t, agentTool, agentInput{Prompt: "work"}); out.LastResponseText != "final answer" {
 		t.Fatalf("LastResponseText = %q, want %q", out.LastResponseText, "final answer")
 	}
 }
@@ -326,7 +326,7 @@ func TestSubagentOptionalContextIdSchemaAndObserverPanic(t *testing.T) {
 		var recovered any
 		func() {
 			defer func() { recovered = recover() }()
-			_, _ = callAgentRaw(t, t.Context(), agentTool, agentInput{Prompts: "go"})
+			_, _ = callAgentRaw(t, t.Context(), agentTool, agentInput{Prompt: "go"})
 		}()
 
 		if recovered != "observer boom" || !onDoneCalled {
@@ -348,7 +348,7 @@ func TestSubagentCanceledContextSkipsRunnerAndObserver(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := callAgentRaw(t, ctx, agentTool, agentInput{Prompts: "hi"}); err == nil {
+	if _, err := callAgentRaw(t, ctx, agentTool, agentInput{Prompt: "hi"}); err == nil {
 		t.Fatal("expected context canceled error, got nil")
 	}
 	if observeCalled || modelCalled {
@@ -367,26 +367,26 @@ func TestSubagentContextIdContinuationAndErrors(t *testing.T) {
 	}), st, AgentOptions{})
 
 	// 1. First call without context_id creates a new context and returns its ID.
-	out1 := callAgent(t, agentTool, agentInput{Prompts: "step one"})
+	out1 := callAgent(t, agentTool, agentInput{Prompt: "step one"})
 	if out1.ContextId == "" || out1.LastResponseText != "reply:step one" {
 		t.Fatalf("out1 = %+v, want non-empty ContextId and reply:step one", out1)
 	}
 
 	// 2. Second call passing padded context_id continues the prior subagent conversation.
-	out2 := callAgent(t, agentTool, agentInput{ContextId: "  " + out1.ContextId + "  ", Prompts: "step two"})
+	out2 := callAgent(t, agentTool, agentInput{ContextId: "  " + out1.ContextId + "  ", Prompt: "step two"})
 	if out2.ContextId == "" || out2.ContextId == out1.ContextId || out2.LastResponseText != "reply:step one|step two" {
 		t.Fatalf("out2 = %+v (prev %q)", out2, out1.ContextId)
 	}
 
 	// 3. Third call without context_id starts a fresh subagent context.
-	out3 := callAgent(t, agentTool, agentInput{Prompts: "fresh"})
+	out3 := callAgent(t, agentTool, agentInput{Prompt: "fresh"})
 	if out3.LastResponseText != "reply:fresh" {
 		t.Fatalf("out3.LastResponseText = %q, want reply:fresh", out3.LastResponseText)
 	}
 
 	// 4. Unknown context_id returns an error without invoking the model.
 	callsBefore := len(seenPrompts)
-	if _, err := callAgentRaw(t, t.Context(), agentTool, agentInput{ContextId: "does-not-exist", Prompts: "hi"}); err == nil || !strings.Contains(err.Error(), `context "does-not-exist" not found`) {
+	if _, err := callAgentRaw(t, t.Context(), agentTool, agentInput{ContextId: "does-not-exist", Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), `context "does-not-exist" not found`) {
 		t.Fatalf("expected not found error for unknown context_id, got %v", err)
 	}
 	if len(seenPrompts) != callsBefore {
@@ -403,23 +403,23 @@ func TestSubagentStoreEdgeCases(t *testing.T) {
 	}{
 		{
 			name:       "context_id without store errors",
-			input:      agentInput{ContextId: "ctx-1", Prompts: "hi"},
+			input:      agentInput{ContextId: "ctx-1", Prompt: "hi"},
 			wantErrSub: "context store is not configured",
 		},
 		{
 			name:  "without store omits context_id",
-			input: agentInput{Prompts: "hi"},
+			input: agentInput{Prompt: "hi"},
 		},
 		{
 			name:        "save failure omits context_id",
 			closedStore: true,
-			input:       agentInput{Prompts: "hi"},
+			input:       agentInput{Prompt: "hi"},
 		},
 		{
 			name:        "load context error fails fast",
 			closedStore: true,
-			input:       agentInput{ContextId: "broken-child", Prompts: "continue"},
-			wantErrSub:  "failed to load context",
+			input:       agentInput{ContextId: "broken-child", Prompt: "continue"},
+			wantErrSub:  "failed to check context",
 		},
 	}
 
@@ -492,25 +492,25 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 		step++
 		switch step {
 		case 1:
-			return callAgentEvents("c1", agentInput{ContextId: "other-tenant-ctx", Prompts: "sub:steal"})
+			return callAgentEvents("c1", agentInput{ContextId: "other-tenant-ctx", Prompt: "sub:steal"})
 		case 2:
 			restrictedErr = lastToolResult(messages)
-			return callAgentEvents("c2", agentInput{Prompts: "sub:one"})
+			return callAgentEvents("c2", agentInput{Prompt: "sub:one"})
 		case 3:
 			firstSubCtxID = lastAgentOutput(messages).ContextId
-			return callAgentEvents("c3", agentInput{ContextId: firstSubCtxID, Prompts: "sub:two"})
+			return callAgentEvents("c3", agentInput{ContextId: firstSubCtxID, Prompt: "sub:two"})
 		case 4:
 			continuedSubReply = lastAgentOutput(messages).LastResponseText
 			return []models.Event{&models.OutputText{Text: "turn1-done"}}
 		case 5:
-			return callAgentEvents("c4", agentInput{ContextId: firstSubCtxID, Prompts: "sub:three"})
+			return callAgentEvents("c4", agentInput{ContextId: firstSubCtxID, Prompt: "sub:three"})
 		default:
 			nextTurnSubReply = lastAgentOutput(messages).LastResponseText
 			return []models.Event{&models.OutputText{Text: "turn2-done"}}
 		}
 	})
 
-	rt := &Runtime{Settings: &setting.Settings{MaxStepsAfterUserPrompt: 10}, Model: model, Store: st}
+	rt := &Runtime{Settings: &setting.Settings{MaxStepsAfterUserPrompt: 10}, model: model, Store: st}
 	agent := rt.NewAgent(AgentOptions{RestrictSubagentContexts: true})
 
 	turn1Ctx := agent.Run(t.Context(), "", "parent turn 1", nil)
@@ -534,7 +534,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 	var nestedErr string
 	nestedModel := stubModel(func(_ []string, _ []*tool.Tool, messages []models.Message) []models.Event {
 		if len(messages) == 1 {
-			return callAgentEvents("n1", agentInput{ContextId: "other-tenant-ctx", Prompts: "steal"})
+			return callAgentEvents("n1", agentInput{ContextId: "other-tenant-ctx", Prompt: "steal"})
 		}
 		nestedErr = lastToolResult(messages)
 		return []models.Event{&models.OutputText{Text: "child-done"}}
@@ -542,7 +542,7 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 	openAgentTool := newTestAgentTool(t, nestedModel, st, AgentOptions{RestrictSubagentContexts: false})
 	callAgent(t, openAgentTool, agentInput{
 		ToolNames: []string{models.AgentToolName},
-		Prompts:   "try reading another context",
+		Prompt:    "try reading another context",
 	})
 	if !strings.Contains(nestedErr, "not found or not accessible") {
 		t.Fatalf("expected nested subagent context access to be denied, got %q", nestedErr)

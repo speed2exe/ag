@@ -13,7 +13,6 @@ import (
 	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/skill"
-	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/a2a"
 )
@@ -26,7 +25,7 @@ type agentInput struct {
 	ContextId  string   `json:"context_id,omitempty" jsonschema:"Optional context ID to continue an existing conversation (for example, the context_id returned by a previous agent tool call). Omit to start a fresh subagent context."`
 	ToolNames  []string `json:"tool_names,omitempty"`
 	SkillPaths []string `json:"skill_paths,omitempty"`
-	Prompts    string   `json:"prompt"`
+	Prompt     string   `json:"prompt"`
 }
 
 func (r *Runtime) newAgentTool(
@@ -34,12 +33,13 @@ func (r *Runtime) newAgentTool(
 	allowedSkills *skill.Skills,
 	observer TurnObserver,
 	restrictContexts bool,
+	allowNested bool,
 ) *tool.Tool {
 	return tool.NewJSONTool(
 		models.AgentToolName,
 		"Delegate task to a subagent that DOES NOT have context of the parent agent, and can only use the tools and skills provided. Optionally pass context_id to continue an existing conversation (for example, from a previous agent call).",
 		func(ctx context.Context, in *agentInput) (*models.AgentOutput, error) {
-			return r.runSubagent(ctx, in, allowedTools, allowedSkills, observer, restrictContexts)
+			return r.runSubagent(ctx, in, allowedTools, allowedSkills, observer, restrictContexts, allowNested)
 		},
 	)
 }
@@ -51,6 +51,7 @@ func (r *Runtime) runSubagent(
 	allowedSkills *skill.Skills,
 	observer TurnObserver,
 	restrictContexts bool,
+	allowNested bool,
 ) (*models.AgentOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -61,8 +62,13 @@ func (r *Runtime) runSubagent(
 		return nil, err
 	}
 
+	var delegateAgent bool
 	subTools := make(map[string]*tool.Tool, len(in.ToolNames))
 	for _, name := range in.ToolNames {
+		if name == models.AgentToolName && allowNested {
+			delegateAgent = true
+			continue
+		}
 		subTool, ok := allowedTools[name]
 		if !ok {
 			return nil, fmt.Errorf("tool %s not found", name)
@@ -77,13 +83,13 @@ func (r *Runtime) runSubagent(
 
 	// Re-scope the agent tool when delegated so nested subagents cannot escalate
 	// beyond their parent's allow-listed tools, skills, or conversation lineage.
-	if _, ok := subTools[models.AgentToolName]; ok {
-		subTools[models.AgentToolName] = r.newAgentTool(maps.Clone(subTools), subSkills, observer, true)
+	if delegateAgent {
+		subTools[models.AgentToolName] = r.newAgentTool(maps.Clone(subTools), subSkills, observer, true, true)
 	}
 
 	instructions := subSkills.BuildInstructions()
 	if slices.ContainsFunc(in.ToolNames, func(name string) bool { return strings.HasPrefix(name, a2a.ToolPrefix) }) {
-		if s := r.A2aClients.BuildInstructions(); s != "" {
+		if s := r.a2aClients.BuildInstructions(); s != "" {
 			instructions = append(instructions, s)
 		}
 	}
@@ -105,7 +111,7 @@ func (r *Runtime) runSubagent(
 	}
 
 	subAgent := r.buildCoreAgent(subTools, instructions)
-	persistedCtxID = subAgent.Run(ctx, contextID, in.Prompts, func(event models.Event) {
+	persistedCtxID = subAgent.Run(ctx, contextID, in.Prompt, func(event models.Event) {
 		if obsEvent != nil {
 			obsEvent(event)
 		}
@@ -161,11 +167,12 @@ func (r *Runtime) validateSubagentContext(ctx context.Context, contextId string,
 	if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
 		return fmt.Errorf("context %q not found or not accessible", contextId)
 	}
-	if _, err := r.Store.LoadContext(contextId); err != nil {
-		if errors.Is(err, store.ErrContextNotFound) {
-			return fmt.Errorf("context %q not found", contextId)
-		}
-		return fmt.Errorf("failed to load context %q: %w", contextId, err)
+	exists, err := r.Store.HasContext(contextId)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("context %q not found", contextId)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -36,7 +37,7 @@ type Model interface {
 // New constructs the Model configured by s.LlmProvider.
 func New(s *setting.Settings) (Model, error) {
 	if s == nil {
-		return nil, fmt.Errorf("settings cannot be nil")
+		return nil, errors.New("settings cannot be nil")
 	}
 	switch s.LlmProvider {
 	case setting.LlmProviderAnthropic:
@@ -119,6 +120,9 @@ func drainStream(ctx context.Context, s rawStream, onEvent func() error) error {
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.Err(); err != nil {
 		return fmt.Errorf("stream error: %w", err)
 	}
@@ -135,7 +139,7 @@ func mapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, sche
 	res := make([]Out, len(tools))
 	for i, t := range tools {
 		if t == nil {
-			return nil, fmt.Errorf("missing tool input schema for tool <nil>")
+			return nil, errors.New("missing tool input schema for tool <nil>")
 		}
 		if jsontext.Value(t.InputSchema).Kind() != '{' {
 			return nil, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
@@ -182,7 +186,6 @@ type messageHandler struct {
 // walkMessages translates canonical conversation history messages for an LLM
 // provider, enforcing shared invariants:
 //   - panics on unknown message types,
-//   - omits *models.AgentReasoning (providers lack persisted signatures/IDs),
 //   - skips nil/empty text messages and ToolCall entries with empty CallId or Name,
 //   - deduplicates repeated ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
@@ -203,8 +206,7 @@ func walkMessages(messages []models.Message, h messageHandler) {
 
 	for _, msg := range messages {
 		switch m := msg.(type) {
-		case nil, *models.AgentReasoning:
-			// Omitted: plain reasoning text lacks provider-issued signatures/IDs.
+		case nil:
 		case *models.Summary:
 			if m != nil {
 				emitUser(m.Text)

@@ -24,7 +24,7 @@ func main() {
 }
 
 func mainErr(ctx context.Context) error {
-	settings, err := setting.Init(true)
+	settings, err := setting.InitA2AServer()
 	if err != nil {
 		return err
 	}

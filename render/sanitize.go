@@ -51,7 +51,7 @@ func sanitizeANSI(s string, keepSGR bool) string {
 			continue
 		default:
 			r, size := decodeByteOrRune(s, i)
-			if r < 0x80 || r > 0x9f {
+			if r > 0x9f {
 				i += size
 				continue
 			}

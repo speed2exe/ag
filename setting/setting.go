@@ -113,14 +113,16 @@ type Settings struct {
 	A2aServerMaxConcurrent     int
 }
 
-// Init parses CLI flags and environment variables for CLI mode (a2aServer=false)
-// or A2A server mode (a2aServer=true).
-func Init(a2aServer bool) (*Settings, error) {
-	s, fs, err := parse(os.Args[0], a2aServer, os.Args[1:], os.LookupEnv)
+// InitCLI parses CLI flags and AG_* environment variables for CLI mode.
+func InitCLI() (*Settings, error) { return initMode(false) }
+
+// InitA2AServer parses CLI flags and AG_* environment variables for A2A server mode.
+func InitA2AServer() (*Settings, error) { return initMode(true) }
+
+func initMode(a2aServer bool) (*Settings, error) {
+	s, err := parse(os.Args[0], a2aServer, os.Args[1:], os.LookupEnv, os.Stdout)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fs.SetOutput(os.Stdout)
-			fs.Usage()
 			os.Exit(0)
 		}
 		return nil, fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
@@ -128,15 +130,19 @@ func Init(a2aServer bool) (*Settings, error) {
 	return s, nil
 }
 
-func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string) (string, bool)) (*Settings, *flag.FlagSet, error) {
+func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string) (string, bool), helpOut io.Writer) (*Settings, error) {
 	var p Settings
 	fs := p.flagSet(progName, a2aServer)
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(argv); err != nil {
-		return nil, fs, err
+		if errors.Is(err, flag.ErrHelp) && helpOut != nil {
+			fs.SetOutput(helpOut)
+			fs.Usage()
+		}
+		return nil, err
 	}
 	if fs.NArg() > 0 {
-		return nil, fs, fmt.Errorf("unexpected positional argument: %s", fs.Arg(0))
+		return nil, fmt.Errorf("unexpected positional argument: %s", fs.Arg(0))
 	}
 
 	cliSet := map[flag.Value]bool{}
@@ -160,18 +166,18 @@ func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string
 		}
 	})
 	if envErr != nil {
-		return nil, fs, envErr
+		return nil, envErr
 	}
 
 	if p.LlmProvider == "" {
-		return nil, fs, errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
+		return nil, errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
 	if !a2aServer && p.SessionKey != "" && p.ContextId != "" {
-		return nil, fs, errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
+		return nil, errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 	}
 
-	return &p, fs, nil
+	return &p, nil
 }
 
 func (s *Settings) flagSet(progName string, a2aServer bool) *flag.FlagSet {

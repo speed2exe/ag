@@ -65,9 +65,6 @@ type Spin struct{}
 // UserPrompt is a prompt submitted by the user.
 type UserPrompt struct{ Text string }
 
-// AgentReasoning is the accumulated reasoning/thinking text from a model turn.
-type AgentReasoning struct{ Reasoning string }
-
 // AgentResponse is the accumulated response text from a model turn.
 type AgentResponse struct{ Text string }
 
@@ -98,12 +95,11 @@ func (*Spin) isEvent()            {}
 func (*ToolCalls) isEvent()       {}
 func (*Summary) isEvent()         {}
 
-func (*OutputErr) isMessage()      {}
-func (*UserPrompt) isMessage()     {}
-func (*AgentReasoning) isMessage() {}
-func (*AgentResponse) isMessage()  {}
-func (*ToolCalls) isMessage()      {}
-func (*Summary) isMessage()        {}
+func (*OutputErr) isMessage()     {}
+func (*UserPrompt) isMessage()    {}
+func (*AgentResponse) isMessage() {}
+func (*ToolCalls) isMessage()     {}
+func (*Summary) isMessage()       {}
 
 // Built-in tool names referenced across packages.
 const (

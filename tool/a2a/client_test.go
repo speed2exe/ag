@@ -265,7 +265,7 @@ func TestParseAgentCard(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			card, err := ParseAgentCard([]byte(tc.body))
+			card, err := parseAgentCard([]byte(tc.body))
 			if err != nil {
 				t.Fatalf("ParseAgentCard failed: %v", err)
 			}
