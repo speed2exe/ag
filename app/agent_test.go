@@ -1,4 +1,4 @@
-package core
+package app
 
 import (
 	"context"
@@ -317,11 +317,11 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 	probeTool := &tool.Tool{
 		Name: "probe",
 		Call: func(ctx context.Context, _ []byte) ([]byte, error) {
-			checks.priorAllowed = IsTurnContextAllowed(ctx, "prior-1")
-			checks.subPrevAllowed = IsTurnContextAllowed(ctx, "sub-from-prev-turn")
-			checks.unrelatedAllowed = IsTurnContextAllowed(ctx, "unrelated")
+			checks.priorAllowed = isTurnContextAllowed(ctx, "prior-1")
+			checks.subPrevAllowed = isTurnContextAllowed(ctx, "sub-from-prev-turn")
+			checks.unrelatedAllowed = isTurnContextAllowed(ctx, "unrelated")
 			turnFromContext(ctx).allowContext("minted-this-turn")
-			checks.mintedAllowed = IsTurnContextAllowed(ctx, "minted-this-turn")
+			checks.mintedAllowed = isTurnContextAllowed(ctx, "minted-this-turn")
 			return []byte("ok"), nil
 		},
 	}
@@ -339,7 +339,7 @@ func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
 	if !checks.priorAllowed || !checks.subPrevAllowed || !checks.mintedAllowed || checks.unrelatedAllowed {
 		t.Fatalf("unexpected scope checks: %+v", checks)
 	}
-	if IsTurnContextAllowed(t.Context(), "prior-1") {
+	if isTurnContextAllowed(t.Context(), "prior-1") {
 		t.Fatal("expected bare context without active turn not to allow any context")
 	}
 }
@@ -408,7 +408,7 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 			Name: "noop",
 			Call: func(context.Context, []byte) ([]byte, error) { return []byte("ok"), nil },
 		}
-		compactTool := CompactTool()
+		compactTool := compactTool()
 		model := &fakeModel{
 			callEvents: [][]models.Event{
 				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},

@@ -19,7 +19,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
-	"github.com/speed2exe/ag/core"
+	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
@@ -67,7 +67,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 	})
 
 	taskStore, contextMap := newTestStores(t)
-	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"})
+	exec := newAgentExecutor(&app.Agent{Model: model}, contextMap, []string{"text/plain"})
 	reqHandler := a2asrv.NewHandler(exec, a2asrv.WithTaskStore(taskStore))
 	srv := newTestServer(t, buildHTTPMux(&a2a.AgentCard{Name: "test"}, reqHandler, false), exec)
 
@@ -155,7 +155,7 @@ func TestServerCloseWhileBlockingAndStreamingTurnsActive(t *testing.T) {
 func TestAgentInactivityTimeoutFiresOnStalledStream(t *testing.T) {
 	model := stubModel(func(ctx context.Context, _ func(models.Event)) { <-ctx.Done() })
 	taskStore, contextMap := newTestStores(t)
-	exec := newAgentExecutor(&core.Agent{Model: model}, contextMap, []string{"text/plain"})
+	exec := newAgentExecutor(&app.Agent{Model: model}, contextMap, []string{"text/plain"})
 	handler := a2asrv.NewHandler(
 		exec,
 		a2asrv.WithTaskStore(taskStore),

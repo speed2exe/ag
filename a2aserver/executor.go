@@ -15,7 +15,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
-	"github.com/speed2exe/ag/core"
+	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
@@ -43,11 +43,11 @@ type activeRun struct {
 	done   chan struct{}
 }
 
-// agentExecutor adapts a core.Agent to the a2asrv.AgentExecutor and
+// agentExecutor adapts an app.Agent to the a2asrv.AgentExecutor and
 // a2asrv.CallInterceptor interfaces.
 type agentExecutor struct {
 	a2asrv.PassthroughCallInterceptor
-	agent       *core.Agent
+	agent       *app.Agent
 	outputModes []string
 	store       *store.Store
 	ctxLocks    keyedLock
@@ -60,7 +60,7 @@ type agentExecutor struct {
 var _ a2asrv.AgentExecutor = (*agentExecutor)(nil)
 
 func newAgentExecutor(
-	agent *core.Agent,
+	agent *app.Agent,
 	st *store.Store,
 	outputModes []string,
 ) *agentExecutor {
@@ -150,7 +150,7 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	defer func() {
 		if !sink.stopped && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
 			if taskSubmitted {
-				sink.emit(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
+				sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
 			} else {
 				yield(nil, errServerShuttingDown)
 			}

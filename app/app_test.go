@@ -419,7 +419,7 @@ func TestSubagentStoreEdgeCases(t *testing.T) {
 			name:        "load context error fails fast",
 			closedStore: true,
 			input:       agentInput{ContextId: "broken-child", Prompt: "continue"},
-			wantErrSub:  "failed to check context",
+			wantErrSub:  "failed to query messages for context",
 		},
 	}
 

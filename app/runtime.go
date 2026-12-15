@@ -1,5 +1,6 @@
-// Package app initializes the shared agent Runtime used by both the CLI
-// (cmd/cli) and A2A server (cmd/a2a) entrypoints.
+// Package app initializes the shared agent Runtime and implements the streaming
+// agentic turn engine, context compaction, and isolated subagent delegation used
+// by both the CLI (cmd/cli) and A2A server (cmd/a2a) entrypoints.
 package app
 
 import (
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/setting"
@@ -31,7 +31,7 @@ func init() {
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 }
 
-// AgentOptions customizes a core.Agent constructed from a Runtime.
+// AgentOptions customizes an Agent constructed from a Runtime.
 type AgentOptions struct {
 	// ExtraTools are registered alongside built-in, MCP, and A2A tools.
 	ExtraTools []*tool.Tool
@@ -146,11 +146,11 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	return rt, nil
 }
 
-// NewAgent builds a core.Agent wired with built-in, MCP, A2A, and any extra
+// NewAgent builds an Agent wired with built-in, MCP, A2A, and any extra
 // tools and instructions, with isolated recursive subagent delegation.
-func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
+func (r *Runtime) NewAgent(opts AgentOptions) *Agent {
 	allTools := slices.Concat(
-		[]*tool.Tool{builtin.Bash(), builtin.Lua(), core.CompactTool()},
+		[]*tool.Tool{builtin.Bash(), builtin.Lua(), compactTool()},
 		r.mcpClients.Tools(),
 		r.a2aClients.Tools(),
 		opts.ExtraTools,
@@ -171,14 +171,19 @@ func (r *Runtime) NewAgent(opts AgentOptions) *core.Agent {
 	for _, name := range opts.SubagentExcludedTools {
 		delete(subagentAllowed, name)
 	}
-	allowNested := !slices.Contains(opts.SubagentExcludedTools, models.AgentToolName)
-	toolsByName[models.AgentToolName] = r.newAgentTool(subagentAllowed, r.Skills, opts.SubagentObserver, opts.RestrictSubagentContexts, allowNested)
+	toolsByName[models.AgentToolName] = r.newAgentTool(subagentConfig{
+		allowedTools:     subagentAllowed,
+		allowedSkills:    r.Skills,
+		observer:         opts.SubagentObserver,
+		restrictContexts: opts.RestrictSubagentContexts,
+		allowNested:      !slices.Contains(opts.SubagentExcludedTools, models.AgentToolName),
+	})
 
-	return r.buildCoreAgent(toolsByName, slices.Concat(r.instructions, opts.ExtraInstructions))
+	return r.buildAgent(toolsByName, slices.Concat(r.instructions, opts.ExtraInstructions))
 }
 
-func (r *Runtime) buildCoreAgent(toolsByName map[string]*tool.Tool, instructions []string) *core.Agent {
-	agent := &core.Agent{
+func (r *Runtime) buildAgent(toolsByName map[string]*tool.Tool, instructions []string) *Agent {
+	agent := &Agent{
 		Model: r.model,
 		Tools: slices.SortedFunc(maps.Values(toolsByName), func(a, b *tool.Tool) int {
 			return cmp.Compare(a.Name, b.Name)

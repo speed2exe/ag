@@ -1,4 +1,4 @@
-package core
+package app
 
 import (
 	"context"
@@ -21,9 +21,9 @@ var promptAfterLastUserPrompt string
 //go:embed prompts/compact.md
 var promptCompact string
 
-// CompactTool returns the built-in conversation compaction tool, which
+// compactTool returns the built-in conversation compaction tool, which
 // schedules on-demand history summarization for the active Agent.Run loop.
-func CompactTool() *tool.Tool {
+func compactTool() *tool.Tool {
 	type input struct {
 		Instructions string `json:"instructions,omitempty" jsonschema:"Optional guidance on what to prioritize or preserve when compacting the conversation history."`
 	}

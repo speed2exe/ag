@@ -1,7 +1,4 @@
-// Package core implements the streaming agentic turn loop: loading and saving
-// conversation context, executing tool calls, recording conversation history,
-// and running automatic or on-demand context compaction.
-package core
+package app
 
 import (
 	"cmp"
@@ -43,11 +40,7 @@ func turnFromContext(ctx context.Context) *turnRunner {
 	return r
 }
 
-// IsTurnContextAllowed reports whether contextId is authorized within the
-// active Agent.Run turn bound to ctx (its loaded prior context, subagent
-// contexts referenced in its loaded history, or subagent contexts persisted
-// during the turn).
-func IsTurnContextAllowed(ctx context.Context, contextId string) bool {
+func isTurnContextAllowed(ctx context.Context, contextId string) bool {
 	r := turnFromContext(ctx)
 	return r != nil && contextId != "" && r.ctxScope[contextId]
 }
@@ -63,6 +56,13 @@ type turnRunner struct {
 	ctxScope         map[string]bool
 	compactRequested bool
 	compactNotes     []string
+}
+
+func newTurnRunner(agent *Agent, onEvent func(models.Event)) *turnRunner {
+	if onEvent == nil {
+		onEvent = func(models.Event) {}
+	}
+	return &turnRunner{agent: agent, onEvent: onEvent}
 }
 
 func (r *turnRunner) allowContext(contextId string) {
@@ -86,16 +86,10 @@ func (r *turnRunner) warnf(ctx context.Context, format string, args ...any) {
 	r.emit(ctx, &models.Log{Text: msg, Warn: true})
 }
 
-func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
-	if r.agent.Store == nil || ctxId == "" {
-		return
+func (r *turnRunner) initHistory(ctxId string, messages []models.Message) {
+	if ctxId != "" {
+		r.allowContext(ctxId)
 	}
-	messages, err := r.agent.Store.LoadContext(ctxId)
-	if err != nil {
-		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
-		return
-	}
-	r.allowContext(ctxId)
 	for _, msg := range messages {
 		tcs, ok := msg.(*models.ToolCalls)
 		if !ok || tcs == nil {
@@ -114,6 +108,18 @@ func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
 	r.messages = dropLeadingNonUserMessages(messages)
 }
 
+func (r *turnRunner) loadHistory(ctx context.Context, ctxId string) {
+	if r.agent.Store == nil || ctxId == "" {
+		return
+	}
+	messages, err := r.agent.Store.LoadContext(ctxId)
+	if err != nil {
+		r.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
+		return
+	}
+	r.initHistory(ctxId, messages)
+}
+
 // Run executes a full agentic user turn, optionally continuing from prior
 // conversation ctxId, invoking onEvent for each streaming models.Event.
 //
@@ -122,27 +128,27 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 	if ctx.Err() != nil {
 		return ""
 	}
-
-	if onEvent == nil {
-		onEvent = func(models.Event) {}
-	}
-	runner := &turnRunner{agent: a, onEvent: onEvent}
+	runner := newTurnRunner(a, onEvent)
 	runner.loadHistory(ctx, ctxId)
-	if !runner.maybeSummarizeBeforeUserPrompt(ctx) || !runner.emit(ctx, &models.Spin{}) {
+	return runner.run(ctx, prompt)
+}
+
+func (r *turnRunner) run(ctx context.Context, prompt string) string {
+	if !r.maybeSummarizeBeforeUserPrompt(ctx) || !r.emit(ctx, &models.Spin{}) {
 		return ""
 	}
 
-	runner.messages = append(runner.messages, &models.UserPrompt{Text: prompt})
-	runner.runToolLoop(ctx)
+	r.messages = append(r.messages, &models.UserPrompt{Text: prompt})
+	r.runToolLoop(ctx)
 
-	if a.Store == nil {
+	if r.agent.Store == nil {
 		return ""
 	}
 	newCtxId := time.Now().Format(time.RFC3339Nano) + "-" + rand.Text()[:8]
-	if err := a.Store.SaveContext(newCtxId, runner.messages); err != nil {
+	if err := r.agent.Store.SaveContext(newCtxId, r.messages); err != nil {
 		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
 		slog.Error(msg)
-		runner.onEvent(&models.Log{Text: msg, Warn: true})
+		r.onEvent(&models.Log{Text: msg, Warn: true})
 		return ""
 	}
 	slog.Info("saved context", "id", newCtxId)

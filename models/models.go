@@ -1,8 +1,8 @@
-// Package models defines the core data types shared across providers, core
+// Package models defines the core data types shared across providers, agent
 // turn orchestration, persistence, rendering, and built-in tools.
 //
 // Types are organized into two sealed hierarchies:
-//   - Event: items streamed from LLM providers and core.Agent.Run.
+//   - Event: items streamed from LLM providers and app.Agent.Run.
 //   - Message: conversation history entries persisted by store.Store and
 //     translated by each LLM provider in package llm.
 //
@@ -10,7 +10,7 @@
 package models
 
 // Event is a sealed interface implemented by all items streamed from LLM
-// providers and core.Agent.Run.
+// providers and app.Agent.Run.
 type Event interface{ isEvent() }
 
 // Message is a sealed interface implemented by all conversation history entries

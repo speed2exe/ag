@@ -228,22 +228,6 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	return messages, nil
 }
 
-// HasContext reports whether a context with contextId exists in the store.
-func (s *Store) HasContext(contextId string) (bool, error) {
-	if contextId == "" {
-		return false, errEmptyContextID
-	}
-	var exists int
-	err := s.db.QueryRow(`SELECT 1 FROM contexts WHERE id = ?`, contextId).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("failed to check context %q: %w", contextId, err)
-	}
-	return true, nil
-}
-
 // RemoveOldContexts deletes contexts (and their messages via ON DELETE CASCADE)
 // created earlier than now - ttl. Returns the number of deleted contexts.
 func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
@@ -319,14 +303,8 @@ func (s *Store) LoadHistory(maxCount int) ([]string, error) {
 // AddHistory appends prompt to the interactive history table and prunes older
 // rows if maxCount >= 0 so at most maxCount entries remain.
 func (s *Store) AddHistory(prompt string, maxCount int) error {
-	if maxCount < 0 {
-		if _, err := s.db.Exec(`INSERT INTO history (prompt, created_at) VALUES (?, ?)`, prompt, time.Now().UnixNano()); err != nil {
-			return fmt.Errorf("failed to insert history prompt: %w", err)
-		}
-		return nil
-	}
 	return s.withTx(func(tx *sql.Tx) error {
-		if maxCount > 0 {
+		if maxCount != 0 {
 			if _, err := tx.Exec(
 				`INSERT INTO history (prompt, created_at) VALUES (?, ?)`,
 				prompt, time.Now().UnixNano(),
@@ -334,11 +312,13 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 				return fmt.Errorf("failed to insert history prompt: %w", err)
 			}
 		}
-		if _, err := tx.Exec(
-			`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
-			maxCount,
-		); err != nil {
-			return fmt.Errorf("failed to prune history: %w", err)
+		if maxCount >= 0 {
+			if _, err := tx.Exec(
+				`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`,
+				maxCount,
+			); err != nil {
+				return fmt.Errorf("failed to prune history: %w", err)
+			}
 		}
 		return nil
 	})

@@ -10,9 +10,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/speed2exe/ag/core"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/skill"
+	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
 	"github.com/speed2exe/ag/tool/a2a"
 )
@@ -28,55 +28,50 @@ type agentInput struct {
 	Prompt     string   `json:"prompt"`
 }
 
-func (r *Runtime) newAgentTool(
-	allowedTools map[string]*tool.Tool,
-	allowedSkills *skill.Skills,
-	observer TurnObserver,
-	restrictContexts bool,
-	allowNested bool,
-) *tool.Tool {
+type subagentConfig struct {
+	allowedTools     map[string]*tool.Tool
+	allowedSkills    *skill.Skills
+	observer         TurnObserver
+	restrictContexts bool
+	allowNested      bool
+}
+
+func (r *Runtime) newAgentTool(cfg subagentConfig) *tool.Tool {
 	return tool.NewJSONTool(
 		models.AgentToolName,
 		"Delegate task to a subagent that DOES NOT have context of the parent agent, and can only use the tools and skills provided. Optionally pass context_id to continue an existing conversation (for example, from a previous agent call).",
 		func(ctx context.Context, in *agentInput) (*models.AgentOutput, error) {
-			return r.runSubagent(ctx, in, allowedTools, allowedSkills, observer, restrictContexts, allowNested)
+			return r.runSubagent(ctx, in, cfg)
 		},
 	)
 }
 
-func (r *Runtime) runSubagent(
-	ctx context.Context,
-	in *agentInput,
-	allowedTools map[string]*tool.Tool,
-	allowedSkills *skill.Skills,
-	observer TurnObserver,
-	restrictContexts bool,
-	allowNested bool,
-) (*models.AgentOutput, error) {
+func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentConfig) (*models.AgentOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	contextID := strings.TrimSpace(in.ContextId)
-	if err := r.validateSubagentContext(ctx, contextID, restrictContexts); err != nil {
+	priorMessages, err := r.loadSubagentHistory(ctx, contextID, cfg.restrictContexts)
+	if err != nil {
 		return nil, err
 	}
 
 	var delegateAgent bool
 	subTools := make(map[string]*tool.Tool, len(in.ToolNames))
 	for _, name := range in.ToolNames {
-		if name == models.AgentToolName && allowNested {
+		if name == models.AgentToolName && cfg.allowNested {
 			delegateAgent = true
 			continue
 		}
-		subTool, ok := allowedTools[name]
+		subTool, ok := cfg.allowedTools[name]
 		if !ok {
 			return nil, fmt.Errorf("tool %s not found", name)
 		}
 		subTools[name] = subTool
 	}
 
-	subSkills, err := allowedSkills.Subset(in.SkillPaths)
+	subSkills, err := cfg.allowedSkills.Subset(in.SkillPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +79,13 @@ func (r *Runtime) runSubagent(
 	// Re-scope the agent tool when delegated so nested subagents cannot escalate
 	// beyond their parent's allow-listed tools, skills, or conversation lineage.
 	if delegateAgent {
-		subTools[models.AgentToolName] = r.newAgentTool(maps.Clone(subTools), subSkills, observer, true, true)
+		subTools[models.AgentToolName] = r.newAgentTool(subagentConfig{
+			allowedTools:     maps.Clone(subTools),
+			allowedSkills:    subSkills,
+			observer:         cfg.observer,
+			restrictContexts: true,
+			allowNested:      true,
+		})
 	}
 
 	instructions := subSkills.BuildInstructions()
@@ -102,16 +103,15 @@ func (r *Runtime) runSubagent(
 		lastText       string
 		lastErr        *models.OutputErr
 	)
-	if observer != nil {
+	if cfg.observer != nil {
 		var onDone func(string)
-		obsEvent, onDone = observer()
+		obsEvent, onDone = cfg.observer()
 		if onDone != nil {
 			defer func() { onDone(persistedCtxID) }()
 		}
 	}
 
-	subAgent := r.buildCoreAgent(subTools, instructions)
-	persistedCtxID = subAgent.Run(ctx, contextID, in.Prompt, func(event models.Event) {
+	runner := newTurnRunner(r.buildAgent(subTools, instructions), func(event models.Event) {
 		if obsEvent != nil {
 			obsEvent(event)
 		}
@@ -139,6 +139,10 @@ func (r *Runtime) runSubagent(
 			lastErr = e
 		}
 	})
+	if contextID != "" {
+		runner.initHistory(contextID, priorMessages)
+	}
+	persistedCtxID = runner.run(ctx, in.Prompt)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -155,24 +159,24 @@ func (r *Runtime) runSubagent(
 	return out, nil
 }
 
-func (r *Runtime) validateSubagentContext(ctx context.Context, contextId string, restrictContexts bool) error {
+func (r *Runtime) loadSubagentHistory(ctx context.Context, contextId string, restrictContexts bool) ([]models.Message, error) {
 	if contextId == "" {
-		return nil
+		return nil, nil
 	}
 	if r.Store == nil {
-		return errors.New("context store is not configured")
+		return nil, errors.New("context store is not configured")
 	}
 	// Check session/lineage scope before querying the store so
 	// unauthorized callers cannot probe arbitrary context IDs.
-	if restrictContexts && !core.IsTurnContextAllowed(ctx, contextId) {
-		return fmt.Errorf("context %q not found or not accessible", contextId)
+	if restrictContexts && !isTurnContextAllowed(ctx, contextId) {
+		return nil, fmt.Errorf("context %q not found or not accessible", contextId)
 	}
-	exists, err := r.Store.HasContext(contextId)
+	messages, err := r.Store.LoadContext(contextId)
+	if errors.Is(err, store.ErrContextNotFound) {
+		return nil, fmt.Errorf("context %q not found", contextId)
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !exists {
-		return fmt.Errorf("context %q not found", contextId)
-	}
-	return nil
+	return messages, nil
 }

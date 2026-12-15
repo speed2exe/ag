@@ -68,12 +68,6 @@ func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 	if got, ok := msgs[4].(*models.OutputErr); !ok || got.Err != "warn" {
 		t.Fatalf("msgs[4] = %#v, want OutputErr(warn)", msgs[4])
 	}
-	if exists, err := s.HasContext("ctx1"); err != nil || !exists {
-		t.Fatalf("HasContext(ctx1) = (%v, %v), want (true, nil)", exists, err)
-	}
-	if exists, err := s.HasContext("missing"); err != nil || exists {
-		t.Fatalf("HasContext(missing) = (%v, %v), want (false, nil)", exists, err)
-	}
 	// Legacy agent_reasoning rows in existing databases are skipped on load.
 	if _, err := s.db.Exec(`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES ('ctx1', 99, 'agent_reasoning', '{"Reasoning":"old"}')`); err != nil {
 		t.Fatalf("insert legacy agent_reasoning: %v", err)

@@ -45,21 +45,23 @@ go build ./... && go vet ./... && go test -race ./...
   and subagent render coordination (`main.go`).
 - `cmd/a2a/` — A2A protocol server entrypoint (`main.go`) serving JSON-RPC,
   HTTP+JSON REST, optional gRPC, and optional v0.3 compatibility endpoints.
-- `app/` — Shared runtime initialization (`Runtime`, `Init`, `(*Runtime).NewAgent`,
-  `AGENTS.md` discovery in `app.go`) and recursive `agent` subagent tool
-  (`subagent.go`) used by both `cmd/cli` and `cmd/a2a`.
+- `app/` — Shared runtime and streaming agentic turn engine used by both `cmd/cli`
+  and `cmd/a2a`:
+  - `runtime.go` — `Runtime`, `Init`, `(*Runtime).NewAgent`, and `AGENTS.md`
+    discovery
+  - `agent.go` — `Agent`, `ContextStore`, and streaming turn/tool loop
+  - `compact.go`, `prompts/*.md` — automatic/on-demand compaction and built-in
+    `compact` tool
+  - `subagent.go` — isolated recursive `agent` subagent tool
 - `a2aserver/` — A2A server implementation:
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
     limits, in-memory task/push stores (with caller authentication and URL
     validation), and referenced-task loading
   - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
-    `core.Agent.Run` (with per-context locking, SQLite context-key persistence,
+    `app.Agent.Run` (with per-context locking, SQLite context-key persistence,
     artifact streaming, and the `a2a_request_input` tool), plus send validation
     and A2A message formatting
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
-- `core/` — Streaming agentic turn engine (`Agent`, `ContextStore`, `core.go`),
-  automatic/on-demand compaction and `CompactTool` (`compact.go`), and embedded
-  compaction prompts (`prompts/*.md`).
 - `llm/` — `Model` interface, factory, and shared streaming/history helpers &
   generic `thoughtCache` (`llm.go`), plus provider clients (`anthropic.go`,
   `openai.go`, `gemini.go`).
@@ -97,24 +99,23 @@ go build ./... && go vet ./... && go test -race ./...
   fallbacks). `store/` (`github.com/mattn/go-sqlite3`), `readline/` (GNU
   `readline`), and `tool/builtin/lua.go` (C `lua`) all require CGo
   (`//go:build cgo`).
-- **Explicit dependency wiring**: `core.Agent` receives its `Model`, optional
+- **Explicit dependency wiring**: `app.Agent` receives its `Model`, optional
   `ContextStore`, `Tools`, `Instructions`, and step/message limits directly as
-  struct fields (no runtime service-locator in `context.Context`). `core`,
-  `app`, `a2aserver`, and `tool/builtin` are UI-agnostic and do not import
-  `render`; `tool/builtin` also does not import `core`. CLI terminal rendering
-  is injected via `app.AgentOptions.SubagentObserver`.
+  struct fields (no runtime service-locator in `context.Context`). `app`,
+  `a2aserver`, and `tool/builtin` are UI-agnostic and do not import `render`;
+  `tool/builtin` also does not import `app`. CLI terminal rendering is injected
+  via `app.AgentOptions.SubagentObserver`.
 - **Adding `models.Message` or `models.Event` types**:
   - New `models.Message` types must be handled in `store/store.go`
     (`messageKind` and `newMessage`) and `llm.walkMessages` (`llm/llm.go`) —
     providers panic and `SaveContext` returns an error on unknown message types.
-  - New `models.Event` types should be checked against `core/core.go`
+  - New `models.Event` types should be checked against `app/agent.go`
     (`runModelStep`), `render/event_printer.go` (`EventPrinter`), and
     `a2aserver/executor.go` (`artifactSink`).
 - **Adding a built-in tool**: Define any cross-package name constant or I/O
   structs in `models/models.go`, build standalone local tools with
   `tool.NewJSONTool` in `tool/builtin/` (or colocate turn/runtime-coupled tools
-  in `core/` or `app/`), and register it in `(*Runtime).NewAgent` in
-  `app/app.go`. JSON schemas are derived automatically via
+  in `app/`), and register it in `(*Runtime).NewAgent` in `app/runtime.go`. JSON schemas are derived automatically via
   `github.com/google/jsonschema-go/jsonschema` from `json` and `jsonschema`
   struct tags.
 - **Prompt cache determinism**: Keep tools (sorted by `Tool.Name`) and
