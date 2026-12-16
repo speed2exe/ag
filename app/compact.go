@@ -126,7 +126,7 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 			// retrying a failing summarization call on every subsequent step.
 			r.step = 0
 		}
-		return true
+		return r.emit(ctx, &models.Spin{})
 	}
 
 	lastUserIdx := lastMessageIndex(r.messages, func(msg models.Message) bool {

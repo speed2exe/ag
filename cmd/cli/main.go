@@ -48,7 +48,7 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: ep.SubagentObserver()})
 	ctxId := resolveInitialContextId(rt.Store, settings)
 
-	processPrompt := func(userPrompt string, bellOnDone bool) {
+	processPrompt := func(userPrompt string, bellOnDone bool) error {
 		// Cancel only the active turn on Ctrl+C without exiting the REPL.
 		turnCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 		defer cancel()
@@ -70,6 +70,7 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 				}
 			}
 		}
+		return turnCtx.Err()
 	}
 
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -77,8 +78,7 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 		if err != nil {
 			return fmt.Errorf("error reading user input from stdin: %w", err)
 		}
-		processPrompt(string(input), false)
-		return nil
+		return processPrompt(string(input), false)
 	}
 
 	// Restore interactive prompt history from SQLite.
@@ -102,7 +102,7 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 				slog.Error("failed to save prompt history", "err", err)
 			}
 		}
-		processPrompt(userPrompt, settings.BellOnDone)
+		_ = processPrompt(userPrompt, settings.BellOnDone)
 	}
 	return nil
 }

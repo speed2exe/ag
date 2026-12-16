@@ -25,10 +25,9 @@ type Skill struct {
 // Skills is an immutable collection of discovered on-demand skills (parsed
 // frontmatter) and preloaded skills (full raw SKILL.md contents).
 type Skills struct {
-	skills      []*Skill
-	byPath      map[string]*Skill
-	byCanonical map[string]*Skill
-	preloaded   []string
+	skills    []*Skill
+	byPath    map[string]*Skill // indexed by FilePath and canonicalKey(FilePath)
+	preloaded []string
 }
 
 // New loads on-demand and preloaded skills from the configured paths.
@@ -51,17 +50,19 @@ func FromSkills(skills []*Skill, preloaded []string) *Skills {
 		return s
 	}
 	s.byPath = make(map[string]*Skill, len(skills))
-	s.byCanonical = make(map[string]*Skill, len(skills))
 	for _, sk := range skills {
-		if sk == nil {
-			continue
+		if sk != nil {
+			s.byPath[sk.FilePath] = sk
 		}
-		s.byPath[sk.FilePath] = sk
-		s.byCanonical[canonicalKey(sk.FilePath)] = sk
 	}
 	s.skills = slices.SortedFunc(maps.Values(s.byPath), func(a, b *Skill) int {
 		return cmp.Compare(a.FilePath, b.FilePath)
 	})
+	for _, sk := range s.skills {
+		if key := canonicalKey(sk.FilePath); s.byPath[key] == nil {
+			s.byPath[key] = sk
+		}
+	}
 	return s
 }
 
@@ -77,16 +78,13 @@ func (s *Skills) Sorted() []*Skill {
 // paths while preserving any preloaded skills from s.
 func (s *Skills) Subset(paths []string) (*Skills, error) {
 	if s == nil {
-		if len(paths) > 0 {
-			return nil, fmt.Errorf("skill %s not found", paths[0])
-		}
-		return &Skills{}, nil
+		s = &Skills{}
 	}
 	selected := make([]*Skill, 0, len(paths))
 	for _, path := range paths {
 		sk := s.byPath[path]
-		if sk == nil && len(s.byCanonical) > 0 {
-			sk = s.byCanonical[canonicalKey(path)]
+		if sk == nil && len(s.byPath) > 0 {
+			sk = s.byPath[canonicalKey(path)]
 		}
 		if sk == nil {
 			return nil, fmt.Errorf("skill %s not found", path)

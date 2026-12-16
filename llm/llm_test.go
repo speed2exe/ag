@@ -292,6 +292,7 @@ func TestRunStreamPropagatesEmitPanicAndSkipsCanceledFn(t *testing.T) {
 					panic("caller boom")
 				}
 			}, func(emit eventSender) error {
+				defer emit.usage(models.TokenUsage{InputTokens: 1})
 				emit(&models.OutputText{Text: "hi"})
 				return nil
 			})

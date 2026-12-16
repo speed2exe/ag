@@ -78,7 +78,7 @@ func runStream(ctx context.Context, emit func(models.Event), run func(send event
 	}
 	inEmit := false
 	var send eventSender = func(ev models.Event) {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !inEmit {
 			inEmit = true
 			emit(ev)
 			inEmit = false

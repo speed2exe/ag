@@ -28,6 +28,14 @@ typedef struct {
 	atomic_int cancel_flag;
 } ag_lua_session;
 
+static ag_lua_session *ag_lua_new(void) {
+	ag_lua_session *sess = calloc(1, sizeof(ag_lua_session));
+	if (sess != NULL) {
+		atomic_init(&sess->cancel_flag, 0);
+	}
+	return sess;
+}
+
 static void ag_lua_cancel(ag_lua_session *sess) {
 	atomic_store_explicit(&sess->cancel_flag, 1, memory_order_release);
 }
@@ -62,16 +70,18 @@ static long ag_lua_file_len(FILE *file) {
 }
 
 static void ag_lua_close(ag_lua_session *sess) {
+	if (sess == NULL) {
+		return;
+	}
 	if (sess->state != NULL) {
 		lua_close(sess->state);
-		sess->state = NULL;
 	}
 	for (int i = 0; i < AG_STREAM_COUNT; i++) {
 		if (sess->streams[i] != NULL) {
 			fclose(sess->streams[i]);
-			sess->streams[i] = NULL;
 		}
 	}
+	free(sess);
 }
 
 static int ag_lua_tostring(lua_State *L) {
@@ -94,7 +104,6 @@ static const char *ag_lua_run(
 		return "failed to create Lua state";
 	}
 
-	const char *err = NULL;
 	*(atomic_int **)lua_getextraspace(sess->state) = &sess->cancel_flag;
 
 	luaL_openlibs(sess->state);
@@ -102,14 +111,12 @@ static const char *ag_lua_run(
 	for (int i = 0; i < AG_STREAM_COUNT; i++) {
 		sess->streams[i] = tmpfile();
 		if (sess->streams[i] == NULL) {
-			err = "failed to create Lua IO buffers";
-			goto done;
+			return "failed to create Lua IO buffers";
 		}
 		lua_getfield(sess->state, -1, stream_names[i]);
 		luaL_Stream *stream = luaL_testudata(sess->state, -1, LUA_FILEHANDLE);
 		if (stream == NULL) {
-			err = "failed to redirect Lua IO streams";
-			goto done;
+			return "failed to redirect Lua IO streams";
 		}
 		stream->f = sess->streams[i];
 		lua_pop(sess->state, 1);
@@ -136,12 +143,9 @@ static const char *ag_lua_run(
 			lua_pcall(sess->state, 1, 1, 0);
 		}
 		const char *msg = lua_type(sess->state, -1) == LUA_TSTRING ? lua_tostring(sess->state, -1) : NULL;
-		err = msg != NULL ? msg : "unknown Lua error";
+		return msg != NULL ? msg : "unknown Lua error";
 	}
-
-done:
-	*(atomic_int **)lua_getextraspace(sess->state) = NULL;
-	return err;
+	return NULL;
 }
 */
 import "C"
@@ -253,16 +257,30 @@ func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput,
 		return nil, err
 	}
 
-	var sess C.ag_lua_session
-	defer C.ag_lua_close(&sess)
-	defer context.AfterFunc(ctx, func() { C.ag_lua_cancel(&sess) })()
+	sess := C.ag_lua_new()
+	if sess == nil {
+		return nil, errors.New("failed to allocate Lua session")
+	}
+	defer C.ag_lua_close(sess)
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			C.ag_lua_cancel(sess)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
 
 	name := C.CString(input.Name)
 	defer C.free(unsafe.Pointer(name))
 
 	setupPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(luaSandboxScript)))
 	scriptPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(input.Script)))
-	errMsg := C.ag_lua_run(&sess, setupPtr, C.size_t(len(luaSandboxScript)), name, scriptPtr, C.size_t(len(input.Script)))
+	errMsg := C.ag_lua_run(sess, setupPtr, C.size_t(len(luaSandboxScript)), name, scriptPtr, C.size_t(len(input.Script)))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

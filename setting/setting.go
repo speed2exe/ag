@@ -194,9 +194,7 @@ func (s *Settings) flagSet(progName string, a2aServer bool) *flag.FlagSet {
 	}
 
 	var defaultInstructionPath, defaultDBPath string
-	if homeDir, err := os.UserHomeDir(); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not determine home directory: %v\n", err)
-	} else if homeDir != "" {
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
 		agDir := filepath.Join(homeDir, ".ag")
 		defaultInstructionPath = filepath.Join(agDir, "instruction.md")
 		defaultDBPath = filepath.Join(agDir, "sqlite3.db")

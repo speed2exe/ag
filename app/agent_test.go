@@ -392,14 +392,19 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 	t.Run("maybeCompactMessages backoff", func(t *testing.T) {
 		for _, tc := range []struct{ start, want int }{{4, 0}, {2, 2}} {
+			var lastEvent models.Event
 			r := newRunner(&Agent{
 				Model:                   newFakeModel(&models.OutputErr{Err: "compact failed"}),
 				MaxStepsAfterUserPrompt: 5,
 			}, &models.UserPrompt{Text: "task"})
+			r.onEvent = func(ev models.Event) { lastEvent = ev }
 			r.compactRequested = true
 			r.step = tc.start
 			if !r.maybeCompactMessages(t.Context()) || r.step != tc.want {
 				t.Fatalf("start=%d: step=%d, want %d", tc.start, r.step, tc.want)
+			}
+			if _, ok := lastEvent.(*models.Spin); !ok {
+				t.Fatalf("start=%d: lastEvent = %T, want *models.Spin", tc.start, lastEvent)
 			}
 		}
 	})

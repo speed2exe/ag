@@ -102,20 +102,16 @@ func trimANSISpace(s string, trimLeft bool) string {
 	if trimLeft {
 		start = -1
 	}
-	trailingReset, trimmed := false, false
+	trailingReset := false
 	for i := 0; i < len(s); {
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
 			end, _ := scanCSI(s, i+2)
 			seq := s[i:end]
 			if start == -1 {
 				leading.WriteString(seq)
-			} else if lastEnd != -1 {
-				if !trailingReset {
-					trailing.WriteString(seq)
-					trailingReset = seq == reset || seq == "\x1b[m"
-				} else {
-					trimmed = true
-				}
+			} else if lastEnd != -1 && !trailingReset {
+				trailing.WriteString(seq)
+				trailingReset = seq == reset || seq == "\x1b[m"
 			}
 			i = end
 			continue
@@ -128,15 +124,13 @@ func trimANSISpace(s string, trimLeft bool) string {
 			lastEnd = i + size
 			trailing.Reset()
 			trailingReset = false
-		} else if start == -1 || lastEnd != -1 {
-			trimmed = true
 		}
 		i += size
 	}
 	if lastEnd == -1 {
 		return ""
 	}
-	if !trimmed {
+	if leading.Len() == start && lastEnd+trailing.Len() == len(s) {
 		return s
 	}
 	return leading.String() + s[start:lastEnd] + trailing.String()
