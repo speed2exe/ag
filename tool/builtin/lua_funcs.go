@@ -126,7 +126,9 @@ func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
 		})
 	}
 	out.tools = tools
-	log(fmt.Sprintf("loaded %d lua functions from %s\n", len(tools), absDir))
+	if len(tools) > 0 {
+		log(fmt.Sprintf("loaded %d lua functions from %s\n", len(tools), absDir))
+	}
 	return out
 }
 

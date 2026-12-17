@@ -297,13 +297,13 @@ func TestLoadLuaFuncsErrorsAndSandbox(t *testing.T) {
 	if got := LoadLuaFuncs(t.Context(), nil, filepath.Join(dir, "dup_a.lua")); len(got.Tools()) != 0 || got.BuildInstructions() != "" {
 		t.Fatalf("file path: tools=%v, instructions=%q", got.Tools(), got.BuildInstructions())
 	}
-	// Empty dir logs 0 loaded functions and still exposes the path in instructions.
+	// Empty dir skips the loaded-count log and still exposes the path in instructions.
 	emptyDir := t.TempDir()
 	var emptyLogs []string
 	if got := LoadLuaFuncs(t.Context(), func(msg string) { emptyLogs = append(emptyLogs, msg) }, emptyDir); len(got.Tools()) != 0 || !strings.Contains(got.BuildInstructions(), emptyDir) {
 		t.Fatalf("empty dir: tools=%v, instructions=%q", got.Tools(), got.BuildInstructions())
-	} else if want := "loaded 0 lua functions from " + emptyDir + "\n"; len(emptyLogs) != 1 || emptyLogs[0] != want {
-		t.Fatalf("empty dir logs = %q, want [%q]", emptyLogs, want)
+	} else if len(emptyLogs) != 0 {
+		t.Fatalf("empty dir logs = %q, want none", emptyLogs)
 	}
 	// Unconfigured dir logs nothing and emits no instructions.
 	var unconfLogs []string
