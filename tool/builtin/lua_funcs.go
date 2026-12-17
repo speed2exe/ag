@@ -38,6 +38,15 @@ func (l *LuaFuncs) Tools() []*tool.Tool {
 	return slices.Clone(l.tools)
 }
 
+// PackagePath returns the Lua package.path entries for the configured directory,
+// or empty if no valid directory is configured.
+func (l *LuaFuncs) PackagePath() string {
+	if l == nil || l.dir == "" {
+		return ""
+	}
+	return filepath.Join(l.dir, "?.lua") + ";" + filepath.Join(l.dir, "?", "init.lua")
+}
+
 const luaFuncTemplate = `return {
   name = "my_tool", -- optional; defaults to module name, must match [a-zA-Z0-9_-]{1,64}
   description = "Short description of what the tool does.", -- optional
@@ -72,8 +81,8 @@ func (l *LuaFuncs) BuildInstructions() string {
 // validate and extract its single-tool descriptor ({name?, description?,
 // input_schema?, call}), and returns stateless *tool.Tool wrappers.
 //
-// Each tool invocation runs in a fresh sandboxed Lua VM with package.path
-// scoped to dir so modules may require shared helper files (e.g. _helpers.lua).
+// Each tool invocation runs in a fresh sandboxed Lua VM with dir prepended to
+// package.path so modules may require shared helper files (e.g. _helpers.lua).
 func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
 	dir = strings.TrimSpace(dir)
 	if dir == "" || ctx.Err() != nil {
@@ -99,7 +108,7 @@ func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
 	}
 
 	modNames := discoverLuaModules(log, absDir)
-	pkgPath := filepath.Join(absDir, "?.lua") + ";" + filepath.Join(absDir, "?", "init.lua")
+	pkgPath := out.PackagePath()
 
 	seenTools := make(map[string]string, len(modNames))
 	var tools []*tool.Tool

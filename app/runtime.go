@@ -155,7 +155,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 // tools and instructions, with isolated recursive subagent delegation.
 func (r *Runtime) NewAgent(opts AgentOptions) *Agent {
 	allTools := slices.Concat(
-		[]*tool.Tool{builtin.Bash(), builtin.Lua(), compactTool()},
+		[]*tool.Tool{builtin.Bash(), builtin.Lua(r.luaFuncs.PackagePath()), compactTool()},
 		opts.ExtraTools,
 		r.luaFuncs.Tools(),
 		r.a2aClients.Tools(),

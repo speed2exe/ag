@@ -346,3 +346,53 @@ func TestLuaWarnRoutesToStderr(t *testing.T) {
 		t.Fatalf("Stderr unexpectedly contains suppressed warning: %q", out.Stderr)
 	}
 }
+
+func TestLuaExtraPackagePathPrependsDefault(t *testing.T) {
+	dir := t.TempDir()
+	writeLuaFile(t, dir, "sum.lua", `
+		return {
+			call = function(args)
+				local total = 0
+				for _, n in ipairs(args.numbers) do total = total + n end
+				return total
+			end,
+		}
+	`)
+	writeLuaFile(t, dir, "pkg/init.lua", `return { greeting = "hi" }`)
+
+	defaultOut := mustCallLua(t, t.Context(), "default_path.lua", `return package.path`)
+	defaultPath, ok := defaultOut.Result.(string)
+	if !ok || defaultPath == "" {
+		t.Fatalf("default package.path = %#v, want non-empty string", defaultOut.Result)
+	}
+
+	emptyArgOut := mustCallTool[models.LuaInput, models.LuaOutput](t, t.Context(), Lua(""), models.LuaInput{
+		Name:   "empty_arg_path.lua",
+		Script: `return package.path`,
+	})
+	if emptyArgOut.Result != defaultPath {
+		t.Fatalf(`Lua("") package.path = %#v, want %q`, emptyArgOut.Result, defaultPath)
+	}
+
+	extraPath := filepath.Join(dir, "?.lua") + ";" + filepath.Join(dir, "?", "init.lua")
+	out := mustCallTool[models.LuaInput, models.LuaOutput](t, t.Context(), Lua("", extraPath, ""), models.LuaInput{
+		Name: "require_extra.lua",
+		Script: `
+			local sum = require("sum")
+			local pkg = require("pkg")
+			return {
+				total = sum.call({ numbers = { 1, 2, 3, 4 } }),
+				greeting = pkg.greeting,
+				path = package.path,
+			}
+		`,
+	})
+	m := mustResultMap(t, out.Result)
+	if m["total"] != float64(10) || m["greeting"] != "hi" {
+		t.Fatalf("unexpected require result: %#v", m)
+	}
+	wantPath := extraPath + ";" + defaultPath
+	if m["path"] != wantPath {
+		t.Fatalf("package.path = %#v, want %q", m["path"], wantPath)
+	}
+}

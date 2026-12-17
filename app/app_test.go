@@ -636,6 +636,7 @@ func TestRuntimeInitLuaFuncDir(t *testing.T) {
 	defer rt.Close()
 
 	var toolResult string
+	var luaToolResult string
 	var parentInstructions []string
 	step := 0
 	rt.model = stubModel(func(instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event {
@@ -664,6 +665,15 @@ func TestRuntimeInitLuaFuncDir(t *testing.T) {
 		case 3:
 			toolResult = lastToolResult(messages)
 			return []models.Event{&models.OutputText{Text: "subagent done"}}
+		case 4:
+			// Parent invokes built-in lua tool to require("add") directly via package.path.
+			return []models.Event{
+				&models.OutputFnCall{CallId: "call-lua", Name: models.LuaToolName},
+				&models.OutputFnArgs{Args: `{"name":"call_add.lua","script":"return require('add').call({a=10, b=20})"}`},
+			}
+		case 5:
+			luaToolResult = lastToolResult(messages)
+			return []models.Event{&models.OutputText{Text: "parent done"}}
 		default:
 			return []models.Event{&models.OutputText{Text: "parent done"}}
 		}
@@ -691,6 +701,9 @@ func TestRuntimeInitLuaFuncDir(t *testing.T) {
 	}
 	if toolResult != `{"result":{"sum":5}}` {
 		t.Fatalf("add tool result = %q, want %q", toolResult, `{"result":{"sum":5}}`)
+	}
+	if luaToolResult != `{"stdout":"","stderr":"","result":{"sum":30}}` {
+		t.Fatalf("lua tool require(add) result = %q, want %q", luaToolResult, `{"stdout":"","stderr":"","result":{"sum":30}}`)
 	}
 }
 

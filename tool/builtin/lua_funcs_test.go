@@ -378,3 +378,35 @@ func TestLuaFuncsBuildInstructions(t *testing.T) {
 		t.Fatalf("template tool output = %s, want %s", out, `{"result":{"echo":"hi"}}`)
 	}
 }
+
+func TestLuaFuncsPackagePath(t *testing.T) {
+	if got := (*LuaFuncs)(nil).PackagePath(); got != "" {
+		t.Fatalf("nil LuaFuncs PackagePath() = %q, want empty", got)
+	}
+	if got := LoadLuaFuncs(t.Context(), nil, "").PackagePath(); got != "" {
+		t.Fatalf("empty dir PackagePath() = %q, want empty", got)
+	}
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "not_a_dir.lua")
+	writeLuaFile(t, dir, "not_a_dir.lua", `return { call = function() return 1 end }`)
+	if got := LoadLuaFuncs(t.Context(), nil, filePath).PackagePath(); got != "" {
+		t.Fatalf("file path PackagePath() = %q, want empty", got)
+	}
+
+	writeLuaFile(t, dir, "_helper.lua", `return { triple = function(n) return n * 3 end }`)
+	lf := LoadLuaFuncs(t.Context(), nil, dir)
+	want := filepath.Join(dir, "?.lua") + ";" + filepath.Join(dir, "?", "init.lua")
+	if got := lf.PackagePath(); got != want {
+		t.Fatalf("PackagePath() = %q, want %q", got, want)
+	}
+
+	luaTool := Lua(lf.PackagePath())
+	raw, err := luaTool.Call(t.Context(), []byte(`{"name":"use_helper.lua","script":"return require('_helper').triple(7)"}`))
+	if err != nil {
+		t.Fatalf("Lua(lf.PackagePath()).Call: %v", err)
+	}
+	if string(raw) != `{"stdout":"","stderr":"","result":21}` {
+		t.Fatalf("output = %s, want %s", raw, `{"stdout":"","stderr":"","result":21}`)
+	}
+}

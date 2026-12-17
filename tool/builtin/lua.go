@@ -169,18 +169,11 @@ static const char *ag_lua_init(
 	int status = luaL_loadbufferx(sess->state, setup, setup_size, "=sandbox", "t");
 	if (status == LUA_OK) {
 		lua_pushcfunction(sess->state, ag_lua_install_hook);
-		status = lua_pcall(sess->state, 1, 0, 0);
+		lua_pushlstring(sess->state, pkg_path, pkg_path_len);
+		status = lua_pcall(sess->state, 2, 0, 0);
 	}
 	if (status != LUA_OK) {
 		return ag_lua_error_msg(sess->state);
-	}
-	if (pkg_path_len > 0) {
-		lua_getglobal(sess->state, "package");
-		if (lua_istable(sess->state, -1)) {
-			lua_pushlstring(sess->state, pkg_path, pkg_path_len);
-			lua_setfield(sess->state, -2, "path");
-		}
-		lua_pop(sess->state, 1);
 	}
 	return NULL;
 }
@@ -215,6 +208,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -223,11 +217,17 @@ import (
 )
 
 // Lua returns the built-in Lua script execution tool backed by C Lua via CGo.
-func Lua() *tool.Tool {
+// Any non-empty extraPkgPaths are prepended to Lua's default package.path.
+func Lua(extraPkgPaths ...string) *tool.Tool {
+	pkgPath := strings.Join(slices.DeleteFunc(slices.Clone(extraPkgPaths), func(s string) bool {
+		return s == ""
+	}), ";")
 	return tool.NewJSONTool(
 		models.LuaToolName,
 		`Executes Lua scripts and returns stdout, stderr, and the script's return value; multiple returned values are returned as an array.`,
-		executeLua,
+		func(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+			return executeLua(ctx, pkgPath, input)
+		},
 	)
 }
 
@@ -236,11 +236,14 @@ func Lua() *tool.Tool {
 // redirects print() to io.stdout, propagates cancellation hooks to coroutines,
 // and restricts chunk loaders to text mode.
 const luaSandboxScript = `
-local install_hook = ...
+local install_hook, pkg_path = ...
 local stdout, select, tostring, concat, error, assert, type = io.stdout, select, tostring, table.concat, error, assert, type
 debug, package.loaded.debug, os.exit, os.setlocale, os.execute, io.popen, package.loadlib = nil
 package.cpath = ''
 package.searchers[3], package.searchers[4] = nil
+if pkg_path ~= '' then
+	package.path = package.path ~= '' and (pkg_path .. ';' .. package.path) or pkg_path
+end
 
 function print(...)
 	local t = {...}
@@ -439,12 +442,12 @@ func captureLuaOutput(ctx context.Context, sess *C.ag_lua_session) (stdout, stde
 	return stdout, stderr, result, nil
 }
 
-func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
+func executeLua(ctx context.Context, pkgPath string, input *models.LuaInput) (*models.LuaOutput, error) {
 	// C.CString requires NUL-free script names.
 	if strings.IndexByte(input.Name, 0) >= 0 {
 		return nil, errors.New("Lua script name contains a NUL byte")
 	}
-	return withLuaSession(ctx, "", func(sess *C.ag_lua_session) (*models.LuaOutput, error) {
+	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*models.LuaOutput, error) {
 		if err := runLuaChunk(ctx, sess.state, input.Name, input.Script, 0, C.LUA_MULTRET, nil); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
