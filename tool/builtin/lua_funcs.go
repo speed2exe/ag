@@ -1,0 +1,195 @@
+//go:build cgo
+
+package builtin
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/speed2exe/ag/tool"
+)
+
+const luaFuncInitTimeout = 10 * time.Second
+
+type luaFuncOutput struct {
+	Stdout string `json:"stdout,omitempty"`
+	Stderr string `json:"stderr,omitempty"`
+	Result any    `json:"result,omitzero"`
+}
+
+// LuaFuncs holds Lua function tools loaded from a configured directory.
+type LuaFuncs struct {
+	dir   string
+	tools []*tool.Tool
+}
+
+// Tools returns the loaded Lua function tools.
+func (l *LuaFuncs) Tools() []*tool.Tool {
+	if l == nil {
+		return nil
+	}
+	return slices.Clone(l.tools)
+}
+
+// BuildInstructions returns a system prompt fragment informing the agent of the
+// configured Lua functions directory and module conventions.
+func (l *LuaFuncs) BuildInstructions() string {
+	if l == nil || l.dir == "" {
+		return ""
+	}
+	return fmt.Sprintf(
+		"Lua function tools are loaded at startup from %s (*.lua or <name>/init.lua; entries starting with '.' or '_' are skipped and can be required as helpers). "+
+			"Each module must return a table with a call(args) function and optional name, description, and input_schema fields.",
+		l.dir,
+	)
+}
+
+// LoadLuaFuncs discovers Lua function modules in dir (*.lua or <name>/init.lua,
+// skipping entries starting with '.' or '_'), probes each via Lua require to
+// validate and extract its single-tool descriptor ({name?, description?,
+// input_schema?, call}), and returns stateless *tool.Tool wrappers.
+//
+// Each tool invocation runs in a fresh sandboxed Lua VM with package.path
+// scoped to dir so modules may require shared helper files (e.g. _helpers.lua).
+func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || ctx.Err() != nil {
+		return &LuaFuncs{}
+	}
+	if log == nil {
+		log = func(string) {}
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		log(fmt.Sprintf("warning: failed to resolve lua func dir %s: %v\n", dir, err))
+		return &LuaFuncs{}
+	}
+	if strings.ContainsAny(absDir, ";?\x00") {
+		log(fmt.Sprintf("warning: lua func dir %s contains unsupported path characters (';', '?', or NUL)\n", dir))
+		return &LuaFuncs{}
+	}
+
+	out := &LuaFuncs{dir: absDir}
+	if info, err := os.Stat(absDir); err == nil && !info.IsDir() {
+		out.dir = ""
+	}
+
+	modNames := discoverLuaModules(log, absDir)
+	pkgPath := filepath.Join(absDir, "?.lua") + ";" + filepath.Join(absDir, "?", "init.lua")
+
+	seenTools := make(map[string]string, len(modNames))
+	var tools []*tool.Tool
+	for _, modName := range modNames {
+		if ctx.Err() != nil {
+			break
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, luaFuncInitTimeout)
+		meta, err := probeLuaModule(probeCtx, pkgPath, modName)
+		cancel()
+		if err != nil {
+			log(fmt.Sprintf("warning: failed to load lua function %s from %s: %v\n", modName, absDir, err))
+			continue
+		}
+		if !isValidToolName(meta.name) {
+			log(fmt.Sprintf("warning: skipping lua function %s from %s: invalid tool name %q (must match [a-zA-Z0-9_-]{1,64})\n", modName, absDir, meta.name))
+			continue
+		}
+		if prevMod, exists := seenTools[meta.name]; exists {
+			log(fmt.Sprintf("warning: skipping lua function %s from %s: duplicate tool name %q (already registered by %s)\n", modName, absDir, meta.name, prevMod))
+			continue
+		}
+		seenTools[meta.name] = modName
+
+		tools = append(tools, &tool.Tool{
+			Name:        meta.name,
+			Description: meta.description,
+			InputSchema: meta.inputSchema,
+			Call: func(callCtx context.Context, args []byte) ([]byte, error) {
+				out, err := executeLuaModuleFunc(callCtx, pkgPath, modName, args)
+				if err != nil {
+					return nil, err
+				}
+				bs, err := json.Marshal(out, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+				if err != nil {
+					return nil, fmt.Errorf("failed to marshal Lua tool output: %w", err)
+				}
+				return bs, nil
+			},
+		})
+	}
+	out.tools = tools
+	log(fmt.Sprintf("loaded %d lua functions from %s\n", len(tools), absDir))
+	return out
+}
+
+func discoverLuaModules(log func(string), absDir string) []string {
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		log(fmt.Sprintf("warning: failed to read lua func dir %s: %v\n", absDir, err))
+		return nil
+	}
+
+	seen := make(map[string]string)
+	var modNames []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		fullPath := filepath.Join(absDir, name)
+		info, err := os.Stat(fullPath)
+		if err != nil {
+			log(fmt.Sprintf("warning: skipping %s in %s: %v\n", name, absDir, err))
+			continue
+		}
+
+		var modName string
+		switch {
+		case info.Mode().IsRegular() && strings.HasSuffix(name, ".lua"):
+			modName = strings.TrimSuffix(name, ".lua")
+		case info.IsDir():
+			initInfo, err := os.Stat(filepath.Join(fullPath, "init.lua"))
+			if err != nil || !initInfo.Mode().IsRegular() {
+				continue
+			}
+			modName = name
+		default:
+			continue
+		}
+
+		if modName == "" || strings.ContainsAny(modName, "./\\\x00") {
+			log(fmt.Sprintf("warning: skipping %s in %s: unsupported Lua module name %q\n", name, absDir, modName))
+			continue
+		}
+		if prev, dup := seen[modName]; dup {
+			log(fmt.Sprintf("warning: duplicate Lua module %q (%s and %s in %s); %s.lua takes precedence\n", modName, prev, name, absDir, modName))
+			continue
+		}
+		seen[modName] = name
+		modNames = append(modNames, modName)
+	}
+	slices.Sort(modNames)
+	return modNames
+}
+
+func isValidToolName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}

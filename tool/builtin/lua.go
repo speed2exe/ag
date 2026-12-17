@@ -120,13 +120,22 @@ static int ag_lua_tostring(lua_State *L) {
 	return 1;
 }
 
-static const char *ag_lua_run(
+static const char *ag_lua_error_msg(lua_State *L) {
+	if (lua_type(L, -1) != LUA_TSTRING) {
+		lua_pushcfunction(L, ag_lua_tostring);
+		lua_insert(L, -2);
+		lua_pcall(L, 1, 1, 0);
+	}
+	const char *msg = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : NULL;
+	return msg != NULL ? msg : "unknown Lua error";
+}
+
+static const char *ag_lua_init(
 	ag_lua_session *sess,
 	const char *setup,
 	size_t setup_size,
-	const char *name,
-	const char *script,
-	size_t script_size
+	const char *pkg_path,
+	size_t pkg_path_len
 ) {
 	static const char *const stream_names[AG_STREAM_COUNT] = {"stdin", "stdout", "stderr"};
 
@@ -162,20 +171,35 @@ static const char *ag_lua_run(
 		lua_pushcfunction(sess->state, ag_lua_install_hook);
 		status = lua_pcall(sess->state, 1, 0, 0);
 	}
-	if (status == LUA_OK) {
-		status = luaL_loadbufferx(sess->state, script, script_size, name, "t");
-	}
-	if (status == LUA_OK) {
-		status = lua_pcall(sess->state, 0, LUA_MULTRET, 0);
-	}
 	if (status != LUA_OK) {
-		if (lua_type(sess->state, -1) != LUA_TSTRING) {
-			lua_pushcfunction(sess->state, ag_lua_tostring);
-			lua_insert(sess->state, -2);
-			lua_pcall(sess->state, 1, 1, 0);
+		return ag_lua_error_msg(sess->state);
+	}
+	if (pkg_path_len > 0) {
+		lua_getglobal(sess->state, "package");
+		if (lua_istable(sess->state, -1)) {
+			lua_pushlstring(sess->state, pkg_path, pkg_path_len);
+			lua_setfield(sess->state, -2, "path");
 		}
-		const char *msg = lua_type(sess->state, -1) == LUA_TSTRING ? lua_tostring(sess->state, -1) : NULL;
-		return msg != NULL ? msg : "unknown Lua error";
+		lua_pop(sess->state, 1);
+	}
+	return NULL;
+}
+
+static const char *ag_lua_load(
+	lua_State *L,
+	const char *name,
+	const char *script,
+	size_t script_size
+) {
+	if (luaL_loadbufferx(L, script, script_size, name, "t") != LUA_OK) {
+		return ag_lua_error_msg(L);
+	}
+	return NULL;
+}
+
+static const char *ag_lua_pcall(lua_State *L, int nargs, int nresults) {
+	if (lua_pcall(L, nargs, nresults, 0) != LUA_OK) {
+		return ag_lua_error_msg(L);
 	}
 	return NULL;
 }
@@ -183,9 +207,13 @@ static const char *ag_lua_run(
 import "C"
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"unsafe"
@@ -261,8 +289,120 @@ package.searchers[2] = function(name)
 end
 `
 
+const luaProbeModuleScript = `
+local mod_name = ...
+local require, type, error = require, type, error
+if package.loaded[mod_name] ~= nil then
+	error("module name conflicts with Lua standard library", 0)
+end
+local m = require(mod_name)
+if type(m) ~= 'table' then
+	error("module must return a table", 0)
+end
+if type(m.call) ~= 'function' then
+	error("module field 'call' must be a function", 0)
+end
+local name, desc, schema = m.name, m.description, m.input_schema
+if name ~= nil and type(name) ~= 'string' then
+	error("module field 'name' must be a string", 0)
+end
+if desc ~= nil and type(desc) ~= 'string' then
+	error("module field 'description' must be a string", 0)
+end
+if schema ~= nil and type(schema) ~= 'table' then
+	error("module field 'input_schema' must be a table", 0)
+end
+return name, desc, schema
+`
+
+const luaCallModuleScript = `
+local mod_name, args = ...
+local require, type, error = require, type, error
+local m = require(mod_name)
+if type(m) ~= 'table' then
+	error("module must return a table", 0)
+end
+local call = m.call
+if type(call) ~= 'function' then
+	error("module field 'call' must be a function", 0)
+end
+return call(args)
+`
+
+var emptyCChar C.char
+
+// cStringPtr returns a non-nil C pointer to s's bytes (or an empty NUL byte
+// when s is empty) so length-delimited C Lua APIs never receive NULL.
+func cStringPtr(s string) *C.char {
+	if len(s) == 0 {
+		return &emptyCChar
+	}
+	return (*C.char)(unsafe.Pointer(unsafe.StringData(s)))
+}
+
+func withLuaSession[T any](ctx context.Context, pkgPath string, fn func(sess *C.ag_lua_session) (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	sess := C.ag_lua_new()
+	if sess == nil {
+		return zero, errors.New("failed to allocate Lua session")
+	}
+	defer C.ag_lua_close(sess)
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			C.ag_lua_cancel(sess)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
+	errMsg := C.ag_lua_init(
+		sess,
+		cStringPtr(luaSandboxScript), C.size_t(len(luaSandboxScript)),
+		cStringPtr(pkgPath), C.size_t(len(pkgPath)),
+	)
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if errMsg != nil {
+		return zero, fmt.Errorf("failed to initialize Lua VM: %s", C.GoString(errMsg))
+	}
+	return fn(sess)
+}
+
+func runLuaChunk(ctx context.Context, state *C.lua_State, name, script string, nargs, nresults C.int, pushArgs func() error) error {
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+
+	if errMsg := C.ag_lua_load(state, cName, cStringPtr(script), C.size_t(len(script))); errMsg != nil {
+		return errors.New(C.GoString(errMsg))
+	}
+	if pushArgs != nil {
+		if err := pushArgs(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+	errMsg := C.ag_lua_pcall(state, nargs, nresults)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if errMsg != nil {
+		return errors.New(C.GoString(errMsg))
+	}
+	return nil
+}
+
 func readLuaFile(file *C.FILE) (string, error) {
-	const readErr = "failed to execute Lua script: failed to read Lua output buffers"
+	const readErr = "failed to read Lua output buffers"
 	n := int64(C.ag_lua_file_len(file))
 	if n < 0 {
 		return "", errors.New(readErr)
@@ -280,67 +420,133 @@ func readLuaFile(file *C.FILE) (string, error) {
 	return string(buf), nil
 }
 
+func captureLuaOutput(ctx context.Context, sess *C.ag_lua_session) (stdout, stderr string, result any, err error) {
+	result, err = captureLuaResult(ctx, sess.state)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", nil, ctx.Err()
+		}
+		return "", "", nil, fmt.Errorf("failed to capture Lua result: %w", err)
+	}
+	stdout, err = readLuaFile(sess.streams[C.AG_STREAM_STDOUT])
+	if err != nil {
+		return "", "", nil, err
+	}
+	stderr, err = readLuaFile(sess.streams[C.AG_STREAM_STDERR])
+	if err != nil {
+		return "", "", nil, err
+	}
+	return stdout, stderr, result, nil
+}
+
 func executeLua(ctx context.Context, input *models.LuaInput) (*models.LuaOutput, error) {
 	// C.CString requires NUL-free script names.
 	if strings.IndexByte(input.Name, 0) >= 0 {
 		return nil, errors.New("Lua script name contains a NUL byte")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	sess := C.ag_lua_new()
-	if sess == nil {
-		return nil, errors.New("failed to allocate Lua session")
-	}
-	defer C.ag_lua_close(sess)
-	if ctx.Done() != nil {
-		done := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			defer close(done)
-			C.ag_lua_cancel(sess)
-		})
-		defer func() {
-			if !stop() {
-				<-done
+	return withLuaSession(ctx, "", func(sess *C.ag_lua_session) (*models.LuaOutput, error) {
+		if err := runLuaChunk(ctx, sess.state, input.Name, input.Script, 0, C.LUA_MULTRET, nil); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-		}()
-	}
-
-	name := C.CString(input.Name)
-	defer C.free(unsafe.Pointer(name))
-
-	setupPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(luaSandboxScript)))
-	scriptPtr := (*C.char)(unsafe.Pointer(unsafe.StringData(input.Script)))
-	errMsg := C.ag_lua_run(sess, setupPtr, C.size_t(len(luaSandboxScript)), name, scriptPtr, C.size_t(len(input.Script)))
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if errMsg != nil {
-		return nil, fmt.Errorf("failed to execute Lua script: %s", C.GoString(errMsg))
-	}
-
-	result, err := captureLuaResult(ctx, sess.state)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("failed to execute Lua script: %w", err)
 		}
-		return nil, fmt.Errorf("failed to capture Lua result: %w", err)
-	}
-	stdout, err := readLuaFile(sess.streams[C.AG_STREAM_STDOUT])
-	if err != nil {
-		return nil, err
-	}
-	stderr, err := readLuaFile(sess.streams[C.AG_STREAM_STDERR])
-	if err != nil {
-		return nil, err
-	}
+		stdout, stderr, result, err := captureLuaOutput(ctx, sess)
+		if err != nil {
+			return nil, err
+		}
+		return &models.LuaOutput{
+			Stdout: stdout,
+			Stderr: stderr,
+			Result: result,
+		}, nil
+	})
+}
 
-	return &models.LuaOutput{
-		Stdout: stdout,
-		Stderr: stderr,
-		Result: result,
-	}, nil
+type luaModuleMeta struct {
+	name        string
+	description string
+	inputSchema []byte
+}
+
+func probeLuaModule(ctx context.Context, pkgPath, modName string) (*luaModuleMeta, error) {
+	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*luaModuleMeta, error) {
+		if err := runLuaChunk(ctx, sess.state, "=probe", luaProbeModuleScript, 1, 3, func() error {
+			C.lua_pushlstring(sess.state, cStringPtr(modName), C.size_t(len(modName)))
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+
+		d := luaDecoder{
+			ctx:   ctx,
+			state: sess.state,
+			nodes: luaMaxResultNodes,
+			bytes: luaMaxResultBytes,
+		}
+		meta := &luaModuleMeta{
+			name:        modName,
+			inputSchema: []byte(`{"type":"object"}`),
+		}
+		if C.lua_type(sess.state, 1) == C.LUA_TSTRING {
+			name, err := d.readString(1)
+			if err != nil {
+				return nil, fmt.Errorf("invalid 'name': %w", err)
+			}
+			meta.name = name
+		}
+		if C.lua_type(sess.state, 2) == C.LUA_TSTRING {
+			desc, err := d.readString(2)
+			if err != nil {
+				return nil, fmt.Errorf("invalid 'description': %w", err)
+			}
+			meta.description = desc
+		}
+		if C.lua_type(sess.state, 3) == C.LUA_TTABLE {
+			rawSchema, err := d.readTable(3, 0)
+			if err != nil {
+				return nil, fmt.Errorf("invalid 'input_schema': %w", err)
+			}
+			schemaObj, ok := rawSchema.(map[string]any)
+			if !ok {
+				return nil, errors.New("module field 'input_schema' must be a JSON Schema object")
+			}
+			if typ, exists := schemaObj["type"]; !exists {
+				schemaObj["type"] = "object"
+			} else if typ != "object" {
+				return nil, fmt.Errorf("module field 'input_schema.type' must be \"object\", got %v", typ)
+			}
+			bs, err := json.Marshal(schemaObj, json.Deterministic(true))
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal 'input_schema': %w", err)
+			}
+			meta.inputSchema = bs
+		}
+		return meta, nil
+	})
+}
+
+func executeLuaModuleFunc(ctx context.Context, pkgPath, modName string, args []byte) (*luaFuncOutput, error) {
+	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*luaFuncOutput, error) {
+		if err := runLuaChunk(ctx, sess.state, "=call", luaCallModuleScript, 2, C.LUA_MULTRET, func() error {
+			C.lua_pushlstring(sess.state, cStringPtr(modName), C.size_t(len(modName)))
+			return pushLuaJSONObject(ctx, sess.state, args)
+		}); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("failed to execute Lua function %s: %w", modName, err)
+		}
+		stdout, stderr, result, err := captureLuaOutput(ctx, sess)
+		if err != nil {
+			return nil, err
+		}
+		return &luaFuncOutput{
+			Stdout: stdout,
+			Stderr: stderr,
+			Result: result,
+		}, nil
+	})
 }
 
 const (
@@ -353,6 +559,133 @@ const (
 	// an entire return value (preventing shared-string amplification OOM).
 	luaMaxResultBytes = 16 * 1024 * 1024
 )
+
+type luaEncoder struct {
+	ctx   context.Context
+	state *C.lua_State
+	dec   *jsontext.Decoder
+	nodes int
+	bytes int
+}
+
+func pushLuaJSONObject(ctx context.Context, state *C.lua_State, raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		C.lua_createtable(state, 0, 0)
+		return nil
+	}
+	enc := luaEncoder{
+		ctx:   ctx,
+		state: state,
+		dec:   jsontext.NewDecoder(bytes.NewReader(trimmed)),
+		nodes: luaMaxResultNodes,
+		bytes: luaMaxResultBytes,
+	}
+	if enc.dec.PeekKind() != '{' {
+		if _, err := enc.dec.ReadToken(); err != nil {
+			return err
+		}
+		return errors.New("tool input must be a JSON object")
+	}
+	if err := enc.pushValue(0); err != nil {
+		return err
+	}
+	if _, err := enc.dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("unexpected trailing JSON token")
+		}
+		return err
+	}
+	return nil
+}
+
+func (e *luaEncoder) pushString(s string) error {
+	if len(s) > e.bytes {
+		return errors.New("Lua input exceeds maximum size")
+	}
+	e.bytes -= len(s)
+	C.lua_pushlstring(e.state, cStringPtr(s), C.size_t(len(s)))
+	return nil
+}
+
+func (e *luaEncoder) pushValue(depth int) error {
+	if (luaMaxResultNodes-e.nodes)&0xff == 0 {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if e.nodes <= 0 {
+		return errors.New("Lua input exceeds maximum size")
+	}
+	e.nodes--
+	if depth > luaMaxTableDepth {
+		return errors.New("Lua input exceeds maximum nesting depth")
+	}
+
+	tok, err := e.dec.ReadToken()
+	if err != nil {
+		return err
+	}
+	switch tok.Kind() {
+	case 'n':
+		C.lua_pushnil(e.state)
+		return nil
+	case 't':
+		C.lua_pushboolean(e.state, 1)
+		return nil
+	case 'f':
+		C.lua_pushboolean(e.state, 0)
+		return nil
+	case '"':
+		return e.pushString(tok.String())
+	case '0':
+		if n, err := tok.Int(); err == nil {
+			C.lua_pushinteger(e.state, C.lua_Integer(n))
+			return nil
+		}
+		f, err := tok.Float()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return errors.New("Lua input contains non-finite number")
+		}
+		C.lua_pushnumber(e.state, C.lua_Number(f))
+		return nil
+	case '{':
+		if C.lua_checkstack(e.state, 4) == 0 {
+			return errors.New("Lua stack overflow")
+		}
+		C.lua_createtable(e.state, 0, 0)
+		for e.dec.PeekKind() != '}' {
+			keyTok, err := e.dec.ReadToken()
+			if err != nil {
+				return err
+			}
+			if err := e.pushString(keyTok.String()); err != nil {
+				return err
+			}
+			if err := e.pushValue(depth + 1); err != nil {
+				return err
+			}
+			C.lua_rawset(e.state, -3)
+		}
+		_, err := e.dec.ReadToken()
+		return err
+	case '[':
+		if C.lua_checkstack(e.state, 3) == 0 {
+			return errors.New("Lua stack overflow")
+		}
+		C.lua_createtable(e.state, 0, 0)
+		for idx := C.lua_Integer(1); e.dec.PeekKind() != ']'; idx++ {
+			if err := e.pushValue(depth + 1); err != nil {
+				return err
+			}
+			C.lua_rawseti(e.state, -2, idx)
+		}
+		_, err := e.dec.ReadToken()
+		return err
+	default:
+		return fmt.Errorf("unexpected JSON token %v", tok.Kind())
+	}
+}
 
 type luaDecoder struct {
 	ctx   context.Context

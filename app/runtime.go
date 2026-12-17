@@ -59,6 +59,7 @@ type Runtime struct {
 	model        llm.Model
 	a2aClients   *a2a.Clients
 	mcpClients   *mcp.Clients
+	luaFuncs     *builtin.LuaFuncs
 	instructions []string
 	logFn        func(string)
 	logFile      *os.File
@@ -124,6 +125,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	initWg.Go(func() { rt.Skills = skill.New(rt.logFn, settings.SkillPaths, settings.PreloadSkillPaths) })
 	initWg.Go(func() { rt.a2aClients = a2a.New(ctx, rt.logFn, settings.A2aUrls) })
 	initWg.Go(func() { rt.mcpClients = mcp.New(ctx, rt.logFn, settings.McpConfPaths) })
+	initWg.Go(func() { rt.luaFuncs = builtin.LoadLuaFuncs(ctx, rt.logFn, settings.LuaFuncDir) })
 	if settings.ContextTtl > 0 {
 		initWg.Go(func() {
 			removed, err := rt.Store.RemoveOldContexts(settings.ContextTtl)
@@ -143,7 +145,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	rt.instructions = slices.DeleteFunc(slices.Concat(
 		[]string{rt.loadInstructionFile(settings.InstructionPath), rt.loadAgentsMD()},
 		rt.Skills.BuildInstructions(),
-		[]string{rt.a2aClients.BuildInstructions()},
+		[]string{rt.a2aClients.BuildInstructions(), rt.luaFuncs.BuildInstructions()},
 	), func(s string) bool { return s == "" })
 
 	return rt, nil
@@ -155,6 +157,7 @@ func (r *Runtime) NewAgent(opts AgentOptions) *Agent {
 	allTools := slices.Concat(
 		[]*tool.Tool{builtin.Bash(), builtin.Lua(), compactTool()},
 		opts.ExtraTools,
+		r.luaFuncs.Tools(),
 		r.a2aClients.Tools(),
 		r.mcpClients.Tools(),
 	)

@@ -114,6 +114,7 @@ type Settings struct {
 	PreloadSkillPaths           []string
 	McpConfPaths                []string
 	A2aUrls                     []string
+	LuaFuncDir                  string
 	InstructionPath             string
 	DBPath                      string
 	ContextTtl                  time.Duration
@@ -241,6 +242,8 @@ func (s *Settings) registerCommonFlags(fs *flag.FlagSet) {
 		"comma-separated list of paths to MCP config files. See: https://gofastmcp.com/integrations/mcp-json-configuration")
 	fs.Var((*csvValue)(&s.A2aUrls), "a2a-urls",
 		"comma-separated list of a2a urls. See: https://a2a-protocol.org/latest/")
+	fs.StringVar(&s.LuaFuncDir, "lua-func-dir", "",
+		"Path to a directory of Lua function modules (*.lua or <name>/init.lua) loaded via require during initialization and exposed as LLM tools.")
 	fs.IntVar(&s.MaxMessagesBeforeUserPrompt, "max-messages-before-user-prompt", 64,
 		"Maximum number of messages to keep before the last user prompt, older messages will be summarized and replaced with a summary message")
 	fs.IntVar(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt", 32,

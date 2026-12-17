@@ -120,3 +120,24 @@ func TestParseConfigErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestParseConfigLuaFuncDir(t *testing.T) {
+	s := mustParse(t, false, []string{"--llm-provider=openai"}, nil)
+	if s.LuaFuncDir != "" {
+		t.Fatalf("default LuaFuncDir = %q, want empty", s.LuaFuncDir)
+	}
+
+	sEnv := mustParse(t, false, []string{"--llm-provider=openai"}, map[string]string{
+		"AG_LUA_FUNC_DIR": "/env/lua-funcs",
+	})
+	if sEnv.LuaFuncDir != "/env/lua-funcs" {
+		t.Fatalf("env LuaFuncDir = %q, want /env/lua-funcs", sEnv.LuaFuncDir)
+	}
+
+	sCLI := mustParse(t, true, []string{"--llm-provider=openai", "--lua-func-dir=/cli/lua-funcs"}, map[string]string{
+		"AG_LUA_FUNC_DIR": "/env/lua-funcs",
+	})
+	if sCLI.LuaFuncDir != "/cli/lua-funcs" {
+		t.Fatalf("CLI override LuaFuncDir = %q, want /cli/lua-funcs", sCLI.LuaFuncDir)
+	}
+}
