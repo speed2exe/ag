@@ -38,16 +38,32 @@ func (l *LuaFuncs) Tools() []*tool.Tool {
 	return slices.Clone(l.tools)
 }
 
+const luaFuncTemplate = `return {
+  name = "my_tool", -- optional; defaults to module name, must match [a-zA-Z0-9_-]{1,64}
+  description = "Short description of what the tool does.", -- optional
+  input_schema = { -- optional JSON Schema object (type defaults to "object")
+    type = "object",
+    properties = {
+      text = { type = "string", description = "Input text" },
+    },
+    required = { "text" },
+  },
+  call = function(args)
+    return { echo = args.text }
+  end,
+}`
+
 // BuildInstructions returns a system prompt fragment informing the agent of the
-// configured Lua functions directory and module conventions.
+// configured Lua functions directory and how to create callable Lua function tools.
 func (l *LuaFuncs) BuildInstructions() string {
 	if l == nil || l.dir == "" {
 		return ""
 	}
 	return fmt.Sprintf(
-		"Lua function tools are loaded at startup from %s (*.lua or <name>/init.lua; entries starting with '.' or '_' are skipped and can be required as helpers). "+
-			"Each module must return a table with a call(args) function and optional name, description, and input_schema fields.",
-		l.dir,
+		"Lua function tools are loaded at startup from %s (*.lua or <name>/init.lua; entries starting with '.' or '_' are skipped and can be required as helpers via package.path). Changes take effect after restart.\n"+
+			"Each call runs in a fresh sandboxed Lua VM (no debug/os.execute/io.popen/C loaders); args is decoded from the JSON input object, returned value(s) become JSON \"result\", and print/warn go to \"stdout\"/\"stderr\".\n"+
+			"To create a callable Lua function tool, save a module returning a table like:\n```lua\n%s\n```",
+		l.dir, luaFuncTemplate,
 	)
 }
 

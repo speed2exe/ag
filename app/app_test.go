@@ -685,11 +685,34 @@ func TestRuntimeInitLuaFuncDir(t *testing.T) {
 
 	agent.Run(t.Context(), "", "compute", nil)
 	if !slices.ContainsFunc(parentInstructions, func(inst string) bool {
-		return strings.Contains(inst, funcDir)
+		return strings.Contains(inst, funcDir) && strings.Contains(inst, "input_schema") && strings.Contains(inst, "call = function(args)")
 	}) {
-		t.Fatalf("parent instructions %q do not mention Lua func dir %q", parentInstructions, funcDir)
+		t.Fatalf("parent instructions %q do not include Lua func dir %q and template", parentInstructions, funcDir)
 	}
 	if toolResult != `{"result":{"sum":5}}` {
 		t.Fatalf("add tool result = %q, want %q", toolResult, `{"result":{"sum":5}}`)
+	}
+}
+
+func TestRuntimeInitWithoutLuaFuncDirOmitsLuaInstructions(t *testing.T) {
+	rt, err := Init(t.Context(), &setting.Settings{
+		DBPath:                  ":memory:",
+		MaxStepsAfterUserPrompt: 5,
+		LLM: setting.LLMSettings{
+			Provider:     setting.LLMProviderOpenAI,
+			OpenAIAPIKey: "test-key",
+			OpenAIModel:  "gpt-4o",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer rt.Close()
+
+	agent := rt.NewAgent(AgentOptions{})
+	if slices.ContainsFunc(agent.Instructions, func(inst string) bool {
+		return strings.Contains(inst, "Lua function tools")
+	}) {
+		t.Fatalf("unexpected Lua function instructions when LuaFuncDir is empty: %q", agent.Instructions)
 	}
 }

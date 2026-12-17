@@ -349,3 +349,32 @@ func TestLoadLuaFuncsCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestLuaFuncsBuildInstructions(t *testing.T) {
+	if got := (*LuaFuncs)(nil).BuildInstructions(); got != "" {
+		t.Fatalf("nil LuaFuncs BuildInstructions() = %q, want empty", got)
+	}
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		if got := LoadLuaFuncs(t.Context(), nil, blank).BuildInstructions(); got != "" {
+			t.Fatalf("LoadLuaFuncs(%q).BuildInstructions() = %q, want empty", blank, got)
+		}
+	}
+
+	dir := t.TempDir()
+	writeLuaFile(t, dir, "my_tool.lua", luaFuncTemplate)
+
+	lf := LoadLuaFuncs(t.Context(), nil, dir)
+	inst := lf.BuildInstructions()
+	if !strings.Contains(inst, dir) || !strings.Contains(inst, luaFuncTemplate) {
+		t.Fatalf("BuildInstructions() = %q, want dir %q and template", inst, dir)
+	}
+
+	tl := findTool(t, lf.Tools(), "my_tool")
+	out, err := tl.Call(t.Context(), []byte(`{"text":"hi"}`))
+	if err != nil {
+		t.Fatalf("template tool Call: %v", err)
+	}
+	if string(out) != `{"result":{"echo":"hi"}}` {
+		t.Fatalf("template tool output = %s, want %s", out, `{"result":{"echo":"hi"}}`)
+	}
+}
