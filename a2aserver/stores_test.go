@@ -50,7 +50,7 @@ func TestKeyedLockCancelAndEviction(t *testing.T) {
 
 func TestTaskStoreAuthenticatorAndPagination(t *testing.T) {
 	ts := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
-		Authenticator: authConfig{bearerToken: "tok"}.taskStoreAuthenticator(),
+		Authenticator: newAuthConfig("tok", "", "").taskStoreAuthenticator(),
 	})
 
 	unauthCtx := t.Context()
@@ -295,5 +295,17 @@ func TestNewWithNilStoreDoesNotSetTypedNilSessionStore(t *testing.T) {
 	t.Cleanup(srv.Close)
 	if srv.executor.sessions != nil {
 		t.Fatalf("expected nil sessionStore interface when rt.Store is nil, got %T", srv.executor.sessions)
+	}
+}
+
+func TestStartRunRejectsDuplicateActiveTaskID(t *testing.T) {
+	exec := newAgentExecutor(nil, nil, []string{"text/plain"})
+	_, cleanup, ok := exec.startRun(t.Context(), "dup-task")
+	if !ok {
+		t.Fatal("first startRun failed")
+	}
+	defer cleanup()
+	if _, _, ok := exec.startRun(t.Context(), "dup-task"); ok {
+		t.Fatal("expected duplicate active taskID to be rejected")
 	}
 }

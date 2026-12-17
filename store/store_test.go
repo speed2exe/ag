@@ -280,3 +280,28 @@ func TestSaveAndLoadContextInvalidUTF8(t *testing.T) {
 		t.Fatalf("got %d messages, want 1", len(msgs))
 	}
 }
+
+func TestRemoveOldContextsPrunesOrphanedSessions(t *testing.T) {
+	s := openTempStore(t)
+	mustSaveContext(t, s, "old-ctx", &models.UserPrompt{Text: "old"})
+	mustSaveContext(t, s, "new-ctx", &models.UserPrompt{Text: "new"})
+	if err := s.SaveSession("sess-old", "old-ctx"); err != nil {
+		t.Fatalf("SaveSession old: %v", err)
+	}
+	if err := s.SaveSession("sess-new", "new-ctx"); err != nil {
+		t.Fatalf("SaveSession new: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE contexts SET created_at = ? WHERE id = ?`, time.Now().Add(-48*time.Hour).Unix(), "old-ctx"); err != nil {
+		t.Fatalf("backdate context: %v", err)
+	}
+	removed, err := s.RemoveOldContexts(24 * time.Hour)
+	if err != nil || removed != 1 {
+		t.Fatalf("RemoveOldContexts = (%d, %v), want (1, nil)", removed, err)
+	}
+	if got, err := s.GetSession("sess-old"); err != nil || got != "" {
+		t.Fatalf("GetSession(sess-old) = (%q, %v), want empty", got, err)
+	}
+	if got, err := s.GetSession("sess-new"); err != nil || got != "new-ctx" {
+		t.Fatalf("GetSession(sess-new) = (%q, %v), want new-ctx", got, err)
+	}
+}

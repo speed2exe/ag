@@ -189,7 +189,7 @@ func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorCont
 func (e *agentExecutor) startRun(ctx context.Context, taskID a2a.TaskID) (context.Context, func(), bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.shuttingDown {
+	if e.shuttingDown || e.active[taskID] != nil {
 		return nil, nil, false
 	}
 	runCtx, cancel := context.WithCancelCause(ctx)
@@ -236,39 +236,53 @@ func scopedContextKey(ctx context.Context, contextID string) string {
 	return contextID
 }
 
-// keyedLock provides per-key context-aware mutual exclusion so operations on
-// the same key are serialized without blocking unrelated keys.
+type keyedLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+// keyedLock provides FIFO per-key context-aware mutual exclusion so operations
+// on the same key are serialized without blocking unrelated keys or waking all
+// waiters on release.
 type keyedLock struct {
 	mu      sync.Mutex
-	entries map[string]chan struct{}
+	entries map[string]*keyedLockEntry
 }
 
 func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	k.mu.Lock()
+	if k.entries == nil {
+		k.entries = make(map[string]*keyedLockEntry)
+	}
+	entry := k.entries[key]
+	if entry == nil {
+		entry = &keyedLockEntry{ch: make(chan struct{}, 1)}
+		entry.ch <- struct{}{}
+		k.entries[key] = entry
+	}
+	entry.refs++
+	k.mu.Unlock()
+
+	releaseRef := func() {
 		k.mu.Lock()
-		wait := k.entries[key]
-		if wait == nil {
-			if k.entries == nil {
-				k.entries = make(map[string]chan struct{})
-			}
-			ch := make(chan struct{})
-			k.entries[key] = ch
-			k.mu.Unlock()
-			return sync.OnceFunc(func() {
-				k.mu.Lock()
-				delete(k.entries, key)
-				k.mu.Unlock()
-				close(ch)
-			}), nil
+		entry.refs--
+		if entry.refs == 0 && k.entries[key] == entry {
+			delete(k.entries, key)
 		}
 		k.mu.Unlock()
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	}
+
+	select {
+	case <-entry.ch:
+		return sync.OnceFunc(func() {
+			entry.ch <- struct{}{}
+			releaseRef()
+		}), nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
 	}
 }

@@ -160,6 +160,15 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 			return fmt.Errorf("failed to insert context %q: %w", contextId, err)
 		}
 
+		if len(messages) == 0 {
+			return nil
+		}
+		stmt, err := tx.Prepare(`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return fmt.Errorf("failed to prepare message insert for context %q: %w", contextId, err)
+		}
+		defer func() { _ = stmt.Close() }()
+
 		for i, msg := range messages {
 			kind, err := messageKind(msg)
 			if err != nil {
@@ -169,10 +178,7 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 			if err != nil {
 				return fmt.Errorf("failed to encode json: %w", err)
 			}
-			if _, err := tx.Exec(
-				`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES (?, ?, ?, ?)`,
-				contextId, i, kind, string(data),
-			); err != nil {
+			if _, err := stmt.Exec(contextId, i, kind, string(data)); err != nil {
 				return fmt.Errorf("failed to insert message %d for context %q: %w", i, contextId, err)
 			}
 		}
@@ -237,15 +243,27 @@ func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 	if ttl <= 0 {
 		return 0, nil
 	}
-	res, err := s.db.Exec(`DELETE FROM contexts WHERE created_at < ?`, time.Now().Add(-ttl).UnixNano())
-	if err != nil {
-		return 0, fmt.Errorf("failed to remove old contexts: %w", err)
-	}
-	removed, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to check removed contexts count: %w", err)
-	}
-	return removed, nil
+	cutoff := time.Now().Add(-ttl).UnixNano()
+	var removed int64
+	err := s.withTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(
+			`DELETE FROM sessions WHERE context_id IN (SELECT id FROM contexts WHERE created_at < ?)`,
+			cutoff,
+		); err != nil {
+			return fmt.Errorf("failed to remove expired sessions: %w", err)
+		}
+		res, err := tx.Exec(`DELETE FROM contexts WHERE created_at < ?`, cutoff)
+		if err != nil {
+			return fmt.Errorf("failed to remove old contexts: %w", err)
+		}
+		var errAff error
+		removed, errAff = res.RowsAffected()
+		if errAff != nil {
+			return fmt.Errorf("failed to check removed contexts count: %w", errAff)
+		}
+		return nil
+	})
+	return removed, err
 }
 
 // GetSession returns the stored context ID for key, or "" if no session exists.

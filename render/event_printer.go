@@ -48,6 +48,7 @@ type EventPrinter struct {
 	rewriteOverflow bool
 	toolCallName    string
 
+	hasObserver bool
 	totalTokens models.TokenUsage
 	spinStop    chan struct{}
 	spinWG      sync.WaitGroup
@@ -62,6 +63,9 @@ func NewEventPrinter(p *Printer) *EventPrinter {
 // coordinates indented terminal rendering for nested subagent runs sharing this
 // EventPrinter's Printer.
 func (ep *EventPrinter) SubagentObserver() func() (func(models.Event), func(string)) {
+	ep.mu.Lock()
+	ep.hasObserver = true
+	ep.mu.Unlock()
 	var mu sync.Mutex
 	active := ep
 	return func() (func(models.Event), func(string)) {
@@ -70,6 +74,7 @@ func (ep *EventPrinter) SubagentObserver() func() (func(models.Event), func(stri
 		prev.FinishCurrentOutput()
 		ep.printer.indent()
 		child := NewEventPrinter(ep.printer)
+		child.hasObserver = true
 		active = child
 		mu.Unlock()
 
@@ -278,6 +283,10 @@ func (ep *EventPrinter) rewriteTTY(spec rewriteSpec) bool {
 	}
 	lines := countTextLines(spec.rawText, termWidth, leftOffset, leftOffset+spec.rawPrefixCols)
 	clear := strings.Repeat(clearLine+up1Line, lines) + clearLine + "\r"
+	if rendered == "" {
+		ep.printer.Print(clear)
+		return true
+	}
 	ep.printer.Print(clear, spec.prefix, rendered, reset, "\n")
 	return true
 }
@@ -371,9 +380,14 @@ func (ep *EventPrinter) handleToolCallResult(toolCall *models.ToolCall) {
 		}
 	case models.AgentToolName:
 		if out, err := unmarshalJSON[models.AgentOutput](toolCall.Result); err == nil {
-			// Subagent output was already streamed interactively via SubagentObserver;
-			// only roll its token usage into the parent total.
 			ep.totalTokens.Add(out.Tokens)
+			if !ep.hasObserver {
+				if out.Error != "" {
+					printResult(sanitizeTerminal(out.Error))
+				} else if out.LastResponseText != "" {
+					printResult(sanitizeTerminal(out.LastResponseText))
+				}
+			}
 			return
 		}
 	}

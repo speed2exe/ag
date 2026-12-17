@@ -42,6 +42,9 @@ func (c *openaiClient) GenerateStream(
 	messages []models.Message,
 	emit func(models.Event),
 ) {
+	if ctx.Err() != nil || emit == nil {
+		return
+	}
 	inputItems := toResponsesInput(messages)
 	runStream(ctx, emit, func(send eventSender) error {
 		if len(inputItems) == 0 {

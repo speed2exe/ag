@@ -126,6 +126,9 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 			lastErr = e
 		}
 	})
+	if parent := turnFromContext(ctx); parent != nil {
+		parent.allowContext(persistedCtxID)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -192,10 +192,11 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 			}
 			switch ev := e.(type) {
 			case *models.OutputText:
-				r.onEvent(&models.Summary{Text: ev.Text})
-				sb.WriteString(ev.Text)
+				if r.emit(ctx, &models.Summary{Text: ev.Text}) {
+					sb.WriteString(ev.Text)
+				}
 			case *models.TokenUsage, *models.OutputReasoning:
-				r.onEvent(ev)
+				r.emit(ctx, ev)
 			case *models.OutputErr:
 				sumErr = fmt.Errorf("error from summarization: %s", ev.Err)
 			}

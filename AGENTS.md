@@ -75,11 +75,11 @@ go build ./... && go vet ./... && go test -race ./...
 - `tool/` — `Tool` definition and `NewJSONTool` (`tool.go`), and
   implementations:
   - `tool/builtin/` — standalone local execution tools: `bash` (`bash.go`) and
-    `lua` (inline CGo bridge, runner, and value decoder in `lua.go`)
+    `lua` (CGo VM bridge in `lua.go`, JSON/Lua codec in `lua_codec.go`, and custom function loader in `lua_funcs.go`)
   - `tool/mcp/` — MCP server config loader, transport/session client, and tool
     adapters (`client.go`) for `stdio`, `http`, `sse`
   - `tool/a2a/` — A2A client discovery, v0.3/v1.0 agent card parsing
-    (`parseAgentCard`, `legacyAgentCardPath`), HTTP/gRPC transports & SSRF
+    (`ParseAgentCard`, `LegacyAgentCardPath`), HTTP/gRPC transports & SSRF
     filtering (`client.go`), and `a2a_`-prefixed tools + message/part conversion
     (`tools.go`)
 - `skill/` — `SKILL.md` YAML frontmatter/preload loader and instruction builder

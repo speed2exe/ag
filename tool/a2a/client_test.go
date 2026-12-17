@@ -267,7 +267,7 @@ func TestParseAgentCard(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			card, err := parseAgentCard([]byte(tc.body))
+			card, err := ParseAgentCard([]byte(tc.body))
 			if err != nil {
 				t.Fatalf("ParseAgentCard failed: %v", err)
 			}
@@ -321,7 +321,7 @@ func TestResolveCardFallbackOnlyOn404Or405(t *testing.T) {
 			legacyHits := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case legacyAgentCardPath:
+				case LegacyAgentCardPath:
 					legacyHits++
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"name":"legacy","url":"http://127.0.0.1/rpc"}`))
@@ -331,7 +331,7 @@ func TestResolveCardFallbackOnlyOn404Or405(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			resolver := &agentcard.Resolver{Client: srv.Client(), CardParser: parseAgentCard}
+			resolver := &agentcard.Resolver{Client: srv.Client(), CardParser: ParseAgentCard}
 			card, err := resolveCard(t.Context(), resolver, srv.URL)
 			if tc.wantFallback {
 				if err != nil || card == nil || card.Name != "legacy" || legacyHits != 1 {

@@ -130,22 +130,15 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 	if ctx.Err() != nil {
 		return ""
 	}
-	var (
-		loadedCtxID   string
-		priorMessages []models.Message
-	)
+	runner := newTurnRunner(a, onEvent)
 	if a.Store != nil && ctxId != "" {
 		if messages, err := a.Store.LoadContext(ctxId); err != nil {
-			msg := fmt.Sprintf("failed to get context for id %s: %v", ctxId, err)
-			slog.Warn(msg)
-			if onEvent != nil && ctx.Err() == nil {
-				onEvent(&models.Log{Text: msg, Warn: true})
-			}
+			runner.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
 		} else {
-			loadedCtxID, priorMessages = ctxId, messages
+			runner.initHistory(ctxId, messages)
 		}
 	}
-	return a.runWithHistory(ctx, loadedCtxID, priorMessages, prompt, onEvent)
+	return runner.run(ctx, prompt)
 }
 
 func (a *Agent) runWithHistory(ctx context.Context, ctxId string, priorMessages []models.Message, prompt string, onEvent func(models.Event)) string {
@@ -174,13 +167,10 @@ func (r *turnRunner) run(ctx context.Context, prompt string) string {
 	if err := r.agent.Store.SaveContext(newCtxId, r.messages); err != nil {
 		msg := fmt.Sprintf("failed to save context for id %s: %v", newCtxId, err)
 		slog.Error(msg)
-		r.onEvent(&models.Log{Text: msg, Warn: true})
+		r.emit(ctx, &models.Log{Text: msg, Warn: true})
 		return ""
 	}
 	slog.Info("saved context", "id", newCtxId)
-	if parent := turnFromContext(ctx); parent != nil {
-		parent.allowContext(newCtxId)
-	}
 	return newCtxId
 }
 

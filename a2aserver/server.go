@@ -27,6 +27,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
 	"github.com/speed2exe/ag/tool"
+	a2aclient "github.com/speed2exe/ag/tool/a2a"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,7 +36,6 @@ import (
 const (
 	pathJSONRPC           = "/jsonrpc"
 	pathV0JSONRPC         = "/v0/jsonrpc"
-	legacyAgentCardPath   = "/.well-known/agent.json"
 	httpReadHeaderTimeout = 30 * time.Second
 	httpIdleTimeout       = 120 * time.Second
 	shutdownTimeout       = 10 * time.Second
@@ -61,11 +61,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	}
 	cfg := rt.Settings.A2AServer
 
-	authCfg := authConfig{
-		bearerToken:  strings.TrimSpace(cfg.BearerToken),
-		apiKey:       strings.TrimSpace(cfg.APIKey),
-		apiKeyHeader: cmp.Or(strings.TrimSpace(cfg.APIKeyHeader), defaultAPIKeyHeader),
-	}
+	authCfg := newAuthConfig(cfg.BearerToken, cfg.APIKey, cfg.APIKeyHeader)
 
 	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
 		Authenticator: authCfg.taskStoreAuthenticator(),
@@ -186,7 +182,7 @@ func buildHTTPMux(
 	var cardHandler http.Handler
 	if compatV0 {
 		cardHandler = a2asrv.NewAgentCardHandler(a2av0.NewStaticAgentCardProducer(publicCard))
-		mux.Handle(legacyAgentCardPath, cardHandler)
+		mux.Handle(a2aclient.LegacyAgentCardPath, cardHandler)
 		mux.Handle(pathV0JSONRPC, a2av0.NewJSONRPCHandler(reqHandler, transportOpts...))
 		// a2av0.NewRESTHandler mounts its routes under /v1/* directly.
 		mux.Handle(a2av0.RESTPathPrefix+"/", a2av0.NewRESTHandler(reqHandler, transportOpts...))
@@ -302,7 +298,7 @@ func formatStartupSummary(name string, httpAddr net.Addr, grpcTarget, httpBaseUR
 	if compatV0 {
 		fmt.Fprintf(&b,
 			"  v0.3 Card:  %s%s\n  v0.3 RPC:   %s%s\n  v0.3 REST:  %s%s/...\n",
-			httpBaseURL, legacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
+			httpBaseURL, a2aclient.LegacyAgentCardPath, httpBaseURL, pathV0JSONRPC, httpBaseURL, a2av0.RESTPathPrefix,
 		)
 	}
 	if grpcTarget != "" {

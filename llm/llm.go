@@ -143,6 +143,10 @@ func mapTools[Out any](tools []*tool.Tool, build func(t *tool.Tool, schema map[s
 		if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
 		}
+		delete(schema, "$schema")
+		if typ, _ := schema["type"].(string); typ == "" {
+			schema["type"] = "object"
+		}
 		res[i] = build(t, schema)
 	}
 	return res, nil

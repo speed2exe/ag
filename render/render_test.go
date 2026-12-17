@@ -301,3 +301,18 @@ func TestRewriteFnArgsPreservesLuaIndentAndStderrTrim(t *testing.T) {
 		}
 	})
 }
+
+func TestEventPrinterUnwiredAgentOutputFallback(t *testing.T) {
+	var buf bytes.Buffer
+	ep := NewEventPrinter(NewPrinter(&buf))
+	ep.Print(&models.ToolCalls{Items: []*models.ToolCall{
+		{CallId: "1", Name: models.AgentToolName, Result: `{"last_response_text":"subagent answer","total_input_tokens":10}`},
+		{CallId: "2", Name: models.AgentToolName, Result: `{"error":"subagent boom"}`},
+	}})
+	ep.FinishCurrentOutput()
+
+	plain := xansi.Strip(buf.String())
+	if !strings.Contains(plain, "subagent answer") || !strings.Contains(plain, "subagent boom") {
+		t.Fatalf("expected fallback AgentOutput rendering without SubagentObserver, got %q", plain)
+	}
+}

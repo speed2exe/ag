@@ -200,14 +200,10 @@ static const char *ag_lua_pcall(lua_State *L, int nargs, int nresults) {
 import "C"
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"slices"
 	"strings"
 	"unsafe"
@@ -442,28 +438,47 @@ func captureLuaOutput(ctx context.Context, sess *C.ag_lua_session) (stdout, stde
 	return stdout, stderr, result, nil
 }
 
+func runLuaOutput(
+	ctx context.Context,
+	pkgPath, chunkName, script string,
+	nargs C.int,
+	errPrefix string,
+	pushArgs func(state *C.lua_State) error,
+) (stdout, stderr string, result any, err error) {
+	type luaExecResult struct {
+		stdout, stderr string
+		result         any
+	}
+	res, err := withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (luaExecResult, error) {
+		var push func() error
+		if pushArgs != nil {
+			push = func() error { return pushArgs(sess.state) }
+		}
+		if err := runLuaChunk(ctx, sess.state, chunkName, script, nargs, C.LUA_MULTRET, push); err != nil {
+			if ctx.Err() != nil {
+				return luaExecResult{}, ctx.Err()
+			}
+			return luaExecResult{}, fmt.Errorf("%s: %w", errPrefix, err)
+		}
+		stdout, stderr, result, err := captureLuaOutput(ctx, sess)
+		if err != nil {
+			return luaExecResult{}, err
+		}
+		return luaExecResult{stdout: stdout, stderr: stderr, result: result}, nil
+	})
+	return res.stdout, res.stderr, res.result, err
+}
+
 func executeLua(ctx context.Context, pkgPath string, input *models.LuaInput) (*models.LuaOutput, error) {
 	// C.CString requires NUL-free script names.
 	if strings.IndexByte(input.Name, 0) >= 0 {
 		return nil, errors.New("Lua script name contains a NUL byte")
 	}
-	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*models.LuaOutput, error) {
-		if err := runLuaChunk(ctx, sess.state, input.Name, input.Script, 0, C.LUA_MULTRET, nil); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("failed to execute Lua script: %w", err)
-		}
-		stdout, stderr, result, err := captureLuaOutput(ctx, sess)
-		if err != nil {
-			return nil, err
-		}
-		return &models.LuaOutput{
-			Stdout: stdout,
-			Stderr: stderr,
-			Result: result,
-		}, nil
-	})
+	stdout, stderr, result, err := runLuaOutput(ctx, pkgPath, input.Name, input.Script, 0, "failed to execute Lua script", nil)
+	if err != nil {
+		return nil, err
+	}
+	return &models.LuaOutput{Stdout: stdout, Stderr: stderr, Result: result}, nil
 }
 
 type luaModuleMeta struct {
@@ -481,12 +496,7 @@ func probeLuaModule(ctx context.Context, pkgPath, modName string) (*luaModuleMet
 			return nil, err
 		}
 
-		d := luaDecoder{
-			ctx:   ctx,
-			state: sess.state,
-			nodes: luaMaxResultNodes,
-			bytes: luaMaxResultBytes,
-		}
+		d := newLuaDecoder(ctx, sess.state)
 		meta := &luaModuleMeta{
 			name:        modName,
 			inputSchema: []byte(`{"type":"object"}`),
@@ -530,340 +540,12 @@ func probeLuaModule(ctx context.Context, pkgPath, modName string) (*luaModuleMet
 }
 
 func executeLuaModuleFunc(ctx context.Context, pkgPath, modName string, args []byte) (*luaFuncOutput, error) {
-	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*luaFuncOutput, error) {
-		if err := runLuaChunk(ctx, sess.state, "=call", luaCallModuleScript, 2, C.LUA_MULTRET, func() error {
-			C.lua_pushlstring(sess.state, cStringPtr(modName), C.size_t(len(modName)))
-			return pushLuaJSONObject(ctx, sess.state, args)
-		}); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("failed to execute Lua function %s: %w", modName, err)
-		}
-		stdout, stderr, result, err := captureLuaOutput(ctx, sess)
-		if err != nil {
-			return nil, err
-		}
-		return &luaFuncOutput{
-			Stdout: stdout,
-			Stderr: stderr,
-			Result: result,
-		}, nil
+	stdout, stderr, result, err := runLuaOutput(ctx, pkgPath, "=call", luaCallModuleScript, 2, "failed to execute Lua function "+modName, func(state *C.lua_State) error {
+		C.lua_pushlstring(state, cStringPtr(modName), C.size_t(len(modName)))
+		return pushLuaJSONObject(ctx, state, args)
 	})
-}
-
-const (
-	// luaMaxTableDepth bounds recursive Lua-table-to-JSON conversion.
-	luaMaxTableDepth = 64
-	// luaMaxResultNodes bounds total values visited while converting a Lua result
-	// (preventing exponential DAG blowup from shared subtables).
-	luaMaxResultNodes = 100000
-	// luaMaxResultBytes bounds total string bytes copied from Lua into Go across
-	// an entire return value (preventing shared-string amplification OOM).
-	luaMaxResultBytes = 16 * 1024 * 1024
-)
-
-type luaEncoder struct {
-	ctx   context.Context
-	state *C.lua_State
-	dec   *jsontext.Decoder
-	nodes int
-	bytes int
-}
-
-func pushLuaJSONObject(ctx context.Context, state *C.lua_State, raw []byte) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		C.lua_createtable(state, 0, 0)
-		return nil
-	}
-	enc := luaEncoder{
-		ctx:   ctx,
-		state: state,
-		dec:   jsontext.NewDecoder(bytes.NewReader(trimmed)),
-		nodes: luaMaxResultNodes,
-		bytes: luaMaxResultBytes,
-	}
-	if enc.dec.PeekKind() != '{' {
-		if _, err := enc.dec.ReadToken(); err != nil {
-			return err
-		}
-		return errors.New("tool input must be a JSON object")
-	}
-	if err := enc.pushValue(0); err != nil {
-		return err
-	}
-	if _, err := enc.dec.ReadToken(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errors.New("unexpected trailing JSON token")
-		}
-		return err
-	}
-	return nil
-}
-
-func (e *luaEncoder) pushString(s string) error {
-	if len(s) > e.bytes {
-		return errors.New("Lua input exceeds maximum size")
-	}
-	e.bytes -= len(s)
-	C.lua_pushlstring(e.state, cStringPtr(s), C.size_t(len(s)))
-	return nil
-}
-
-func (e *luaEncoder) pushValue(depth int) error {
-	if (luaMaxResultNodes-e.nodes)&0xff == 0 {
-		if err := e.ctx.Err(); err != nil {
-			return err
-		}
-	}
-	if e.nodes <= 0 {
-		return errors.New("Lua input exceeds maximum size")
-	}
-	e.nodes--
-	if depth > luaMaxTableDepth {
-		return errors.New("Lua input exceeds maximum nesting depth")
-	}
-
-	tok, err := e.dec.ReadToken()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	switch tok.Kind() {
-	case 'n':
-		C.lua_pushnil(e.state)
-		return nil
-	case 't':
-		C.lua_pushboolean(e.state, 1)
-		return nil
-	case 'f':
-		C.lua_pushboolean(e.state, 0)
-		return nil
-	case '"':
-		return e.pushString(tok.String())
-	case '0':
-		if n, err := tok.Int(); err == nil {
-			C.lua_pushinteger(e.state, C.lua_Integer(n))
-			return nil
-		}
-		f, err := tok.Float()
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return errors.New("Lua input contains non-finite number")
-		}
-		C.lua_pushnumber(e.state, C.lua_Number(f))
-		return nil
-	case '{':
-		if C.lua_checkstack(e.state, 4) == 0 {
-			return errors.New("Lua stack overflow")
-		}
-		C.lua_createtable(e.state, 0, 0)
-		for e.dec.PeekKind() != '}' {
-			keyTok, err := e.dec.ReadToken()
-			if err != nil {
-				return err
-			}
-			if err := e.pushString(keyTok.String()); err != nil {
-				return err
-			}
-			if err := e.pushValue(depth + 1); err != nil {
-				return err
-			}
-			C.lua_rawset(e.state, -3)
-		}
-		_, err := e.dec.ReadToken()
-		return err
-	case '[':
-		if C.lua_checkstack(e.state, 3) == 0 {
-			return errors.New("Lua stack overflow")
-		}
-		C.lua_createtable(e.state, 0, 0)
-		for idx := C.lua_Integer(1); e.dec.PeekKind() != ']'; idx++ {
-			if err := e.pushValue(depth + 1); err != nil {
-				return err
-			}
-			C.lua_rawseti(e.state, -2, idx)
-		}
-		_, err := e.dec.ReadToken()
-		return err
-	default:
-		return fmt.Errorf("unexpected JSON token %v", tok.Kind())
-	}
-}
-
-type luaDecoder struct {
-	ctx   context.Context
-	state *C.lua_State
-	seen  map[unsafe.Pointer]bool
-	nodes int
-	bytes int
-}
-
-var (
-	errLuaResultTooLarge = errors.New("Lua return values exceed maximum size")
-	errLuaNonFinite      = errors.New("Lua return values cannot contain non-finite numbers")
-	errLuaCyclicTable    = errors.New("Lua return values cannot contain cyclic tables")
-	errLuaInvalidKey     = errors.New("Lua return value table keys must be strings or positive integer indices")
-	errLuaMixedTable     = errors.New("Lua return value tables cannot mix object and array keys")
-)
-
-func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
-	resultCount := int(C.lua_gettop(state))
-	if resultCount == 0 {
-		return nil, nil
-	}
-	if resultCount > luaMaxResultNodes {
-		return nil, errLuaResultTooLarge
-	}
-
-	d := luaDecoder{
-		ctx:   ctx,
-		state: state,
-		nodes: luaMaxResultNodes,
-		bytes: luaMaxResultBytes,
-	}
-	if resultCount == 1 {
-		return d.readValue(1, 0)
-	}
-	values := make([]any, resultCount)
-	for i := range values {
-		val, err := d.readValue(C.int(i+1), 0)
-		if err != nil {
-			return nil, err
-		}
-		values[i] = val
-	}
-	return values, nil
-}
-
-func (d *luaDecoder) readString(index C.int) (string, error) {
-	var length C.size_t
-	text := C.lua_tolstring(d.state, index, &length)
-	if length > C.size_t(d.bytes) {
-		return "", errLuaResultTooLarge
-	}
-	d.bytes -= int(length)
-	return C.GoStringN(text, C.int(length)), nil
-}
-
-func (d *luaDecoder) readValue(index C.int, depth int) (any, error) {
-	if (luaMaxResultNodes-d.nodes)&0xff == 0 {
-		if err := d.ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	if d.nodes <= 0 {
-		return nil, errLuaResultTooLarge
-	}
-	d.nodes--
-	if depth > luaMaxTableDepth {
-		return nil, errors.New("Lua return values exceed maximum nesting depth")
-	}
-	switch typ := C.lua_type(d.state, index); typ {
-	case C.LUA_TNIL:
-		return nil, nil
-	case C.LUA_TBOOLEAN:
-		return C.lua_toboolean(d.state, index) != 0, nil
-	case C.LUA_TNUMBER:
-		if C.lua_isinteger(d.state, index) != 0 {
-			return int64(C.lua_tointegerx(d.state, index, nil)), nil
-		}
-		number := float64(C.lua_tonumberx(d.state, index, nil))
-		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return 0, errLuaNonFinite
-		}
-		return number, nil
-	case C.LUA_TSTRING:
-		return d.readString(index)
-	case C.LUA_TTABLE:
-		return d.readTable(index, depth)
-	default:
-		return nil, fmt.Errorf("Lua return values cannot contain %s values", C.GoString(C.lua_typename(d.state, typ)))
-	}
-}
-
-func (d *luaDecoder) readTable(index C.int, depth int) (any, error) {
-	absoluteIndex := C.lua_absindex(d.state, index)
-	pointer := C.lua_topointer(d.state, absoluteIndex)
-	if d.seen[pointer] {
-		return nil, errLuaCyclicTable
-	}
-	if d.seen == nil {
-		d.seen = make(map[unsafe.Pointer]bool)
-	}
-	d.seen[pointer] = true
-	defer delete(d.seen, pointer)
-
-	if C.lua_checkstack(d.state, 3) == 0 {
-		return nil, errors.New("Lua stack overflow")
-	}
-
-	var (
-		obj map[string]any
-		arr map[int]any
-	)
-	top := C.lua_gettop(d.state)
-	defer C.lua_settop(d.state, top)
-	C.lua_pushnil(d.state)
-	for C.lua_next(d.state, absoluteIndex) != 0 {
-		var (
-			strKey string
-			intKey int
-			isStr  bool
-		)
-		switch C.lua_type(d.state, -2) {
-		case C.LUA_TSTRING:
-			if arr != nil {
-				return nil, errLuaMixedTable
-			}
-			var err error
-			if strKey, err = d.readString(-2); err != nil {
-				return nil, err
-			}
-			isStr = true
-		case C.LUA_TNUMBER:
-			var isInt C.int
-			n := int64(C.lua_tointegerx(d.state, -2, &isInt))
-			if isInt == 0 || n < 1 || n > int64(math.MaxInt) {
-				return nil, errLuaInvalidKey
-			}
-			if obj != nil {
-				return nil, errLuaMixedTable
-			}
-			intKey = int(n)
-		default:
-			return nil, errLuaInvalidKey
-		}
-		val, err := d.readValue(-1, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		if isStr {
-			if obj == nil {
-				obj = make(map[string]any)
-			}
-			obj[strKey] = val
-		} else {
-			if arr == nil {
-				arr = make(map[int]any)
-			}
-			arr[intKey] = val
-		}
-		C.lua_settop(d.state, -2) // pop value; leave key for next lua_next
-	}
-
-	if arr == nil {
-		if obj == nil {
-			return map[string]any{}, nil
-		}
-		return obj, nil
-	}
-	values := make([]any, len(arr))
-	for i := range values {
-		value, ok := arr[i+1]
-		if !ok {
-			return nil, errors.New("Lua return value arrays must use contiguous integer keys starting at 1")
-		}
-		values[i] = value
-	}
-	return values, nil
+	return &luaFuncOutput{Stdout: stdout, Stderr: stderr, Result: result}, nil
 }

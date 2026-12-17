@@ -45,6 +45,9 @@ func (c *geminiClient) GenerateStream(
 	messages []models.Message,
 	emit func(models.Event),
 ) {
+	if ctx.Err() != nil || emit == nil {
+		return
+	}
 	steps := c.toSteps(messages)
 	runStream(ctx, emit, func(send eventSender) error {
 		if len(steps) == 0 {

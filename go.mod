@@ -87,5 +87,3 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
-
-replace github.com/apache/thrift => github.com/apache/thrift v0.13.0

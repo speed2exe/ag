@@ -29,11 +29,10 @@ var (
 		return style
 	}()
 
-	rendererMu      sync.Mutex
-	rendererByWidth = map[int]*glamour.TermRenderer{}
+	rendererMu   sync.Mutex
+	cachedWidth  = -1
+	cachedRender *glamour.TermRenderer
 )
-
-const maxCachedRenderers = 8
 
 func fencedCodeBlock(lang, body string) string {
 	fence := "```"
@@ -46,19 +45,15 @@ func fencedCodeBlock(lang, body string) string {
 func renderWithGlamour(width int, s string) (string, error) {
 	rendererMu.Lock()
 	defer rendererMu.Unlock()
-	r := rendererByWidth[width]
-	if r == nil {
-		var err error
-		r, err = glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
+	if cachedRender == nil || cachedWidth != width {
+		r, err := glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
 		if err != nil {
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
-		if len(rendererByWidth) >= maxCachedRenderers {
-			clear(rendererByWidth)
-		}
-		rendererByWidth[width] = r
+		cachedRender = r
+		cachedWidth = width
 	}
-	rendered, err := r.Render(s)
+	rendered, err := cachedRender.Render(s)
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}

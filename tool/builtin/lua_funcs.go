@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/speed2exe/ag/tool"
@@ -102,27 +103,38 @@ func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
 		return &LuaFuncs{}
 	}
 
-	out := &LuaFuncs{dir: absDir}
 	if info, err := os.Stat(absDir); err == nil && !info.IsDir() {
-		out.dir = ""
+		log(fmt.Sprintf("warning: lua func dir %s is not a directory\n", absDir))
+		return &LuaFuncs{}
 	}
+	out := &LuaFuncs{dir: absDir}
 
 	modNames := discoverLuaModules(log, absDir)
 	pkgPath := out.PackagePath()
 
+	type probeResult struct {
+		meta *luaModuleMeta
+		err  error
+	}
+	probed := make([]probeResult, len(modNames))
+	var wg sync.WaitGroup
+	for i, modName := range modNames {
+		wg.Go(func() {
+			probeCtx, cancel := context.WithTimeout(ctx, luaFuncInitTimeout)
+			defer cancel()
+			probed[i].meta, probed[i].err = probeLuaModule(probeCtx, pkgPath, modName)
+		})
+	}
+	wg.Wait()
+
 	seenTools := make(map[string]string, len(modNames))
 	var tools []*tool.Tool
-	for _, modName := range modNames {
-		if ctx.Err() != nil {
-			break
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, luaFuncInitTimeout)
-		meta, err := probeLuaModule(probeCtx, pkgPath, modName)
-		cancel()
-		if err != nil {
-			log(fmt.Sprintf("warning: failed to load lua function %s from %s: %v\n", modName, absDir, err))
+	for i, modName := range modNames {
+		if probed[i].err != nil {
+			log(fmt.Sprintf("warning: failed to load lua function %s from %s: %v\n", modName, absDir, probed[i].err))
 			continue
 		}
+		meta := probed[i].meta
 		if !isValidToolName(meta.name) {
 			log(fmt.Sprintf("warning: skipping lua function %s from %s: invalid tool name %q (must match [a-zA-Z0-9_-]{1,64})\n", modName, absDir, meta.name))
 			continue

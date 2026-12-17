@@ -27,10 +27,6 @@ import (
 	"github.com/speed2exe/ag/tool/mcp"
 )
 
-func init() {
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-}
-
 // AgentOptions customizes an Agent constructed from a Runtime.
 type AgentOptions struct {
 	// ExtraTools are registered alongside built-in, MCP, and A2A tools.
@@ -303,7 +299,7 @@ func (r *Runtime) loadAgentsMD() string {
 func newModel(cfg setting.LLMSettings) (llm.Model, error) {
 	switch cfg.Provider {
 	case setting.LLMProviderAnthropic:
-		return llm.NewAnthropic(cfg.AnthropicBaseURL, cfg.AnthropicModel), nil
+		return llm.NewAnthropic(cfg.AnthropicAPIKey, cfg.AnthropicBaseURL, cfg.AnthropicModel), nil
 	case setting.LLMProviderOpenAI:
 		return llm.NewOpenAI(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, cfg.OpenAIModel), nil
 	case setting.LLMProviderGemini:

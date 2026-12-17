@@ -24,7 +24,7 @@ func (c *Clients) Tools() []*tool.Tool {
 	if c == nil {
 		return nil
 	}
-	return c.tools
+	return slices.Clone(c.tools)
 }
 
 var toolSchemaOpts = sync.OnceValue(func() *jsonschema.ForOptions {
@@ -80,6 +80,9 @@ func newTool[Req, Out any](
 	s, err := jsonschema.For[Req](toolSchemaOpts())
 	if err != nil {
 		panic(fmt.Errorf("failed to generate json schema for tool %s: %w", fullName, err))
+	}
+	if s.Properties == nil {
+		s.Properties = map[string]*jsonschema.Schema{}
 	}
 	s.Properties["agent_url"] = &jsonschema.Schema{
 		Type:        "string",

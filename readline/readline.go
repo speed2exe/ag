@@ -148,6 +148,7 @@ static int signal_getc(FILE *stream) {
 			continue;
 		}
 		if (nfds == 2 && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			sig_pipe_read = -1;
 			nfds = 1;
 			continue;
 		}
@@ -180,6 +181,8 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	init_sig_pipe();
 	drain_sig_pipe();
 
+	int old_catch_signals = rl_catch_signals;
+	int old_catch_sigwinch = rl_catch_sigwinch;
 	rl_catch_signals = 0;
 	rl_catch_sigwinch = 0;
 	atomic_store(&got_sigs, 0);
@@ -197,6 +200,8 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	char *line = readline(prompt);
 
 	rl_getc_function = old_getc;
+	rl_catch_signals = old_catch_signals;
+	rl_catch_sigwinch = old_catch_sigwinch;
 	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
 		if (installed[i]) {
 			sigaction(handled_signals[i], &old_actions[i], NULL);
@@ -248,7 +253,7 @@ func ReadLine(prompt string) (string, error) {
 	if sig&C.AG_SIG_TERM != 0 {
 		return "", io.EOF
 	}
-	if sig&C.AG_SIG_INT != 0 {
+	if sig&C.AG_SIG_INT != 0 && (line == nil || *line == 0) {
 		return "", ErrInterrupt
 	}
 	if line == nil {

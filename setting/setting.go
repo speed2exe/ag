@@ -5,6 +5,10 @@
 //  1. Command-line flags (--flag / -f)
 //  2. Environment variables (AG_*)
 //  3. Built-in defaults
+//
+// Comma-separated list flags (--skill-paths, --preload-skill-paths,
+// --mcp-conf-paths, --a2a-urls) merge values additively with env entries
+// prepended before CLI entries.
 package setting
 
 import (
@@ -65,6 +69,7 @@ type LLMSettings struct {
 	Provider LLMProvider
 
 	AnthropicBaseURL string
+	AnthropicAPIKey  string
 	AnthropicModel   string
 
 	OpenAIBaseURL string
@@ -136,7 +141,7 @@ func initMode(a2aServer bool) (*Settings, error) {
 	s, err := parse(os.Args[0], a2aServer, os.Args[1:], os.LookupEnv, os.Stdout)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
+			return nil, flag.ErrHelp
 		}
 		return nil, fmt.Errorf("failed to parse arguments: %w.\nUse -h/--help for usage", err)
 	}
@@ -254,6 +259,7 @@ func (l *LLMSettings) registerFlags(fs *flag.FlagSet) {
 	fs.Var(&l.Provider, "llm-provider",
 		"LLM provider to use, e.g. 'anthropic', 'openai', or 'gemini' (required, or set AG_LLM_PROVIDER)")
 	fs.StringVar(&l.AnthropicBaseURL, "anthropic-base-url", "", "Anthropic API base URL")
+	fs.StringVar(&l.AnthropicAPIKey, "anthropic-api-key", "", "Anthropic API key (falls back to ANTHROPIC_API_KEY)")
 	fs.StringVar(&l.AnthropicModel, "anthropic-model", "", "Anthropic model name, e.g. glm-5")
 	fs.StringVar(&l.OpenAIBaseURL, "openai-base-url", "", "OpenAI-compatible API base URL")
 	fs.StringVar(&l.OpenAIAPIKey, "openai-api-key", "", "OpenAI API key")

@@ -27,8 +27,11 @@ type anthropicClient struct {
 }
 
 // NewAnthropic constructs a Model backed by the Anthropic Messages API.
-func NewAnthropic(baseURL, model string) Model {
+func NewAnthropic(apiKey, baseURL, model string) Model {
 	var opts []option.RequestOption
+	if apiKey != "" {
+		opts = append(opts, option.WithAPIKey(apiKey))
+	}
 	if baseURL != "" {
 		opts = append(opts, option.WithBaseURL(baseURL))
 	}
@@ -46,18 +49,16 @@ func (c *anthropicClient) GenerateStream(
 	messages []models.Message,
 	emit func(models.Event),
 ) {
+	if ctx.Err() != nil || emit == nil {
+		return
+	}
 	anthropicMsgs := c.toAnthropicMessages(messages, len(tools) > 0)
 	runStream(ctx, emit, func(send eventSender) error {
 		if len(anthropicMsgs) == 0 {
 			return errors.New("no non-empty messages to send to Anthropic API")
 		}
 		anthropicTools, err := mapTools(tools, func(t *tool.Tool, schema map[string]any) anthropic.ToolUnionParam {
-			// Drop non-functional JSON Schema metadata and marshal via param.Override
-			// so map keys serialize in deterministic order for prompt caching.
-			delete(schema, "$schema")
-			if typ, _ := schema["type"].(string); typ == "" {
-				schema["type"] = "object"
-			}
+			// Marshal via param.Override so map keys serialize in deterministic order for prompt caching.
 			tp := &anthropic.ToolParam{
 				InputSchema: param.Override[anthropic.ToolInputSchemaParam](schema),
 				Name:        t.Name,
@@ -163,8 +164,8 @@ func (s *anthropicStreamState) handleEvent(ev anthropic.MessageStreamEventUnion)
 		case "thinking_delta":
 			if activeType == "thinking" {
 				s.thinking.WriteString(delta.Thinking)
+				s.send.reasoning(delta.Thinking)
 			}
-			s.send.reasoning(delta.Thinking)
 		case "signature_delta":
 			if activeType == "thinking" {
 				s.signature.WriteString(delta.Signature)
@@ -272,7 +273,8 @@ func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowTo
 				for i, tc := range items {
 					if cached := c.thoughts.get(tc.CallId); len(cached) > 0 {
 						// Anthropic requires initial thinking/redacted_thinking blocks at
-						// the beginning of the assistant turn ahead of any text/tool_use.
+						// the beginning of the assistant turn ahead of any text/tool_use,
+						// while preserving interleaved thinking before subsequent tool_use blocks.
 						if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant {
 							res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
 						} else {

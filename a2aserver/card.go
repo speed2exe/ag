@@ -14,6 +14,7 @@ import (
 	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/skill"
 	"github.com/speed2exe/ag/tool"
+	a2aclient "github.com/speed2exe/ag/tool/a2a"
 )
 
 // buildAgentCards constructs the public and optional authenticated extended
@@ -95,8 +96,6 @@ func buildAgentCards(
 	return publicCard, extendedCard, nil
 }
 
-var cardParser = a2av0.NewAgentCardParser()
-
 func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	if path == "" {
 		return nil
@@ -104,7 +103,7 @@ func applyCardOverride(dst *a2a.AgentCard, path, label string) error {
 	data, err := os.ReadFile(path)
 	var override *a2a.AgentCard
 	if err == nil {
-		override, err = cardParser(data)
+		override, err = a2aclient.ParseAgentCard(data)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to load %s from %s: %w", label, path, err)
@@ -161,8 +160,8 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 	usedIDs := make(map[string]bool, len(list))
 	out := make([]a2a.AgentSkill, 0, len(list))
 	for _, sk := range list {
-		name := cmp.Or(frontmatterString(sk.Frontmatter, "name"), filepath.Base(filepath.Dir(sk.FilePath)))
-		desc := cmp.Or(frontmatterString(sk.Frontmatter, "description"), fmt.Sprintf("Execute the %s skill", name))
+		name := cmp.Or(sk.String("name"), filepath.Base(filepath.Dir(sk.FilePath)))
+		desc := cmp.Or(sk.String("description"), fmt.Sprintf("Execute the %s skill", name))
 
 		baseID := cmp.Or(slugify(name), "skill")
 		id := baseID
@@ -171,8 +170,8 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 		}
 		usedIDs[id] = true
 
-		tags := frontmatterStringSlice(sk.Frontmatter, "tags")
-		if category := frontmatterString(sk.Frontmatter, "category"); category != "" && !slices.Contains(tags, category) {
+		tags := sk.Strings("tags")
+		if category := sk.String("category"); category != "" && !slices.Contains(tags, category) {
 			tags = append(tags, category)
 		}
 		if len(tags) == 0 {
@@ -184,25 +183,8 @@ func skillsFromLoaded(skills *skill.Skills) []a2a.AgentSkill {
 			Name:        name,
 			Description: desc,
 			Tags:        tags,
-			Examples:    frontmatterStringSlice(sk.Frontmatter, "examples"),
+			Examples:    sk.Strings("examples"),
 		})
-	}
-	return out
-}
-
-func frontmatterString(m map[string]any, key string) string {
-	s, _ := m[key].(string)
-	return strings.TrimSpace(s)
-}
-
-func frontmatterStringSlice(m map[string]any, key string) []string {
-	list, _ := m[key].([]any)
-	var out []string
-	for _, item := range list {
-		s, _ := item.(string)
-		if t := strings.TrimSpace(s); t != "" {
-			out = append(out, t)
-		}
 	}
 	return out
 }
