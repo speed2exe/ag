@@ -59,12 +59,12 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	if rt == nil || rt.Settings == nil {
 		return nil, errors.New("runtime and settings are required")
 	}
-	s := rt.Settings
+	cfg := rt.Settings.A2AServer
 
 	authCfg := authConfig{
-		bearerToken:  strings.TrimSpace(s.A2aServerBearerToken),
-		apiKey:       strings.TrimSpace(s.A2aServerApiKey),
-		apiKeyHeader: cmp.Or(strings.TrimSpace(s.A2aServerApiKeyHeader), defaultAPIKeyHeader),
+		bearerToken:  strings.TrimSpace(cfg.BearerToken),
+		apiKey:       strings.TrimSpace(cfg.APIKey),
+		apiKeyHeader: cmp.Or(strings.TrimSpace(cfg.APIKeyHeader), defaultAPIKeyHeader),
 	}
 
 	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
@@ -78,24 +78,24 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 			out.Close()
 		}
 	}()
-	out.httpListener, err = net.Listen("tcp", s.A2aServerAddr)
+	out.httpListener, err = net.Listen("tcp", cfg.Addr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to listen on HTTP address %q: %w", s.A2aServerAddr, err)
+		return nil, fmt.Errorf("failed to listen on HTTP address %q: %w", cfg.Addr, err)
 	}
-	if s.A2aServerGrpcAddr != "" {
-		out.grpcListener, err = net.Listen("tcp", s.A2aServerGrpcAddr)
+	if cfg.GrpcAddr != "" {
+		out.grpcListener, err = net.Listen("tcp", cfg.GrpcAddr)
 		if err != nil {
-			return nil, fmt.Errorf("failed to listen on gRPC address %q: %w", s.A2aServerGrpcAddr, err)
+			return nil, fmt.Errorf("failed to listen on gRPC address %q: %w", cfg.GrpcAddr, err)
 		}
 	}
 
 	httpBaseURL := cmp.Or(
-		strings.TrimRight(strings.TrimSpace(s.A2aServerPublicURL), "/"),
+		strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		"http://"+normalizeListenAddr(out.httpListener.Addr().String()),
 	)
 	var grpcTarget string
 	if out.grpcListener != nil {
-		grpcTarget = cmp.Or(strings.TrimSpace(s.A2aServerGrpcURL), normalizeListenAddr(out.grpcListener.Addr().String()))
+		grpcTarget = cmp.Or(strings.TrimSpace(cfg.GrpcURL), normalizeListenAddr(out.grpcListener.Addr().String()))
 	}
 
 	agent := rt.NewAgent(app.AgentOptions{
@@ -104,12 +104,16 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 		ExtraInstructions:        []string{a2aSystemInstruction},
 		RestrictSubagentContexts: true,
 	})
-	publicCard, extendedCard, err := buildAgentCards(s, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
+	publicCard, extendedCard, err := buildAgentCards(cfg, rt.Skills, agent.Tools, httpBaseURL, grpcTarget, authCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
 	effectiveCard := cmp.Or(extendedCard, publicCard)
-	out.executor = newAgentExecutor(agent, rt.Store, effectiveCard.DefaultOutputModes)
+	var sessions sessionStore
+	if rt.Store != nil {
+		sessions = rt.Store
+	}
+	out.executor = newAgentExecutor(agent, sessions, effectiveCard.DefaultOutputModes)
 
 	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(effectiveCard)
 	if err != nil {
@@ -122,7 +126,7 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	interceptors = append(interceptors, cardEnforcer, sendValidator{outputModes: out.executor.outputModes})
 
 	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
-		AllowPrivateNetworks: s.A2aServerAllowPrivatePush,
+		AllowPrivateNetworks: cfg.AllowPrivatePush,
 	})
 	handlerOpts := []a2asrv.RequestHandlerOption{
 		a2asrv.WithTaskStore(taskStore),
@@ -130,8 +134,8 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
 		a2asrv.WithExecutionPanicHandler(recoverPanic),
 		a2asrv.WithCallInterceptors(interceptors...),
-		a2asrv.WithAgentInactivityTimeout(s.A2aServerInactivityTimeout),
-		a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{MaxExecutions: s.A2aServerMaxConcurrent}),
+		a2asrv.WithAgentInactivityTimeout(cfg.InactivityTimeout),
+		a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{MaxExecutions: cfg.MaxConcurrent}),
 	}
 	if extendedCard != nil {
 		handlerOpts = append(handlerOpts, a2asrv.WithExtendedAgentCard(extendedCard))
@@ -140,21 +144,21 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 
 	transportOpts := []a2asrv.TransportOption{
 		a2asrv.WithTransportPanicHandler(recoverPanic),
-		a2asrv.WithTransportKeepAlive(s.A2aServerKeepAlive),
+		a2asrv.WithTransportKeepAlive(cfg.KeepAlive),
 	}
 
 	out.httpServer = &http.Server{
-		Handler:           http.MaxBytesHandler(buildHTTPMux(publicCard, reqHandler, s.A2aServerCompatV0, transportOpts...), maxRequestBodyBytes),
+		Handler:           http.MaxBytesHandler(buildHTTPMux(publicCard, reqHandler, cfg.CompatV0, transportOpts...), maxRequestBodyBytes),
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 		IdleTimeout:       httpIdleTimeout,
 		// WriteTimeout is intentionally 0 so SSE streams are not terminated.
 	}
 
 	if out.grpcListener != nil {
-		out.grpcServer = newGRPCServer(reqHandler, s.A2aServerCompatV0)
+		out.grpcServer = newGRPCServer(reqHandler, cfg.CompatV0)
 	}
 	if logFn != nil {
-		logFn(formatStartupSummary(publicCard.Name, out.httpListener.Addr(), grpcTarget, httpBaseURL, s.A2aServerCompatV0, authCfg.enabled()))
+		logFn(formatStartupSummary(publicCard.Name, out.httpListener.Addr(), grpcTarget, httpBaseURL, cfg.CompatV0, authCfg.enabled()))
 	}
 
 	return out, nil

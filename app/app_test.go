@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json/v2"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -545,4 +546,36 @@ func TestSubagentContextScopeRestrictionAndNestedIsolation(t *testing.T) {
 	if !strings.Contains(nestedErr, "not found or not accessible") {
 		t.Fatalf("expected nested subagent context access to be denied, got %q", nestedErr)
 	}
+}
+
+func TestRuntimeCloseIdempotentAndRestoresLogger(t *testing.T) {
+	origLogger := slog.Default()
+	customLogger := slog.New(slog.DiscardHandler)
+	slog.SetDefault(customLogger)
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	logPath := filepath.Join(t.TempDir(), "ag.log")
+	rt, err := Init(t.Context(), &setting.Settings{
+		DBPath:         ":memory:",
+		LoggingEnabled: true,
+		LogFilePath:    logPath,
+		LLM: setting.LLMSettings{
+			Provider:     setting.LLMProviderOpenAI,
+			OpenAIAPIKey: "test-key",
+			OpenAIModel:  "gpt-4o",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if slog.Default() == customLogger {
+		t.Fatal("expected Init with LoggingEnabled to install file logger")
+	}
+
+	rt.Close()
+	if slog.Default() != customLogger {
+		t.Fatal("expected Close to restore previous default logger")
+	}
+	// Second Close must be a safe no-op.
+	rt.Close()
 }

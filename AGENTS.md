@@ -57,10 +57,10 @@ go build ./... && go vet ./... && go test -race ./...
   - `server.go` — HTTP/gRPC server setup, route constants, panic recovery, body
     limits, in-memory task/push stores (with caller authentication and URL
     validation), and referenced-task loading
-  - `executor.go`, `prompt.go` — `agentExecutor` bridging A2A tasks to
-    `app.Agent.Run` (with per-context locking, SQLite context-key persistence,
-    artifact streaming, and the `a2a_request_input` tool), plus send validation
-    and A2A message formatting
+  - `executor.go`, `sink.go`, `prompt.go` — `agentExecutor` bridging A2A tasks
+    to `app.Agent.Run` (with per-context locking and `sessionStore` persistence),
+    `artifactSink` streaming + `a2a_request_input` tool, and send validation /
+    A2A message formatting
   - `auth.go`, `card.go` — Bearer/API-key auth and Agent Card builder
 - `llm/` — `Model` interface and shared streaming/history helpers &
   generic `thoughtCache` (`llm.go`), plus provider clients (`anthropic.go`,
@@ -84,8 +84,9 @@ go build ./... && go vet ./... && go test -race ./...
     (`tools.go`)
 - `skill/` — `SKILL.md` YAML frontmatter/preload loader and instruction builder
   (`skill.go`).
-- `setting/` — Settings struct, stdlib `flag.FlagSet` registration, defaults,
-  and CLI/env parsing (`setting.go`).
+- `setting/` — Grouped `Settings` (`LLMSettings`, `CLISettings`,
+  `A2AServerSettings`), stdlib `flag.FlagSet` registration, defaults, and
+  CLI/env parsing (`setting.go`).
 - `store/` — SQLite persistence (`~/.ag/sqlite3.db` via `mattn/go-sqlite3`,
   CGo required) for snapshot conversation contexts, session key mappings, and
   interactive prompt history, with `ErrContextNotFound` sentinel.

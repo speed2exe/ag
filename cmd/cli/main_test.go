@@ -7,7 +7,7 @@ import (
 	"github.com/speed2exe/ag/store"
 )
 
-func TestResolveInitialContextId(t *testing.T) {
+func TestResolveInitialContextID(t *testing.T) {
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -21,13 +21,13 @@ func TestResolveInitialContextId(t *testing.T) {
 	tests := []struct {
 		name       string
 		closeStore bool
-		settings   setting.Settings
+		cli        setting.CLISettings
 		want       string
 	}{
-		{"explicit context id without session", false, setting.Settings{ContextId: "ctx-explicit"}, "ctx-explicit"},
-		{"matching session returns stored context id", false, setting.Settings{SessionKey: "work"}, "ctx-work"},
-		{"missing session returns empty", false, setting.Settings{SessionKey: "missing"}, ""},
-		{"store error returns empty", true, setting.Settings{SessionKey: "work"}, ""},
+		{"explicit context id without session", false, setting.CLISettings{ContextID: "ctx-explicit"}, "ctx-explicit"},
+		{"matching session returns stored context id", false, setting.CLISettings{SessionKey: "work"}, "ctx-work"},
+		{"missing session returns empty", false, setting.CLISettings{SessionKey: "missing"}, ""},
+		{"store error returns empty", true, setting.CLISettings{SessionKey: "work"}, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,7 +40,7 @@ func TestResolveInitialContextId(t *testing.T) {
 				_ = closed.Close()
 				s = closed
 			}
-			if got := resolveInitialContextId(s, &tc.settings); got != tc.want {
+			if got := resolveInitialContextID(s, tc.cli); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})

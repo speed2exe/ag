@@ -61,6 +61,13 @@ func newTurnRunner(agent *Agent, onEvent func(models.Event)) *turnRunner {
 	return &turnRunner{agent: agent, onEvent: onEvent}
 }
 
+func (r *turnRunner) requestCompaction(instructions string) {
+	r.compactRequested = true
+	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
+		r.compactNotes = append(r.compactNotes, trimmed)
+	}
+}
+
 func (r *turnRunner) allowContext(contextId string) {
 	if contextId == "" {
 		return
@@ -123,14 +130,30 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 	if ctx.Err() != nil {
 		return ""
 	}
-	runner := newTurnRunner(a, onEvent)
+	var (
+		loadedCtxID   string
+		priorMessages []models.Message
+	)
 	if a.Store != nil && ctxId != "" {
 		if messages, err := a.Store.LoadContext(ctxId); err != nil {
-			runner.warnf(ctx, "failed to get context for id %s: %v", ctxId, err)
+			msg := fmt.Sprintf("failed to get context for id %s: %v", ctxId, err)
+			slog.Warn(msg)
+			if onEvent != nil && ctx.Err() == nil {
+				onEvent(&models.Log{Text: msg, Warn: true})
+			}
 		} else {
-			runner.initHistory(ctxId, messages)
+			loadedCtxID, priorMessages = ctxId, messages
 		}
 	}
+	return a.runWithHistory(ctx, loadedCtxID, priorMessages, prompt, onEvent)
+}
+
+func (a *Agent) runWithHistory(ctx context.Context, ctxId string, priorMessages []models.Message, prompt string, onEvent func(models.Event)) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	runner := newTurnRunner(a, onEvent)
+	runner.initHistory(ctxId, priorMessages)
 	return runner.run(ctx, prompt)
 }
 

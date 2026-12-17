@@ -62,6 +62,8 @@ type Runtime struct {
 	instructions []string
 	logFn        func(string)
 	logFile      *os.File
+	prevLogger   *slog.Logger
+	closeOnce    sync.Once
 }
 
 // Init initializes logging, SQLite store, LLM client, skills, outbound A2A and
@@ -103,6 +105,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 			return nil, fmt.Errorf("failed to open log file: %w", err)
 		}
 		rt.logFile = f
+		rt.prevLogger = slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(f, nil)))
 	}
 
@@ -112,7 +115,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 		return nil, fmt.Errorf("failed to initialize sqlite store: %w", err)
 	}
 
-	rt.model, err = newModel(settings)
+	rt.model, err = newModel(settings.LLM)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize LLM client: %w", err)
 	}
@@ -200,6 +203,19 @@ func (r *Runtime) buildAgent(toolsByName map[string]*tool.Tool, instructions []s
 	return agent
 }
 
+// instructionsForTools returns any runtime-owned tool instructions (such as
+// remote A2A agent cards) required by the selected tool set.
+func (r *Runtime) instructionsForTools(selected map[string]*tool.Tool) []string {
+	if slices.ContainsFunc(r.a2aClients.Tools(), func(t *tool.Tool) bool {
+		return selected[t.Name] == t
+	}) {
+		if s := r.a2aClients.BuildInstructions(); s != "" {
+			return []string{s}
+		}
+	}
+	return nil
+}
+
 func (r *Runtime) logf(format string, args ...any) {
 	if r.logFn != nil {
 		r.logFn(fmt.Sprintf(format, args...))
@@ -207,21 +223,29 @@ func (r *Runtime) logf(format string, args ...any) {
 }
 
 // Close releases resources held by the runtime, including outbound A2A/MCP
-// clients, SQLite store, and any open debug log file.
+// clients, SQLite store, and any open debug log file. Close is safe to call
+// multiple times.
 func (r *Runtime) Close() {
 	if r == nil {
 		return
 	}
-	r.a2aClients.Close()
-	r.mcpClients.Close()
-	if err := r.Store.Close(); err != nil {
-		slog.Warn("failed to close sqlite store", "err", err)
-	}
-	if r.logFile != nil {
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-		_ = r.logFile.Close()
-		r.logFile = nil
-	}
+	r.closeOnce.Do(func() {
+		r.a2aClients.Close()
+		r.mcpClients.Close()
+		if err := r.Store.Close(); err != nil {
+			slog.Warn("failed to close sqlite store", "err", err)
+		}
+		if r.logFile != nil {
+			if r.prevLogger != nil {
+				slog.SetDefault(r.prevLogger)
+				r.prevLogger = nil
+			} else {
+				slog.SetDefault(slog.New(slog.DiscardHandler))
+			}
+			_ = r.logFile.Close()
+			r.logFile = nil
+		}
+	})
 }
 
 func (r *Runtime) loadInstructionFile(path string) string {
@@ -273,15 +297,15 @@ func (r *Runtime) loadAgentsMD() string {
 	return "The following project instructions come from " + filename + " files found in this project:\n\n" + strings.Join(sections, "\n\n")
 }
 
-func newModel(s *setting.Settings) (llm.Model, error) {
-	switch s.LlmProvider {
-	case setting.LlmProviderAnthropic:
-		return llm.NewAnthropic(s.AnthropicBaseUrl, s.AnthropicModel), nil
-	case setting.LlmProviderOpenAI:
-		return llm.NewOpenAI(s.OpenAIApiKey, s.OpenAIBaseURL, s.OpenAIModel), nil
-	case setting.LlmProviderGemini:
-		return llm.NewGemini(s.GeminiApiKey, s.GeminiBaseURL, s.GeminiModel)
+func newModel(cfg setting.LLMSettings) (llm.Model, error) {
+	switch cfg.Provider {
+	case setting.LLMProviderAnthropic:
+		return llm.NewAnthropic(cfg.AnthropicBaseURL, cfg.AnthropicModel), nil
+	case setting.LLMProviderOpenAI:
+		return llm.NewOpenAI(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, cfg.OpenAIModel), nil
+	case setting.LLMProviderGemini:
+		return llm.NewGemini(cfg.GeminiAPIKey, cfg.GeminiBaseURL, cfg.GeminiModel)
 	default:
-		return nil, fmt.Errorf("unsupported llm provider: %s", s.LlmProvider)
+		return nil, fmt.Errorf("unsupported llm provider: %s", cfg.Provider)
 	}
 }

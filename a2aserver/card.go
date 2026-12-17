@@ -17,33 +17,33 @@ import (
 )
 
 // buildAgentCards constructs the public and optional authenticated extended
-// AgentCard from server settings, loaded SKILL.md definitions, tools, active
+// AgentCard from A2A server settings, loaded SKILL.md definitions, tools, active
 // transport endpoints, and optional JSON override files.
 func buildAgentCards(
-	s *setting.Settings,
+	cfg setting.A2AServerSettings,
 	skills *skill.Skills,
 	tools []*tool.Tool,
 	httpBaseURL string,
 	grpcTarget string,
 	auth authConfig,
 ) (publicCard *a2a.AgentCard, extendedCard *a2a.AgentCard, err error) {
-	interfaces := buildInterfaces(httpBaseURL, grpcTarget, s.A2aServerCompatV0)
+	interfaces := buildInterfaces(httpBaseURL, grpcTarget, cfg.CompatV0)
 	cardSkills := skillsFromLoaded(skills)
 	if len(cardSkills) == 0 {
 		cardSkills = []a2a.AgentSkill{{
 			ID:          "general",
-			Name:        s.A2aServerName,
-			Description: s.A2aServerDescription,
+			Name:        cfg.Name,
+			Description: cfg.Description,
 			Tags:        []string{"general", "assistant", "coding"},
 		}}
 	}
 
-	if s.A2aServerExtendedCardPath != "" && !auth.enabled() {
+	if cfg.ExtendedCardPath != "" && !auth.enabled() {
 		return nil, nil, errors.New("extended agent card requires authentication (--a2a-bearer-token or --a2a-api-key)")
 	}
 
 	var toolNames []string
-	if s.A2aServerExtendedCardPath == "" && auth.enabled() {
+	if cfg.ExtendedCardPath == "" && auth.enabled() {
 		for _, t := range tools {
 			if t != nil && t.Name != requestInputToolName {
 				toolNames = append(toolNames, t.Name)
@@ -52,13 +52,13 @@ func buildAgentCards(
 		slices.Sort(toolNames)
 	}
 
-	hasExtended := s.A2aServerExtendedCardPath != "" || len(toolNames) > 0
+	hasExtended := cfg.ExtendedCardPath != "" || len(toolNames) > 0
 	secSchemes, secReqs := auth.security()
 
 	publicCard = &a2a.AgentCard{
-		Name:                 s.A2aServerName,
-		Description:          s.A2aServerDescription,
-		Version:              s.A2aServerVersion,
+		Name:                 cfg.Name,
+		Description:          cfg.Description,
+		Version:              cfg.Version,
 		SupportedInterfaces:  interfaces,
 		DefaultInputModes:    []string{"text/plain", "text/markdown", "application/json", "application/octet-stream"},
 		DefaultOutputModes:   []string{"text/plain", "text/markdown", "application/json"},
@@ -72,14 +72,14 @@ func buildAgentCards(
 		},
 	}
 
-	if err := applyCardOverride(publicCard, s.A2aServerCardPath, "agent card"); err != nil {
+	if err := applyCardOverride(publicCard, cfg.CardPath, "agent card"); err != nil {
 		return nil, nil, err
 	}
 
 	if hasExtended {
 		extendedCard = new(*publicCard)
-		if s.A2aServerExtendedCardPath != "" {
-			if err := applyCardOverride(extendedCard, s.A2aServerExtendedCardPath, "extended agent card"); err != nil {
+		if cfg.ExtendedCardPath != "" {
+			if err := applyCardOverride(extendedCard, cfg.ExtendedCardPath, "extended agent card"); err != nil {
 				return nil, nil, err
 			}
 		} else {

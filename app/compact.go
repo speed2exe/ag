@@ -39,10 +39,7 @@ func compactTool() *tool.Tool {
 			if r == nil {
 				return nil, errors.New("no active conversation to compact")
 			}
-			r.compactRequested = true
-			if trimmed := strings.TrimSpace(in.Instructions); trimmed != "" {
-				r.compactNotes = append(r.compactNotes, trimmed)
-			}
+			r.requestCompaction(in.Instructions)
 			return &output{
 				Compacted: true,
 				Message:   "Conversation compaction scheduled; history will be compacted before the next turn.",

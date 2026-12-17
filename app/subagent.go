@@ -86,14 +86,7 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 		})
 	}
 
-	instructions := subSkills.BuildInstructions()
-	if slices.ContainsFunc(r.a2aClients.Tools(), func(t *tool.Tool) bool {
-		return subTools[t.Name] == t
-	}) {
-		if s := r.a2aClients.BuildInstructions(); s != "" {
-			instructions = append(instructions, s)
-		}
-	}
+	instructions := slices.Concat(subSkills.BuildInstructions(), r.instructionsForTools(subTools))
 
 	var (
 		obsEvent       func(models.Event)
@@ -111,7 +104,8 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 		}
 	}
 
-	runner := newTurnRunner(r.buildAgent(subTools, instructions), func(event models.Event) {
+	subAgent := r.buildAgent(subTools, instructions)
+	persistedCtxID = subAgent.runWithHistory(ctx, contextID, priorMessages, in.Prompt, func(event models.Event) {
 		if obsEvent != nil {
 			obsEvent(event)
 		}
@@ -132,8 +126,6 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 			lastErr = e
 		}
 	})
-	runner.initHistory(contextID, priorMessages)
-	persistedCtxID = runner.run(ctx, in.Prompt)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -46,7 +46,8 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 
 	ep := render.NewEventPrinter(p)
 	agent := rt.NewAgent(app.AgentOptions{SubagentObserver: ep.SubagentObserver()})
-	ctxId := resolveInitialContextId(rt.Store, settings)
+	cli := settings.CLI
+	ctxId := resolveInitialContextID(rt.Store, cli)
 
 	processPrompt := func(userPrompt string, bellOnDone bool) error {
 		// Cancel only the active turn on Ctrl+C without exiting the REPL.
@@ -64,9 +65,9 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 		}
 		if nextCtxId != "" {
 			ctxId = nextCtxId
-			if settings.SessionKey != "" {
-				if err := rt.Store.SaveSession(settings.SessionKey, nextCtxId); err != nil {
-					slog.Error("failed to save session", "key", settings.SessionKey, "err", err)
+			if cli.SessionKey != "" {
+				if err := rt.Store.SaveSession(cli.SessionKey, nextCtxId); err != nil {
+					slog.Error("failed to save session", "key", cli.SessionKey, "err", err)
 				}
 			}
 		}
@@ -82,8 +83,8 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 	}
 
 	// Restore interactive prompt history from SQLite.
-	readline.StifleHistory(settings.HistoryMaxCount)
-	if historyPrompts, err := rt.Store.LoadHistory(settings.HistoryMaxCount); err != nil {
+	readline.StifleHistory(cli.HistoryMaxCount)
+	if historyPrompts, err := rt.Store.LoadHistory(cli.HistoryMaxCount); err != nil {
 		slog.Warn("failed to load prompt history", "err", err)
 	} else {
 		for _, prompt := range historyPrompts {
@@ -96,13 +97,13 @@ func mainErr(ctx context.Context, p *render.Printer) error {
 		if !ok || ctx.Err() != nil {
 			break
 		}
-		if settings.HistoryMaxCount != 0 {
+		if cli.HistoryMaxCount != 0 {
 			readline.AddHistory(userPrompt)
-			if err := rt.Store.AddHistory(userPrompt, settings.HistoryMaxCount); err != nil {
+			if err := rt.Store.AddHistory(userPrompt, cli.HistoryMaxCount); err != nil {
 				slog.Error("failed to save prompt history", "err", err)
 			}
 		}
-		_ = processPrompt(userPrompt, settings.BellOnDone)
+		_ = processPrompt(userPrompt, cli.BellOnDone)
 	}
 	return nil
 }
@@ -131,13 +132,13 @@ func getUserPrompt() (string, bool) {
 	}
 }
 
-func resolveInitialContextId(st *store.Store, settings *setting.Settings) string {
-	if settings.SessionKey == "" {
-		return settings.ContextId
+func resolveInitialContextID(st *store.Store, cli setting.CLISettings) string {
+	if cli.SessionKey == "" {
+		return cli.ContextID
 	}
-	sessCtxId, err := st.GetSession(settings.SessionKey)
+	sessCtxId, err := st.GetSession(cli.SessionKey)
 	if err != nil {
-		slog.Warn("failed to load session", "key", settings.SessionKey, "err", err)
+		slog.Warn("failed to load session", "key", cli.SessionKey, "err", err)
 	}
 	return sessCtxId
 }

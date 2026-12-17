@@ -18,20 +18,20 @@ import (
 	"time"
 )
 
-// LlmProvider identifies a supported LLM backend.
-type LlmProvider string
+// LLMProvider identifies a supported LLM backend.
+type LLMProvider string
 
 const (
-	LlmProviderAnthropic LlmProvider = "anthropic"
-	LlmProviderOpenAI    LlmProvider = "openai"
-	LlmProviderGemini    LlmProvider = "gemini"
+	LLMProviderAnthropic LLMProvider = "anthropic"
+	LLMProviderOpenAI    LLMProvider = "openai"
+	LLMProviderGemini    LLMProvider = "gemini"
 )
 
-func (p *LlmProvider) String() string { return string(*p) }
+func (p *LLMProvider) String() string { return string(*p) }
 
-func (p *LlmProvider) Set(v string) error {
-	switch lp := LlmProvider(v); lp {
-	case LlmProviderAnthropic, LlmProviderOpenAI, LlmProviderGemini:
+func (p *LLMProvider) Set(v string) error {
+	switch lp := LLMProvider(v); lp {
+	case LLMProviderAnthropic, LLMProviderOpenAI, LLMProviderGemini:
 		*p = lp
 		return nil
 	default:
@@ -60,6 +60,51 @@ func parseCSV(raw string) []string {
 	return out
 }
 
+// LLMSettings holds provider selection and per-provider credentials and model names.
+type LLMSettings struct {
+	Provider LLMProvider
+
+	AnthropicBaseURL string
+	AnthropicModel   string
+
+	OpenAIBaseURL string
+	OpenAIAPIKey  string
+	OpenAIModel   string
+
+	GeminiBaseURL string
+	GeminiAPIKey  string
+	GeminiModel   string
+}
+
+// CLISettings holds options specific to interactive and piped CLI mode (cmd/cli).
+type CLISettings struct {
+	SessionKey      string
+	ContextID       string
+	HistoryMaxCount int
+	BellOnDone      bool
+}
+
+// A2AServerSettings holds options specific to A2A server mode (cmd/a2a).
+type A2AServerSettings struct {
+	Addr              string
+	GrpcAddr          string
+	PublicURL         string
+	GrpcURL           string
+	Name              string
+	Description       string
+	Version           string
+	CardPath          string
+	ExtendedCardPath  string
+	BearerToken       string
+	APIKey            string
+	APIKeyHeader      string
+	CompatV0          bool
+	AllowPrivatePush  bool
+	KeepAlive         time.Duration
+	InactivityTimeout time.Duration
+	MaxConcurrent     int
+}
+
 // Settings holds the resolved runtime configuration for ag.
 type Settings struct {
 	// General & storage settings.
@@ -70,47 +115,14 @@ type Settings struct {
 	McpConfPaths                []string
 	A2aUrls                     []string
 	InstructionPath             string
-	SessionKey                  string
 	DBPath                      string
-	ContextId                   string
 	ContextTtl                  time.Duration
-	HistoryMaxCount             int
-	BellOnDone                  bool
 	MaxMessagesBeforeUserPrompt int
 	MaxStepsAfterUserPrompt     int
 
-	// LLM provider selection and per-provider credentials/models.
-	LlmProvider LlmProvider
-
-	AnthropicBaseUrl string
-	AnthropicModel   string
-
-	OpenAIBaseURL string
-	OpenAIApiKey  string
-	OpenAIModel   string
-
-	GeminiBaseURL string
-	GeminiApiKey  string
-	GeminiModel   string
-
-	// A2A server settings (used by cmd/a2a).
-	A2aServerAddr              string
-	A2aServerGrpcAddr          string
-	A2aServerPublicURL         string
-	A2aServerGrpcURL           string
-	A2aServerName              string
-	A2aServerDescription       string
-	A2aServerVersion           string
-	A2aServerCardPath          string
-	A2aServerExtendedCardPath  string
-	A2aServerBearerToken       string
-	A2aServerApiKey            string
-	A2aServerApiKeyHeader      string
-	A2aServerCompatV0          bool
-	A2aServerAllowPrivatePush  bool
-	A2aServerKeepAlive         time.Duration
-	A2aServerInactivityTimeout time.Duration
-	A2aServerMaxConcurrent     int
+	LLM       LLMSettings
+	CLI       CLISettings
+	A2AServer A2AServerSettings
 }
 
 // InitCLI parses CLI flags and AG_* environment variables for CLI mode.
@@ -169,11 +181,11 @@ func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string
 		return nil, envErr
 	}
 
-	if p.LlmProvider == "" {
+	if p.LLM.Provider == "" {
 		return nil, errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
-	if !a2aServer && p.SessionKey != "" && p.ContextId != "" {
+	if !a2aServer && p.CLI.SessionKey != "" && p.CLI.ContextID != "" {
 		return nil, errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 	}
 
@@ -193,6 +205,18 @@ func (s *Settings) flagSet(progName string, a2aServer bool) *flag.FlagSet {
 		fs.PrintDefaults()
 	}
 
+	s.registerCommonFlags(fs)
+	s.LLM.registerFlags(fs)
+	if !a2aServer {
+		s.CLI.registerFlags(fs)
+	} else {
+		s.A2AServer.registerFlags(fs)
+	}
+
+	return fs
+}
+
+func (s *Settings) registerCommonFlags(fs *flag.FlagSet) {
 	var defaultInstructionPath, defaultDBPath string
 	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
 		agDir := filepath.Join(homeDir, ".ag")
@@ -200,7 +224,6 @@ func (s *Settings) flagSet(progName string, a2aServer bool) *flag.FlagSet {
 		defaultDBPath = filepath.Join(agDir, "sqlite3.db")
 	}
 
-	// Common flags.
 	fs.StringVar(&s.InstructionPath, "instruction-path", defaultInstructionPath,
 		"Path to a Markdown file whose contents are prepended to the system prompt")
 	fs.StringVar(&s.LogFilePath, "log-path", "./ag.log", "Log file path")
@@ -222,62 +245,65 @@ func (s *Settings) flagSet(progName string, a2aServer bool) *flag.FlagSet {
 		"Maximum number of messages to keep before the last user prompt, older messages will be summarized and replaced with a summary message")
 	fs.IntVar(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt", 32,
 		"Maximum number of agent loop steps after the last user prompt before forcing a progress checkpoint summary (<= 0 disables automatic checkpointing)")
-	fs.Var(&s.LlmProvider, "llm-provider",
+}
+
+func (l *LLMSettings) registerFlags(fs *flag.FlagSet) {
+	fs.Var(&l.Provider, "llm-provider",
 		"LLM provider to use, e.g. 'anthropic', 'openai', or 'gemini' (required, or set AG_LLM_PROVIDER)")
-	fs.StringVar(&s.AnthropicBaseUrl, "anthropic-base-url", "", "Anthropic API base URL")
-	fs.StringVar(&s.AnthropicModel, "anthropic-model", "", "Anthropic model name, e.g. glm-5")
-	fs.StringVar(&s.OpenAIBaseURL, "openai-base-url", "", "OpenAI-compatible API base URL")
-	fs.StringVar(&s.OpenAIApiKey, "openai-api-key", "", "OpenAI API key")
-	fs.StringVar(&s.OpenAIModel, "openai-model", "", "OpenAI model name, e.g. gpt-4o")
-	fs.StringVar(&s.GeminiBaseURL, "gemini-base-url", "", "Gemini API base URL")
-	fs.StringVar(&s.GeminiApiKey, "gemini-api-key", "", "Gemini API key (falls back to GEMINI_API_KEY / GOOGLE_API_KEY)")
-	fs.StringVar(&s.GeminiModel, "gemini-model", "", "Gemini model name, e.g. gemini-4-hydrogen")
+	fs.StringVar(&l.AnthropicBaseURL, "anthropic-base-url", "", "Anthropic API base URL")
+	fs.StringVar(&l.AnthropicModel, "anthropic-model", "", "Anthropic model name, e.g. glm-5")
+	fs.StringVar(&l.OpenAIBaseURL, "openai-base-url", "", "OpenAI-compatible API base URL")
+	fs.StringVar(&l.OpenAIAPIKey, "openai-api-key", "", "OpenAI API key")
+	fs.StringVar(&l.OpenAIModel, "openai-model", "", "OpenAI model name, e.g. gpt-4o")
+	fs.StringVar(&l.GeminiBaseURL, "gemini-base-url", "", "Gemini API base URL")
+	fs.StringVar(&l.GeminiAPIKey, "gemini-api-key", "", "Gemini API key (falls back to GEMINI_API_KEY / GOOGLE_API_KEY)")
+	fs.StringVar(&l.GeminiModel, "gemini-model", "", "Gemini model name, e.g. gemini-4-hydrogen")
+}
 
-	if !a2aServer {
-		fs.StringVar(&s.SessionKey, "session-key", "",
-			"Specify a session key to use for this run or resume a previous session, session key is mapped to a context ID and would be updated on conversation turn.")
-		fs.Var(fs.Lookup("session-key").Value, "s", "Shorthand for --session-key")
-		fs.StringVar(&s.ContextId, "context-id", "",
-			"Context ID from a previous run, to continue a prior conversation")
-		fs.Var(fs.Lookup("context-id").Value, "c", "Shorthand for --context-id")
-		fs.IntVar(&s.HistoryMaxCount, "history-max-count", 128,
-			"Maximum number of historical user input to keep")
-		fs.BoolVar(&s.BellOnDone, "bell-on-done", true,
-			"Ring the terminal bell when an interactive response finishes")
-	} else {
-		fs.StringVar(&s.A2aServerAddr, "a2a-addr", ":8080",
-			"HTTP listen address for A2A JSON-RPC, HTTP+JSON REST, and Agent Card endpoints")
-		fs.StringVar(&s.A2aServerGrpcAddr, "a2a-grpc-addr", "",
-			"Optional gRPC listen address for A2A gRPC transport (e.g. ':9090'; disabled if empty)")
-		fs.StringVar(&s.A2aServerPublicURL, "a2a-url", "",
-			"Public HTTP base URL advertised in the Agent Card (defaults to http://localhost:<port> from --a2a-addr)")
-		fs.StringVar(&s.A2aServerGrpcURL, "a2a-grpc-url", "",
-			"Public gRPC endpoint advertised in the Agent Card (defaults to localhost:<port> from --a2a-grpc-addr)")
-		fs.StringVar(&s.A2aServerName, "a2a-name", "ag", "Agent name advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerDescription, "a2a-description",
-			"Autonomous coding and task execution agent powered by ag", "Agent description advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerVersion, "a2a-version", "1.0.0", "Agent version advertised in the Agent Card")
-		fs.StringVar(&s.A2aServerCardPath, "a2a-card-path", "",
-			"Optional path to a JSON Agent Card file to customize/override the public Agent Card")
-		fs.StringVar(&s.A2aServerExtendedCardPath, "a2a-extended-card-path", "",
-			"Optional path to a JSON Agent Card file for the extended authenticated Agent Card")
-		fs.StringVar(&s.A2aServerBearerToken, "a2a-bearer-token", "",
-			"Optional Bearer token required to authenticate A2A requests (Authorization: Bearer <token>)")
-		fs.StringVar(&s.A2aServerApiKey, "a2a-api-key", "",
-			"Optional API key required to authenticate A2A requests")
-		fs.StringVar(&s.A2aServerApiKeyHeader, "a2a-api-key-header", "X-API-Key",
-			"HTTP header / gRPC metadata name for API key authentication")
-		fs.BoolVar(&s.A2aServerCompatV0, "a2a-compat-v0", true,
-			"Enable A2A v0.3 compatibility endpoints (/.well-known/agent.json, /v0/jsonrpc, /v1/*, v0 gRPC)")
-		fs.BoolVar(&s.A2aServerAllowPrivatePush, "a2a-allow-private-push", false,
-			"Allow push notification webhooks targeting loopback/private networks (disabled by default for SSRF protection)")
-		fs.DurationVar(&s.A2aServerKeepAlive, "a2a-keep-alive", 15*time.Second,
-			"SSE keep-alive interval for streaming responses (0 disables keep-alive)")
-		fs.DurationVar(&s.A2aServerInactivityTimeout, "a2a-inactivity-timeout", 0,
-			"Optional inactivity timeout for agent task execution (0 disables timeout)")
-		fs.IntVar(&s.A2aServerMaxConcurrent, "a2a-max-concurrent-tasks", 0,
-			"Maximum number of concurrent task executions (0 means unlimited)")
-	}
+func (c *CLISettings) registerFlags(fs *flag.FlagSet) {
+	fs.StringVar(&c.SessionKey, "session-key", "",
+		"Specify a session key to use for this run or resume a previous session, session key is mapped to a context ID and would be updated on conversation turn.")
+	fs.Var(fs.Lookup("session-key").Value, "s", "Shorthand for --session-key")
+	fs.StringVar(&c.ContextID, "context-id", "",
+		"Context ID from a previous run, to continue a prior conversation")
+	fs.Var(fs.Lookup("context-id").Value, "c", "Shorthand for --context-id")
+	fs.IntVar(&c.HistoryMaxCount, "history-max-count", 128,
+		"Maximum number of historical user input to keep")
+	fs.BoolVar(&c.BellOnDone, "bell-on-done", true,
+		"Ring the terminal bell when an interactive response finishes")
+}
 
-	return fs
+func (a *A2AServerSettings) registerFlags(fs *flag.FlagSet) {
+	fs.StringVar(&a.Addr, "a2a-addr", ":8080",
+		"HTTP listen address for A2A JSON-RPC, HTTP+JSON REST, and Agent Card endpoints")
+	fs.StringVar(&a.GrpcAddr, "a2a-grpc-addr", "",
+		"Optional gRPC listen address for A2A gRPC transport (e.g. ':9090'; disabled if empty)")
+	fs.StringVar(&a.PublicURL, "a2a-url", "",
+		"Public HTTP base URL advertised in the Agent Card (defaults to http://localhost:<port> from --a2a-addr)")
+	fs.StringVar(&a.GrpcURL, "a2a-grpc-url", "",
+		"Public gRPC endpoint advertised in the Agent Card (defaults to localhost:<port> from --a2a-grpc-addr)")
+	fs.StringVar(&a.Name, "a2a-name", "ag", "Agent name advertised in the Agent Card")
+	fs.StringVar(&a.Description, "a2a-description",
+		"Autonomous coding and task execution agent powered by ag", "Agent description advertised in the Agent Card")
+	fs.StringVar(&a.Version, "a2a-version", "1.0.0", "Agent version advertised in the Agent Card")
+	fs.StringVar(&a.CardPath, "a2a-card-path", "",
+		"Optional path to a JSON Agent Card file to customize/override the public Agent Card")
+	fs.StringVar(&a.ExtendedCardPath, "a2a-extended-card-path", "",
+		"Optional path to a JSON Agent Card file for the extended authenticated Agent Card")
+	fs.StringVar(&a.BearerToken, "a2a-bearer-token", "",
+		"Optional Bearer token required to authenticate A2A requests (Authorization: Bearer <token>)")
+	fs.StringVar(&a.APIKey, "a2a-api-key", "",
+		"Optional API key required to authenticate A2A requests")
+	fs.StringVar(&a.APIKeyHeader, "a2a-api-key-header", "X-API-Key",
+		"HTTP header / gRPC metadata name for API key authentication")
+	fs.BoolVar(&a.CompatV0, "a2a-compat-v0", true,
+		"Enable A2A v0.3 compatibility endpoints (/.well-known/agent.json, /v0/jsonrpc, /v1/*, v0 gRPC)")
+	fs.BoolVar(&a.AllowPrivatePush, "a2a-allow-private-push", false,
+		"Allow push notification webhooks targeting loopback/private networks (disabled by default for SSRF protection)")
+	fs.DurationVar(&a.KeepAlive, "a2a-keep-alive", 15*time.Second,
+		"SSE keep-alive interval for streaming responses (0 disables keep-alive)")
+	fs.DurationVar(&a.InactivityTimeout, "a2a-inactivity-timeout", 0,
+		"Optional inactivity timeout for agent task execution (0 disables timeout)")
+	fs.IntVar(&a.MaxConcurrent, "a2a-max-concurrent-tasks", 0,
+		"Maximum number of concurrent task executions (0 means unlimited)")
 }

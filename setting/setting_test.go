@@ -34,17 +34,17 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 		"--skill-paths", "a,b",
 		"--skill-paths=c",
 	}, nil)
-	if s.LlmProvider != LlmProviderOpenAI {
-		t.Fatalf("LlmProvider = %q, want %q", s.LlmProvider, LlmProviderOpenAI)
+	if s.LLM.Provider != LLMProviderOpenAI {
+		t.Fatalf("LLM.Provider = %q, want %q", s.LLM.Provider, LLMProviderOpenAI)
 	}
 	if s.MaxStepsAfterUserPrompt != -1 {
 		t.Fatalf("MaxStepsAfterUserPrompt = %d, want -1", s.MaxStepsAfterUserPrompt)
 	}
-	if s.SessionKey != "my-session" {
-		t.Fatalf("SessionKey = %q, want my-session", s.SessionKey)
+	if s.CLI.SessionKey != "my-session" {
+		t.Fatalf("CLI.SessionKey = %q, want my-session", s.CLI.SessionKey)
 	}
-	if s.BellOnDone {
-		t.Fatal("BellOnDone = true, want false")
+	if s.CLI.BellOnDone {
+		t.Fatal("CLI.BellOnDone = true, want false")
 	}
 	if !slices.Equal(s.SkillPaths, []string{"a", "b", "c"}) {
 		t.Fatalf("SkillPaths = %v, want [a b c]", s.SkillPaths)
@@ -53,8 +53,8 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 
 func TestParseConfigDashValueNotHelp(t *testing.T) {
 	s := mustParse(t, true, []string{"--llm-provider", "anthropic", "--a2a-description", "-h"}, nil)
-	if s.A2aServerDescription != "-h" {
-		t.Fatalf("A2aServerDescription = %q, want -h", s.A2aServerDescription)
+	if s.A2AServer.Description != "-h" {
+		t.Fatalf("A2AServer.Description = %q, want -h", s.A2AServer.Description)
 	}
 }
 
@@ -70,14 +70,14 @@ func TestParseConfigCLIOverridesInvalidEnv(t *testing.T) {
 		"AG_SKILL_PATHS":  "env1,env2",
 		"AG_SESSION_KEY":  "env-session",
 	})
-	if s.LlmProvider != LlmProviderOpenAI {
-		t.Fatalf("LlmProvider = %q, want openai", s.LlmProvider)
+	if s.LLM.Provider != LLMProviderOpenAI {
+		t.Fatalf("LLM.Provider = %q, want openai", s.LLM.Provider)
 	}
 	if !slices.Equal(s.SkillPaths, []string{"env1", "env2", "cli1"}) {
 		t.Fatalf("SkillPaths = %v, want [env1 env2 cli1]", s.SkillPaths)
 	}
-	if s.SessionKey != "cli-session" {
-		t.Fatalf("SessionKey = %q, want cli-session", s.SessionKey)
+	if s.CLI.SessionKey != "cli-session" {
+		t.Fatalf("CLI.SessionKey = %q, want cli-session", s.CLI.SessionKey)
 	}
 }
 
