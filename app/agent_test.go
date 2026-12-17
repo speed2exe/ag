@@ -436,3 +436,48 @@ func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
 		}
 	})
 }
+
+func TestRunCanceledBeforeProgressSkipsSave(t *testing.T) {
+	t.Run("first-step cancel skips save", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		store := &memStore{}
+		model := &fakeModel{events: []models.Event{&models.OutputText{Text: ""}}}
+		a := &Agent{Model: model, Store: store}
+		var sawText bool
+		id := a.Run(ctx, "", "hi", func(ev models.Event) {
+			if _, ok := ev.(*models.Spin); ok {
+				cancel()
+			}
+			if _, ok := ev.(*models.OutputText); ok {
+				sawText = true
+			}
+		})
+		if id != "" || len(store.contexts) != 0 || sawText {
+			t.Fatalf("expected empty id, no saved context, and no empty OutputText; got id=%q stored=%d sawText=%v", id, len(store.contexts), sawText)
+		}
+	})
+
+	t.Run("second-step cancel after progress saves", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		store := &memStore{}
+		model := &fakeModel{
+			callEvents: [][]models.Event{
+				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},
+				{&models.OutputText{Text: "after"}},
+			},
+		}
+		a := &Agent{
+			Model: model,
+			Store: store,
+			Tools: []*tool.Tool{noopTool("noop")},
+		}
+		id := a.Run(ctx, "", "hi", func(ev models.Event) {
+			if _, ok := ev.(*models.ToolCalls); ok {
+				cancel()
+			}
+		})
+		if id == "" || len(store.contexts) != 1 {
+			t.Fatalf("expected saved context after progress; got id=%q stored=%d", id, len(store.contexts))
+		}
+	})
+}

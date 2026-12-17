@@ -1,12 +1,16 @@
 package llm
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/tool"
 )
 
 func newAnthropicTestClient(baseURL string) *anthropicClient {
@@ -231,4 +235,41 @@ func TestGenerateStreamIgnoresOrphanInputJSONDelta(t *testing.T) {
 		&models.OutputFnCall{CallId: "call_1", Name: "bash"},
 		&models.OutputFnArgs{Args: `{"cmd":"ls"}`},
 	)
+}
+
+func TestAnthropicToolSchemaDeterministicAndNormalized(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n")
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+
+	tools := []*tool.Tool{{
+		Name:        "demo",
+		Description: "demo tool",
+		InputSchema: []byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"z":{"type":"string"},"a":{"type":"number"}},"additionalProperties":false}`),
+	}}
+	client := newAnthropicTestClient(srv.URL)
+	for range 10 {
+		client.GenerateStream(t.Context(), nil, tools, []models.Message{&models.UserPrompt{Text: "hi"}}, func(models.Event) {})
+	}
+	if len(bodies) != 10 {
+		t.Fatalf("captured %d requests, want 10", len(bodies))
+	}
+	first := bodies[0]
+	if strings.Contains(first, "$schema") {
+		t.Fatalf("expected $schema stripped, got %s", first)
+	}
+	if !strings.Contains(first, `"type":"object"`) || !strings.Contains(first, `"additionalProperties":false`) {
+		t.Fatalf("expected defaulted type and preserved keywords, got %s", first)
+	}
+	for i, b := range bodies[1:] {
+		if b != first {
+			t.Fatalf("request %d non-deterministic:\ngot:  %s\nwant: %s", i+1, b, first)
+		}
+	}
 }

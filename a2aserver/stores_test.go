@@ -13,6 +13,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/models"
+	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/skill"
 )
 
@@ -240,4 +241,37 @@ func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	if _, _, ok := exec.startRun(t.Context(), "t2"); ok {
 		t.Fatal("expected startRun to reject after shutdown")
 	}
+}
+
+func TestBuildAgentCardsRejectsUnauthenticatedExtendedCard(t *testing.T) {
+	s := &setting.Settings{
+		A2aServerName:             "ag",
+		A2aServerDescription:      "desc",
+		A2aServerExtendedCardPath: "/tmp/extended.json",
+	}
+	if _, _, err := buildAgentCards(s, nil, nil, "http://127.0.0.1:8080", "", authConfig{}); err == nil {
+		t.Fatal("expected error when extended card is configured without authentication")
+	}
+}
+
+func TestNegotiateOutputModeEmptySupported(t *testing.T) {
+	got, err := negotiateOutputMode(nil, nil)
+	if err != nil || got != defaultOutputMimeType {
+		t.Fatalf("negotiateOutputMode(nil, nil) = (%q, %v), want (%q, nil)", got, err, defaultOutputMimeType)
+	}
+}
+
+func TestKeyedLockUnlockIdempotent(t *testing.T) {
+	var locks keyedLock
+	unlock1, err := locks.lock(t.Context(), "ctx")
+	if err != nil {
+		t.Fatalf("lock 1: %v", err)
+	}
+	unlock1()
+	unlock1() // second call must be a no-op
+	unlock2, err := locks.lock(t.Context(), "ctx")
+	if err != nil {
+		t.Fatalf("lock 2: %v", err)
+	}
+	unlock2()
 }

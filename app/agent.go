@@ -140,7 +140,9 @@ func (r *turnRunner) run(ctx context.Context, prompt string) string {
 	}
 
 	r.messages = append(r.messages, &models.UserPrompt{Text: prompt})
-	r.runToolLoop(ctx)
+	if !r.runToolLoop(ctx) && ctx.Err() != nil {
+		return ""
+	}
 
 	if r.agent.Store == nil {
 		return ""
@@ -160,35 +162,37 @@ func (r *turnRunner) run(ctx context.Context, prompt string) string {
 }
 
 // runToolLoop executes repeated LLM calls and tool invocations until the model
-// produces a turn with no tool calls or ctx is cancelled.
-func (r *turnRunner) runToolLoop(ctx context.Context) {
+// produces a turn with no tool calls or ctx is cancelled. It reports whether at
+// least one model step completed.
+func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 	ctx = context.WithValue(ctx, turnKey{}, r)
 
 	for {
 		if ctx.Err() != nil || !r.maybeCompactMessages(ctx) {
-			return
+			return progressed
 		}
 
 		r.step++
 		msgs, calls, ok := r.runModelStep(ctx)
 		if !ok {
-			return
+			return progressed
 		}
 		r.messages = append(r.messages, msgs...)
+		progressed = true
 		if len(calls) == 0 {
-			return
+			return true
 		}
 
 		for _, toolCall := range calls {
 			if ctx.Err() != nil {
-				return
+				return true
 			}
 			toolCall.Result = executeToolCall(ctx, r.agent.Tools, toolCall)
 		}
 
 		toolCalls := &models.ToolCalls{Items: calls}
 		if !r.emit(ctx, toolCalls) {
-			return
+			return true
 		}
 		r.messages = append(r.messages, toolCalls)
 	}
@@ -222,7 +226,7 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 	}
 
 	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), func(ev models.Event) {
-		if !r.emit(ctx, ev) {
+		if hasErr || !r.emit(ctx, ev) {
 			return
 		}
 		switch e := ev.(type) {
@@ -237,6 +241,9 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 				currentArgs.WriteString(e.Args)
 			}
 		case *models.OutputText:
+			if e.Text == "" {
+				return
+			}
 			flushTool()
 			textBuf.WriteString(e.Text)
 		case *models.OutputErr:

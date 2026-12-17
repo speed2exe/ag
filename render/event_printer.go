@@ -62,16 +62,21 @@ func NewEventPrinter(p *Printer) *EventPrinter {
 // coordinates indented terminal rendering for nested subagent runs sharing this
 // EventPrinter's Printer.
 func (ep *EventPrinter) SubagentObserver() func() (func(models.Event), func(string)) {
+	var mu sync.Mutex
 	active := ep
 	return func() (func(models.Event), func(string)) {
+		mu.Lock()
 		prev := active
 		prev.FinishCurrentOutput()
 		ep.printer.indent()
 		child := NewEventPrinter(ep.printer)
 		active = child
+		mu.Unlock()
 
 		done := false
 		return child.Print, func(ctxID string) {
+			mu.Lock()
+			defer mu.Unlock()
 			if done {
 				return
 			}
@@ -329,8 +334,8 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 	if exitCode != 0 {
 		fmt.Fprintf(&sb, "%s %v %s", bgRed, exitCode, reset)
 	}
-	if stderr != "" {
-		fmt.Fprintf(&sb, "%s %s %s", colorRed, sanitizeTerminal(stderr), reset)
+	if stderr = strings.TrimRightFunc(sanitizeTerminal(stderr), unicode.IsSpace); stderr != "" {
+		fmt.Fprintf(&sb, "%s %s %s", colorRed, stderr, reset)
 	}
 	if stdout != "" {
 		if exitCode != 0 && stderr == "" {
@@ -340,7 +345,7 @@ func formatCommandOutput(exitCode int, stderr, stdout string, result any) string
 	}
 	if result != nil {
 		if bs, err := json.Marshal(result, json.Deterministic(true)); err == nil {
-			if stdout != "" || stderr != "" {
+			if sb.Len() > 0 {
 				sb.WriteByte('\n')
 			}
 			sb.WriteString(sanitizeTerminal(string(bs)))
@@ -408,7 +413,7 @@ func (ep *EventPrinter) rewriteFnArgs() bool {
 		prefix:        header,
 		prefixWidth:   prefixWidth,
 		rawPrefixCols: badgeWidth + len(toolName),
-		trimLeft:      true,
+		trimLeft:      prefixWidth > 0,
 		errLabel:      toolName + " code block",
 	})
 }

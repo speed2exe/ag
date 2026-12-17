@@ -330,3 +330,19 @@ func TestLuaEmptyResultPreservedAndNonStringErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestLuaWarnRoutesToStderr(t *testing.T) {
+	out := mustCallLua(t, t.Context(), "warn.lua", `
+		warn("@on")
+		warn("hello ", "warning")
+		warn("@off")
+		warn("suppressed")
+		return 1
+	`)
+	if !strings.Contains(out.Stderr, "Lua warning: hello warning\n") {
+		t.Fatalf("Stderr = %q, want Lua warning", out.Stderr)
+	}
+	if strings.Contains(out.Stderr, "suppressed") {
+		t.Fatalf("Stderr unexpectedly contains suppressed warning: %q", out.Stderr)
+	}
+}

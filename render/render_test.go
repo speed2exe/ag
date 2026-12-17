@@ -256,3 +256,48 @@ func TestRenderMarkdownLeadingBlankTrimAndCommandFormatting(t *testing.T) {
 		}
 	})
 }
+
+func TestSubagentObserverConcurrentRace(t *testing.T) {
+	var buf bytes.Buffer
+	ep := NewEventPrinter(NewPrinter(&buf))
+	obs := ep.SubagentObserver()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			onEvent, finish := obs()
+			onEvent(&models.OutputText{Text: "working"})
+			finish("ctx")
+		})
+	}
+	wg.Wait()
+	if !strings.Contains(xansi.Strip(buf.String()), "working") {
+		t.Fatalf("expected subagent output in buffer, got %q", buf.String())
+	}
+}
+
+func TestRewriteFnArgsPreservesLuaIndentAndStderrTrim(t *testing.T) {
+	t.Run("Lua line 1 indentation preserved", func(t *testing.T) {
+		var buf bytes.Buffer
+		ep := NewEventPrinter(NewPrinter(&buf))
+		ep.toolCallName = models.LuaToolName
+		ep.rewriteBuf.WriteString(`{"name":"demo.lua","script":"  local x = 1\n  return x"}`)
+		if !ep.rewriteFnArgs() {
+			t.Fatal("rewriteFnArgs returned false")
+		}
+		plain := xansi.Strip(buf.String())
+		if !strings.Contains(plain, "\n  local x = 1\n") {
+			t.Fatalf("expected line-1 indentation preserved, got %q", plain)
+		}
+	})
+
+	t.Run("formatCommandOutput trims stderr trailing newline", func(t *testing.T) {
+		got := formatCommandOutput(1, "boom\n", "", nil)
+		if strings.Contains(got, "boom\n") {
+			t.Fatalf("expected trailing newline trimmed inside stderr badge, got %q", got)
+		}
+		if plain := xansi.Strip(got); plain != " 1  boom " {
+			t.Fatalf("plain = %q, want %q", plain, " 1  boom ")
+		}
+	})
+}

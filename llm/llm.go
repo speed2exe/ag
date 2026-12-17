@@ -126,8 +126,8 @@ func joinInstructions(instructions []string) string {
 	return strings.Join(slices.DeleteFunc(slices.Clone(instructions), func(s string) bool { return s == "" }), "\n\n")
 }
 
-// mapTools unmarshals each tool's JSON Schema into Schema and maps it via build.
-func mapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, schema Schema) Out) ([]Out, error) {
+// mapTools unmarshals each tool's JSON Schema object and maps it via build.
+func mapTools[Out any](tools []*tool.Tool, build func(t *tool.Tool, schema map[string]any) Out) ([]Out, error) {
 	if len(tools) == 0 {
 		return nil, nil
 	}
@@ -139,7 +139,7 @@ func mapTools[Schema, Out any](tools []*tool.Tool, build func(t *tool.Tool, sche
 		if jsontext.Value(t.InputSchema).Kind() != '{' {
 			return nil, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
 		}
-		var schema Schema
+		var schema map[string]any
 		if err := json.Unmarshal(t.InputSchema, &schema); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal tool input schema for tool %s: %w", t.Name, err)
 		}
@@ -185,7 +185,7 @@ type messageHandler struct {
 //   - deduplicates repeated ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
 func walkMessages(messages []models.Message, h messageHandler) {
-	seenCallIds := make(map[string]bool)
+	var seenCallIds map[string]bool
 	allowAssistant := !h.requireLeadingUser
 	emitUser := func(text string) {
 		if text != "" {
@@ -221,6 +221,9 @@ func walkMessages(messages []models.Message, h messageHandler) {
 		case *models.ToolCalls:
 			if m == nil || len(m.Items) == 0 || !allowAssistant {
 				continue
+			}
+			if seenCallIds == nil {
+				seenCallIds = make(map[string]bool)
 			}
 			items := make([]*models.ToolCall, 0, len(m.Items))
 			for _, tc := range m.Items {

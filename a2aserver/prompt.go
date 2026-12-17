@@ -22,6 +22,13 @@ const (
 
 // sendValidator validates SendMessage / SendStreamingMessage parameters
 // before a2asrv creates or mutates any stored task.
+type preparedSendKey struct{}
+
+type preparedSend struct {
+	outputMediaType string
+	msgText         string
+}
+
 type sendValidator struct {
 	a2asrv.PassthroughCallInterceptor
 	outputModes []string
@@ -39,7 +46,7 @@ func (v sendValidator) Before(ctx context.Context, _ *a2asrv.CallContext, req *a
 	if sendReq.Config != nil {
 		accepted = sendReq.Config.AcceptedOutputModes
 	}
-	_, msgText, err := prepareSend(v.outputModes, accepted, sendReq.Message)
+	outputMediaType, msgText, err := prepareSend(v.outputModes, accepted, sendReq.Message)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -47,7 +54,10 @@ func (v sendValidator) Before(ctx context.Context, _ *a2asrv.CallContext, req *a
 	if msgText == "" && len(sendReq.Message.Metadata) == 0 && len(sendReq.Metadata) == 0 && !hasRef {
 		return ctx, nil, fmt.Errorf("message contains no usable content: %w", a2a.ErrInvalidParams)
 	}
-	return ctx, nil, nil
+	return context.WithValue(ctx, preparedSendKey{}, preparedSend{
+		outputMediaType: outputMediaType,
+		msgText:         msgText,
+	}), nil, nil
 }
 
 func prepareSend(supportedOutputModes, acceptedOutputModes []string, msg *a2a.Message) (outputMediaType, msgText string, err error) {
@@ -77,6 +87,9 @@ func parseOutputModes(outputModes []string) []string {
 }
 
 func negotiateOutputMode(supported, accepted []string) (string, error) {
+	if len(supported) == 0 {
+		supported = []string{defaultOutputMimeType}
+	}
 	if len(accepted) == 0 {
 		return supported[0], nil
 	}

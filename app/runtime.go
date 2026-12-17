@@ -68,7 +68,7 @@ type Runtime struct {
 // MCP clients, and system instructions, returning a ready Runtime. If logFn is
 // non-nil, human-readable startup messages are sent to it (serialized across
 // concurrent init goroutines).
-func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (rt *Runtime, retErr error) {
+func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (_ *Runtime, retErr error) {
 	if settings == nil {
 		return nil, errors.New("settings cannot be nil")
 	}
@@ -84,7 +84,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 			raw(msg)
 		}
 	}
-	rt = &Runtime{
+	rt := &Runtime{
 		Settings: settings,
 		logFn:    logFn,
 	}
@@ -151,9 +151,9 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 func (r *Runtime) NewAgent(opts AgentOptions) *Agent {
 	allTools := slices.Concat(
 		[]*tool.Tool{builtin.Bash(), builtin.Lua(), compactTool()},
-		r.mcpClients.Tools(),
-		r.a2aClients.Tools(),
 		opts.ExtraTools,
+		r.a2aClients.Tools(),
+		r.mcpClients.Tools(),
 	)
 	toolsByName := make(map[string]*tool.Tool, len(allTools)+1)
 	for _, t := range allTools {

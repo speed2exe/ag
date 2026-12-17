@@ -97,21 +97,16 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 // trimANSISpace trims trailing (and optionally leading) whitespace from s while
 // keeping surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, trimLeft bool) string {
-	var leading, trailing strings.Builder
+	var leading strings.Builder
 	start, lastEnd := 0, -1
 	if trimLeft {
 		start = -1
 	}
-	trailingReset := false
 	for i := 0; i < len(s); {
 		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
 			end, _ := scanCSI(s, i+2)
-			seq := s[i:end]
 			if start == -1 {
-				leading.WriteString(seq)
-			} else if lastEnd != -1 && !trailingReset {
-				trailing.WriteString(seq)
-				trailingReset = seq == reset || seq == "\x1b[m"
+				leading.WriteString(s[i:end])
 			}
 			i = end
 			continue
@@ -122,13 +117,26 @@ func trimANSISpace(s string, trimLeft bool) string {
 				start = i
 			}
 			lastEnd = i + size
-			trailing.Reset()
-			trailingReset = false
 		}
 		i += size
 	}
 	if lastEnd == -1 {
 		return ""
+	}
+	var trailing strings.Builder
+	for i := lastEnd; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			end, _ := scanCSI(s, i+2)
+			seq := s[i:end]
+			trailing.WriteString(seq)
+			if seq == reset || seq == "\x1b[m" {
+				break
+			}
+			i = end
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
 	}
 	if leading.Len() == start && lastEnd+trailing.Len() == len(s) {
 		return s

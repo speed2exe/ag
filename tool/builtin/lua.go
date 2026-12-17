@@ -8,6 +8,7 @@ package builtin
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <lua.h>
 #include <lauxlib.h>
@@ -26,7 +27,37 @@ typedef struct {
 	lua_State *state;
 	FILE *streams[AG_STREAM_COUNT];
 	atomic_int cancel_flag;
+	int warn_on;
+	int warn_cont;
 } ag_lua_session;
+
+static void ag_lua_warn(void *ud, const char *msg, int tocont) {
+	ag_lua_session *sess = (ag_lua_session *)ud;
+	if (sess == NULL || sess->streams[AG_STREAM_STDERR] == NULL || msg == NULL) {
+		return;
+	}
+	if (!sess->warn_cont && !tocont && msg[0] == '@') {
+		if (strcmp(msg, "@off") == 0) {
+			sess->warn_on = 0;
+		} else if (strcmp(msg, "@on") == 0) {
+			sess->warn_on = 1;
+		}
+		return;
+	}
+	if (!sess->warn_on) {
+		return;
+	}
+	if (!sess->warn_cont) {
+		fputs("Lua warning: ", sess->streams[AG_STREAM_STDERR]);
+	}
+	fputs(msg, sess->streams[AG_STREAM_STDERR]);
+	if (tocont) {
+		sess->warn_cont = 1;
+	} else {
+		fputc('\n', sess->streams[AG_STREAM_STDERR]);
+		sess->warn_cont = 0;
+	}
+}
 
 static ag_lua_session *ag_lua_new(void) {
 	ag_lua_session *sess = calloc(1, sizeof(ag_lua_session));
@@ -105,6 +136,7 @@ static const char *ag_lua_run(
 	}
 
 	*(atomic_int **)lua_getextraspace(sess->state) = &sess->cancel_flag;
+	lua_setwarnf(sess->state, ag_lua_warn, sess);
 
 	luaL_openlibs(sess->state);
 	lua_getglobal(sess->state, "io");

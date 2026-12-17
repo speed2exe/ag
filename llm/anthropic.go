@@ -10,6 +10,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
@@ -50,12 +51,15 @@ func (c *anthropicClient) GenerateStream(
 		if len(anthropicMsgs) == 0 {
 			return errors.New("no non-empty messages to send to Anthropic API")
 		}
-		anthropicTools, err := mapTools(tools, func(t *tool.Tool, schema anthropic.ToolInputSchemaParam) anthropic.ToolUnionParam {
-			// Drop non-functional JSON Schema metadata like $schema to keep
-			// ExtraFields deterministic for prompt caching.
-			delete(schema.ExtraFields, "$schema")
+		anthropicTools, err := mapTools(tools, func(t *tool.Tool, schema map[string]any) anthropic.ToolUnionParam {
+			// Drop non-functional JSON Schema metadata and marshal via param.Override
+			// so map keys serialize in deterministic order for prompt caching.
+			delete(schema, "$schema")
+			if typ, _ := schema["type"].(string); typ == "" {
+				schema["type"] = "object"
+			}
 			tp := &anthropic.ToolParam{
-				InputSchema: schema,
+				InputSchema: param.Override[anthropic.ToolInputSchemaParam](schema),
 				Name:        t.Name,
 			}
 			if t.Description != "" {
@@ -269,7 +273,7 @@ func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowTo
 					if cached := c.thoughts.get(tc.CallId); len(cached) > 0 {
 						// Anthropic requires initial thinking/redacted_thinking blocks at
 						// the beginning of the assistant turn ahead of any text/tool_use.
-						if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant && !hasLeadingThought(res[len(res)-1].Content) {
+						if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant {
 							res[len(res)-1].Content = slices.Concat(cached, res[len(res)-1].Content)
 						} else {
 							useBlocks = append(useBlocks, cached...)

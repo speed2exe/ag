@@ -25,7 +25,7 @@ func main() {
 	defer stop()
 	p := render.NewPrinter(os.Stdout)
 	if err := mainErr(ctx, p); err != nil {
-		p.Error(err.Error())
+		render.NewPrinter(os.Stderr).Error(err.Error())
 		os.Exit(1)
 	}
 }

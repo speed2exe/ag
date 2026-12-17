@@ -113,6 +113,9 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	}
 	if len(c.agents) > 0 {
 		c.tools = c.buildTools()
+	} else {
+		httpClient.CloseIdleConnections()
+		c.httpClient = nil
 	}
 	return c
 }
@@ -378,8 +381,8 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 			return parsedEndpoint{}, false
 		}
 		addr, addrErr := netip.ParseAddr(host)
-		loopback := strings.EqualFold(host, "localhost") || (addrErr == nil && addr.IsLoopback())
-		return parsedEndpoint{host: host, grpcTarget: u.Host, useTLS: !loopback}, true
+		loopback := strings.EqualFold(host, "localhost") || (addrErr == nil && addr.Unmap().IsLoopback())
+		return parsedEndpoint{host: host, grpcTarget: "dns:///" + net.JoinHostPort(host, port), useTLS: !loopback}, true
 	}
 
 	var useTLS bool
@@ -394,7 +397,7 @@ func parseInterfaceEndpoint(rawURL string, protocol a2acore.TransportProtocol) (
 	}
 	ep := parsedEndpoint{host: host, useTLS: useTLS}
 	if isGRPC {
-		ep.grpcTarget = net.JoinHostPort(host, cmp.Or(port, defaultPort))
+		ep.grpcTarget = "dns:///" + net.JoinHostPort(host, cmp.Or(port, defaultPort))
 	}
 	return ep, true
 }

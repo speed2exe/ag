@@ -147,6 +147,10 @@ static int signal_getc(FILE *stream) {
 			drain_sig_pipe();
 			continue;
 		}
+		if (nfds == 2 && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			nfds = 1;
+			continue;
+		}
 
 		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
 			unsigned char c;
@@ -203,6 +207,9 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 		// Modal states (e.g. Ctrl+R incremental search) or EOF-unwound readers
 		// (e.g. bracketed paste) exit without running rl_newline; advance one line.
 		rl_crlf();
+		if (rl_outstream != NULL) {
+			fflush(rl_outstream);
+		}
 	}
 	*sig_out = sig;
 	return line;
@@ -227,7 +234,7 @@ var mu sync.Mutex
 // ReadLine calls GNU readline with the given prompt string. ANSI escape codes
 // in the prompt should be wrapped in \001...\002 so readline calculates visible
 // prompt width accurately.
-// Returns (line, nil) on success, ("", ErrInterrupt) on Ctrl+C, or ("", io.EOF) on EOF (Ctrl+D).
+// Returns (line, nil) on success, ("", ErrInterrupt) on Ctrl+C, or ("", io.EOF) on EOF (Ctrl+D) or SIGTERM/SIGHUP.
 func ReadLine(prompt string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()

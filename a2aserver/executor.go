@@ -86,10 +86,16 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	}
 	defer cleanupRun()
 
-	outputMediaType, msgText, err := prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
-	if err != nil {
-		yield(nil, err)
-		return
+	var outputMediaType, msgText string
+	if ps, ok := ctx.Value(preparedSendKey{}).(preparedSend); ok {
+		outputMediaType, msgText = ps.outputMediaType, ps.msgText
+	} else {
+		var err error
+		outputMediaType, msgText, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
 	}
 	prompt, err := assemblePrompt(execCtx, msgText)
 	if err != nil {
@@ -109,14 +115,21 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 
 	taskSubmitted := execCtx.StoredTask != nil
 	defer func() {
-		if !sink.stopped && errors.Is(context.Cause(runCtx), errServerShuttingDown) {
-			if taskSubmitted {
-				if sink.closeStartedArtifact() {
-					sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
-				}
-			} else {
+		if sink.stopped || runCtx.Err() == nil {
+			return
+		}
+		if errors.Is(context.Cause(runCtx), errServerShuttingDown) {
+			if !taskSubmitted {
 				yield(nil, errServerShuttingDown)
+				return
 			}
+			if sink.closeStartedArtifact() {
+				sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
+			}
+			return
+		}
+		if ctx.Err() == nil {
+			sink.closeStartedArtifact()
 		}
 	}()
 
@@ -157,9 +170,6 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	})
 	nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
 	if runCtx.Err() != nil || sink.stopped {
-		if !sink.stopped && ctx.Err() == nil {
-			sink.closeStartedArtifact()
-		}
 		return
 	}
 
@@ -328,6 +338,7 @@ func (a *artifactSink) handle(rawEv models.Event) {
 		a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil))
 	case *models.OutputErr:
 		a.err = errors.New(ev.Err)
+		a.stopStream()
 	}
 }
 
@@ -426,12 +437,12 @@ func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
 			ch := make(chan struct{})
 			k.entries[key] = ch
 			k.mu.Unlock()
-			return func() {
+			return sync.OnceFunc(func() {
 				k.mu.Lock()
 				delete(k.entries, key)
 				k.mu.Unlock()
 				close(ch)
-			}, nil
+			}), nil
 		}
 		k.mu.Unlock()
 		select {

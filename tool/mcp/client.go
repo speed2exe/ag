@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -146,9 +147,16 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, error) {
 	case cfg.URL != "" && cfg.Command != "":
 		return nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
-		var httpClient *http.Client
-		if len(cfg.Headers) > 0 {
-			httpClient = &http.Client{Transport: headerRoundTripper(cfg.Headers)}
+		baseURL, err := url.Parse(cfg.URL)
+		if err != nil || baseURL.Hostname() == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
+			return nil, fmt.Errorf("invalid MCP server URL %q", cfg.URL)
+		}
+		httpClient := &http.Client{
+			Transport: &urlRoundTripper{
+				baseHost:   baseURL.Hostname(),
+				requireTLS: baseURL.Scheme == "https",
+				headers:    cfg.Headers,
+			},
 		}
 		switch typ {
 		case "sse":
@@ -210,15 +218,30 @@ func connectServer(ctx context.Context, client *mcp.Client, logf func(string, ..
 	return session, tools, nil
 }
 
-type headerRoundTripper map[string]string
+type urlRoundTripper struct {
+	baseHost   string
+	requireTLS bool
+	headers    map[string]string
+}
 
-func (headers headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
-	for k, v := range headers {
-		// Preserve protocol headers already set by the MCP transport (e.g.
-		// Accept, Content-Type, Mcp-Session-Id, MCP-Protocol-Version).
-		if len(req.Header.Values(k)) == 0 {
-			req.Header.Set(k, v)
+func (rt *urlRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return nil, fmt.Errorf("disallowed MCP endpoint URL %q", req.URL)
+	}
+	if rt.requireTLS && req.URL.Scheme != "https" {
+		return nil, fmt.Errorf("disallowed downgrade from https to %s", req.URL.Scheme)
+	}
+	if !strings.EqualFold(req.URL.Hostname(), rt.baseHost) {
+		return nil, fmt.Errorf("disallowed cross-host MCP request to %q (configured host %q)", req.URL.Hostname(), rt.baseHost)
+	}
+	if len(rt.headers) > 0 {
+		req = req.Clone(req.Context())
+		for k, v := range rt.headers {
+			// Preserve protocol headers already set by the MCP transport (e.g.
+			// Accept, Content-Type, Mcp-Session-Id, MCP-Protocol-Version).
+			if len(req.Header.Values(k)) == 0 {
+				req.Header.Set(k, v)
+			}
 		}
 	}
 	return http.DefaultTransport.RoundTrip(req)

@@ -56,6 +56,9 @@ func Bash() *tool.Tool {
 
 			exitCode := 0
 			if err := cmd.Run(); err != nil {
+				if errors.Is(err, exec.ErrWaitDelay) {
+					_ = killProcessGroup(cmd)
+				}
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -64,7 +67,6 @@ func Bash() *tool.Tool {
 				} else if !errors.Is(err, exec.ErrWaitDelay) {
 					return nil, fmt.Errorf("failed to run bash command: %w", err)
 				}
-				_ = killProcessGroup(cmd)
 			}
 
 			return &models.BashOutput{

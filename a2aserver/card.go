@@ -2,6 +2,7 @@ package a2aserver
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,10 @@ func buildAgentCards(
 			Description: s.A2aServerDescription,
 			Tags:        []string{"general", "assistant", "coding"},
 		}}
+	}
+
+	if s.A2aServerExtendedCardPath != "" && !auth.enabled() {
+		return nil, nil, errors.New("extended agent card requires authentication (--a2a-bearer-token or --a2a-api-key)")
 	}
 
 	var toolNames []string

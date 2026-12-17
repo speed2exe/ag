@@ -128,7 +128,7 @@ func (c *openaiClient) GenerateStream(
 }
 
 func toResponsesInput(messages []models.Message) responses.ResponseInputParam {
-	var input responses.ResponseInputParam
+	input := make(responses.ResponseInputParam, 0, len(messages))
 	walkMessages(messages, messageHandler{
 		user: func(text string) {
 			input = append(input, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleUser))
