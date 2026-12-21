@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
+	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/store"
 	"github.com/speed2exe/ag/tool"
@@ -27,7 +28,7 @@ import (
 
 type stubModel func(ctx context.Context, emit func(models.Event))
 
-func (m stubModel) GenerateStream(ctx context.Context, _ []string, _ []*tool.Tool, _ []models.Message, emit func(models.Event)) {
+func (m stubModel) GenerateStream(ctx context.Context, _ []string, _ []*tool.Tool, _ []models.Message, _ llm.GenerateOptions, emit func(models.Event)) {
 	m(ctx, emit)
 }
 

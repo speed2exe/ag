@@ -255,7 +255,7 @@ func TestAnthropicToolSchemaDeterministicAndNormalized(t *testing.T) {
 	}}
 	client := newAnthropicTestClient(srv.URL)
 	for range 10 {
-		client.GenerateStream(t.Context(), nil, tools, []models.Message{&models.UserPrompt{Text: "hi"}}, func(models.Event) {})
+		client.GenerateStream(t.Context(), nil, tools, []models.Message{&models.UserPrompt{Text: "hi"}}, GenerateOptions{}, func(models.Event) {})
 	}
 	if len(bodies) != 10 {
 		t.Fatalf("captured %d requests, want 10", len(bodies))
@@ -270,6 +270,32 @@ func TestAnthropicToolSchemaDeterministicAndNormalized(t *testing.T) {
 	for i, b := range bodies[1:] {
 		if b != first {
 			t.Fatalf("request %d non-deterministic:\ngot:  %s\nwant: %s", i+1, b, first)
+		}
+	}
+}
+
+func TestAnthropicPreservesCacheControlWithDisableCacheWrites(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n")
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+
+	client := newAnthropicTestClient(srv.URL)
+	msgs := []models.Message{&models.UserPrompt{Text: "hi"}}
+	client.GenerateStream(t.Context(), nil, nil, msgs, GenerateOptions{}, func(models.Event) {})
+	client.GenerateStream(t.Context(), nil, nil, msgs, GenerateOptions{DisableCacheWrites: true}, func(models.Event) {})
+
+	if len(bodies) != 2 {
+		t.Fatalf("captured %d requests, want 2", len(bodies))
+	}
+	for i, body := range bodies {
+		if !strings.Contains(body, `"cache_control":{"type":"ephemeral"}`) {
+			t.Fatalf("request %d missing ephemeral cache_control: %s", i, body)
 		}
 	}
 }

@@ -47,8 +47,13 @@ func (c *anthropicClient) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
+	opts GenerateOptions,
 	emit func(models.Event),
 ) {
+	// Anthropic has no write-only cache-disable mode: omitting CacheControl
+	// disables cache reads as well as writes, which would re-prefill the entire
+	// conversation prefix at full uncached input cost.
+	_ = opts
 	if ctx.Err() != nil || emit == nil {
 		return
 	}

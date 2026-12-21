@@ -2,10 +2,14 @@ package llm
 
 import (
 	"encoding/json/v2"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/speed2exe/ag/models"
+	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
 )
 
@@ -357,5 +361,57 @@ func TestGeminiMultiHopUsageMergesAndCommitsPerHop(t *testing.T) {
 	}
 	if state.totalUsage() != want {
 		t.Fatalf("totalUsage = %+v, want %+v", state.totalUsage(), want)
+	}
+}
+
+func TestGeminiDisableCacheWritesOption(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		ev := interactionCompleted("int_cc", interactions.InteractionSseEventInteractionStatusCompleted, nil)
+		data, err := json.Marshal(ev.Data)
+		if err != nil {
+			t.Errorf("marshal SSE event: %v", err)
+			return
+		}
+		_, _ = io.WriteString(w, "data: "+string(data)+"\n\n")
+	}))
+	defer srv.Close()
+
+	// Ensure env doesn't switch NewGemini to Vertex AI during the Gemini API sub-check.
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+	c, err := NewGemini("test-key", srv.URL, "gemini-2.5-flash")
+	if err != nil {
+		t.Fatalf("NewGemini: %v", err)
+	}
+	msgs := []models.Message{&models.UserPrompt{Text: "hi"}}
+	c.GenerateStream(t.Context(), nil, nil, msgs, GenerateOptions{}, func(models.Event) {})
+	c.GenerateStream(t.Context(), nil, nil, msgs, GenerateOptions{DisableCacheWrites: true}, func(models.Event) {})
+
+	// On Vertex AI, RequestCacheControl is not yet publicly exposed; omit cache_control.
+	vertexRaw, err := genai.NewClient(t.Context(), &genai.ClientConfig{
+		APIKey:      "test-key",
+		Backend:     genai.BackendVertexAI,
+		HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewClient(VertexAI): %v", err)
+	}
+	vertexClient := &geminiClient{client: vertexRaw, model: "gemini-2.5-flash"}
+	vertexClient.GenerateStream(t.Context(), nil, nil, msgs, GenerateOptions{DisableCacheWrites: true}, func(models.Event) {})
+
+	if len(bodies) != 3 {
+		t.Fatalf("captured %d requests, want 3", len(bodies))
+	}
+	if strings.Contains(bodies[0], `"cache_control"`) {
+		t.Fatalf("default request unexpectedly set cache_control: %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], `"cache_control":{"mode":"off"}`) {
+		t.Fatalf("DisableCacheWrites request missing cache_control mode off: %s", bodies[1])
+	}
+	if strings.Contains(bodies[2], `"cache_control"`) {
+		t.Fatalf("Vertex AI request unexpectedly set cache_control: %s", bodies[2])
 	}
 }

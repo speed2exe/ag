@@ -20,7 +20,7 @@ import (
 
 type stubModel func(instructions []string, tools []*tool.Tool, messages []models.Message) []models.Event
 
-func (m stubModel) GenerateStream(_ context.Context, instructions []string, tools []*tool.Tool, messages []models.Message, emit func(models.Event)) {
+func (m stubModel) GenerateStream(_ context.Context, instructions []string, tools []*tool.Tool, messages []models.Message, _ llm.GenerateOptions, emit func(models.Event)) {
 	for _, ev := range m(instructions, tools, messages) {
 		emit(ev)
 	}

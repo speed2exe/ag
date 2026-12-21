@@ -43,6 +43,7 @@ func (c *geminiClient) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
+	opts GenerateOptions,
 	emit func(models.Event),
 ) {
 	if ctx.Err() != nil || emit == nil {
@@ -77,6 +78,11 @@ func (c *geminiClient) GenerateStream(
 		}
 		if joined := joinInstructions(instructions); joined != "" {
 			body.SystemInstruction = new(joined)
+		}
+		if opts.DisableCacheWrites && c.client.ClientConfig().Backend != genai.BackendVertexAI {
+			body.CacheControl = new(interactions.NewCreateModelInteractionCacheControl(
+				interactions.RequestCacheControl{Mode: interactions.RequestCacheControlModeOff},
+			))
 		}
 		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
 			Body: operations.NewCreateInteractionRequestBody(body),

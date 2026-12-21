@@ -238,7 +238,7 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		currentArgs.Reset()
 	}
 
-	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), func(ev models.Event) {
+	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), llm.GenerateOptions{}, func(ev models.Event) {
 		if hasErr || !r.emit(ctx, ev) {
 			return
 		}

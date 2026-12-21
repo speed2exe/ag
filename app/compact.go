@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
@@ -184,9 +185,10 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 	)
 	if r.emit(ctx, &models.Spin{}) {
 		// Pass the active instructions and tools alongside the cloned history so
-		// provider prompt caches remain warm instead of re-prefilling from scratch.
+		// providers can reuse any existing cached prefix on reads, while explicitly
+		// disabling cache writes for the throwaway summarization suffix.
 		request := append(slices.Clip(r.messages), &models.UserPrompt{Text: summaryPrompt})
-		r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request, func(e models.Event) {
+		r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, request, llm.GenerateOptions{DisableCacheWrites: true}, func(e models.Event) {
 			if sumErr != nil || ctx.Err() != nil {
 				return
 			}

@@ -40,8 +40,12 @@ func (c *openaiClient) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
+	opts GenerateOptions,
 	emit func(models.Event),
 ) {
+	// OpenAI Responses API manages prompt caching automatically and does not
+	// expose a per-request parameter to opt out of caching.
+	_ = opts
 	if ctx.Err() != nil || emit == nil {
 		return
 	}

@@ -16,19 +16,29 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
+// GenerateOptions configures per-request generation behavior.
+type GenerateOptions struct {
+	// DisableCacheWrites disables prompt/prefix cache writes for this request
+	// while preserving cached-prefix reads when supported by the provider
+	// (e.g., one-off summarization calls whose appended prompt will not be
+	// reused on subsequent turns).
+	DisableCacheWrites bool
+}
+
 // Model abstracts a streaming LLM provider.
 //
 // GenerateStream executes a model generation for the given system instructions,
-// available tools, and conversation history, invoking emit for each streaming
-// models.Event until the turn finishes or ctx is cancelled. Provider and
-// transport errors are emitted as *models.OutputErr events. Providers panic on
-// unknown models.Message types.
+// available tools, conversation history, and per-request options, invoking emit
+// for each streaming models.Event until the turn finishes or ctx is cancelled.
+// Provider and transport errors are emitted as *models.OutputErr events.
+// Providers panic on unknown models.Message types.
 type Model interface {
 	GenerateStream(
 		ctx context.Context,
 		instructions []string,
 		tools []*tool.Tool,
 		messages []models.Message,
+		opts GenerateOptions,
 		emit func(models.Event),
 	)
 }

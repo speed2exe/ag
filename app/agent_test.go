@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
 )
@@ -16,6 +17,7 @@ type recordedCall struct {
 	instructions []string
 	tools        []*tool.Tool
 	messages     []models.Message
+	opts         llm.GenerateOptions
 }
 
 type fakeModel struct {
@@ -31,6 +33,7 @@ func (f *fakeModel) GenerateStream(
 	instructions []string,
 	tools []*tool.Tool,
 	messages []models.Message,
+	opts llm.GenerateOptions,
 	emit func(models.Event),
 ) {
 	callIdx := len(f.calls)
@@ -38,6 +41,7 @@ func (f *fakeModel) GenerateStream(
 		instructions: slices.Clone(instructions),
 		tools:        slices.Clone(tools),
 		messages:     slices.Clone(messages),
+		opts:         opts,
 	})
 	events := f.events
 	if callIdx < len(f.callEvents) {
@@ -78,8 +82,9 @@ func (m *memStore) SaveContext(id string, messages []models.Message) error {
 
 func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 	store := &memStore{loadErr: errors.New("boom")}
+	model := newFakeModel(&models.OutputText{Text: "hello back"})
 	agent := &Agent{
-		Model:        newFakeModel(&models.OutputText{Text: "hello back"}),
+		Model:        model,
 		Store:        store,
 		Instructions: []string{"sys"},
 	}
@@ -105,6 +110,9 @@ func TestAgentRunPersistsAndEmitsLoadWarning(t *testing.T) {
 	if saved, ok := store.contexts[contextID]; !ok || len(saved) != 2 {
 		t.Fatalf("saved context = %+v, want [UserPrompt, AgentResponse]", saved)
 	}
+	if len(model.calls) != 1 || model.calls[0].opts.DisableCacheWrites {
+		t.Fatalf("expected normal turn to keep cache writes enabled, calls=%+v", model.calls)
+	}
 }
 
 func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
@@ -123,6 +131,9 @@ func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 	call := model.calls[0]
 	if !slices.Equal(call.instructions, instructions) || !slices.Equal(call.tools, tools) || len(call.messages) != 2 {
 		t.Fatalf("unexpected summarize call: instructions=%v tools=%v len(messages)=%d", call.instructions, call.tools, len(call.messages))
+	}
+	if !call.opts.DisableCacheWrites {
+		t.Fatal("expected summarize call to set DisableCacheWrites=true")
 	}
 }
 
@@ -178,6 +189,9 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 			}
 			if !slices.Equal(model.calls[0].instructions, instructions) || !slices.Equal(model.calls[0].tools, tools) {
 				t.Fatal("compact call did not preserve instructions/tools")
+			}
+			if !model.calls[0].opts.DisableCacheWrites {
+				t.Fatal("expected compact call to set DisableCacheWrites=true")
 			}
 		})
 	}

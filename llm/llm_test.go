@@ -218,7 +218,7 @@ func serveSSEData(t *testing.T, events []string) (*httptest.Server, *int) {
 func collectStream(t *testing.T, c Model, instructions []string, msgs ...models.Message) []models.Event {
 	t.Helper()
 	var got []models.Event
-	c.GenerateStream(t.Context(), instructions, nil, msgs, func(ev models.Event) {
+	c.GenerateStream(t.Context(), instructions, nil, msgs, GenerateOptions{}, func(ev models.Event) {
 		got = append(got, ev)
 	})
 	return got
