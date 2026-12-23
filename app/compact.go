@@ -22,6 +22,8 @@ var promptAfterLastUserPrompt string
 //go:embed prompts/compact.md
 var promptCompact string
 
+const compactToolName = "compact"
+
 // compactTool returns the built-in conversation compaction tool, which
 // schedules on-demand history summarization for the active Agent.Run loop.
 func compactTool() *tool.Tool {
@@ -33,7 +35,7 @@ func compactTool() *tool.Tool {
 		Message   string `json:"message"`
 	}
 	return tool.NewJSONTool(
-		"compact",
+		compactToolName,
 		`Compact the conversation history into a summary to reduce context size. Use this when the context becomes long or noisy (e.g., after finishing a subtask or accumulating large tool outputs), or when the user asks to compact the conversation.`,
 		func(ctx context.Context, in *input) (*output, error) {
 			r := turnFromContext(ctx)

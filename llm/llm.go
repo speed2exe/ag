@@ -23,6 +23,13 @@ type GenerateOptions struct {
 	// (e.g., one-off summarization calls whose appended prompt will not be
 	// reused on subsequent turns).
 	DisableCacheWrites bool
+
+	// EphemeralSuffix, when non-empty, is appended as a trailing user-role text
+	// item for this request only (e.g., per-step metadata that changes every
+	// turn and is not persisted in history). Providers keep prompt-cache
+	// breakpoints ahead of it when supported, and ignore it when messages
+	// contains no sendable items.
+	EphemeralSuffix string
 }
 
 // Model abstracts a streaming LLM provider.

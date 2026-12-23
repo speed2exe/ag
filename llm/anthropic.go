@@ -50,10 +50,9 @@ func (c *anthropicClient) GenerateStream(
 	opts GenerateOptions,
 	emit func(models.Event),
 ) {
-	// Anthropic has no write-only cache-disable mode: omitting CacheControl
-	// disables cache reads as well as writes, which would re-prefill the entire
-	// conversation prefix at full uncached input cost.
-	_ = opts
+	// Anthropic has no write-only cache-disable mode (opts.DisableCacheWrites):
+	// omitting CacheControl disables cache reads as well as writes, which would
+	// re-prefill the entire conversation prefix at full uncached input cost.
 	if ctx.Err() != nil || emit == nil {
 		return
 	}
@@ -76,17 +75,27 @@ func (c *anthropicClient) GenerateStream(
 		if err != nil {
 			return err
 		}
+		thinking := canEnableThinking(anthropicMsgs)
+		useTopLevelCache := true
+		if opts.EphemeralSuffix != "" {
+			// Place the cache breakpoint before the throwaway suffix so the
+			// conversation prefix stays reusable when the suffix changes next turn.
+			useTopLevelCache = !markLastCacheableBlock(anthropicMsgs)
+			anthropicMsgs = appendAnthropicRole(anthropicMsgs, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(opts.EphemeralSuffix))
+		}
 		params := anthropic.MessageNewParams{
-			Messages:     anthropicMsgs,
-			Model:        c.model,
-			Tools:        anthropicTools,
-			MaxTokens:    defaultMaxTokens,
-			CacheControl: anthropic.NewCacheControlEphemeralParam(),
+			Messages:  anthropicMsgs,
+			Model:     c.model,
+			Tools:     anthropicTools,
+			MaxTokens: defaultMaxTokens,
+		}
+		if useTopLevelCache {
+			params.CacheControl = anthropic.NewCacheControlEphemeralParam()
 		}
 		if joined := joinInstructions(instructions); joined != "" {
 			params.System = []anthropic.TextBlockParam{{Text: joined}}
 		}
-		if canEnableThinking(anthropicMsgs) {
+		if thinking {
 			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
 		}
 
@@ -245,14 +254,39 @@ func hasLeadingThought(blocks []anthropic.ContentBlockParamUnion) bool {
 	return len(blocks) > 0 && (blocks[0].OfThinking != nil || blocks[0].OfRedactedThinking != nil)
 }
 
+func appendAnthropicRole(msgs []anthropic.MessageParam, role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) []anthropic.MessageParam {
+	if n := len(msgs); n > 0 && msgs[n-1].Role == role {
+		msgs[n-1].Content = append(msgs[n-1].Content, blocks...)
+		return msgs
+	}
+	return append(msgs, anthropic.MessageParam{Role: role, Content: blocks})
+}
+
+func markLastCacheableBlock(msgs []anthropic.MessageParam) bool {
+	cc := anthropic.NewCacheControlEphemeralParam()
+	for i := len(msgs) - 1; i >= 0; i-- {
+		for j := len(msgs[i].Content) - 1; j >= 0; j-- {
+			b := msgs[i].Content[j]
+			switch {
+			case b.OfText != nil && b.OfText.Text != "":
+				b.OfText.CacheControl = cc
+				return true
+			case b.OfToolResult != nil && len(b.OfToolResult.Content) > 0:
+				b.OfToolResult.CacheControl = cc
+				return true
+			case b.OfToolUse != nil:
+				b.OfToolUse.CacheControl = cc
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	appendRole := func(role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) {
-		if n := len(res); n > 0 && res[n-1].Role == role {
-			res[n-1].Content = append(res[n-1].Content, blocks...)
-			return
-		}
-		res = append(res, anthropic.MessageParam{Role: role, Content: blocks})
+		res = appendAnthropicRole(res, role, blocks...)
 	}
 	walkMessages(messages, messageHandler{
 		requireLeadingUser: true,

@@ -211,6 +211,37 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 	}
 }
 
+func (r *turnRunner) stepReminder() string {
+	maxSteps := r.agent.MaxStepsAfterUserPrompt
+	if maxSteps <= 0 {
+		return ""
+	}
+	remaining := max(maxSteps-r.step, 0)
+	if remaining > 0 {
+		unit := "steps"
+		if remaining == 1 {
+			unit = "step"
+		}
+		return fmt.Sprintf(
+			"<system-reminder>Step %d of %d (%d %s remaining after this step before automatic progress checkpoint).</system-reminder>",
+			r.step, maxSteps, remaining, unit,
+		)
+	}
+	hasCompact := slices.ContainsFunc(r.agent.Tools, func(t *tool.Tool) bool {
+		return t != nil && t.Name == compactToolName
+	})
+	if hasCompact {
+		return fmt.Sprintf(
+			"<system-reminder>Step %d of %d (0 steps remaining before automatic progress checkpoint). If you call tools on this step, an automatic progress checkpoint will run before the next step. Reply without tool calls to finish, or call %s to summarize with custom instructions instead.</system-reminder>",
+			r.step, maxSteps, compactToolName,
+		)
+	}
+	return fmt.Sprintf(
+		"<system-reminder>Step %d of %d (0 steps remaining before automatic progress checkpoint). If you call tools on this step, an automatic progress checkpoint will run before the next step. Reply without tool calls to finish.</system-reminder>",
+		r.step, maxSteps,
+	)
+}
+
 func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, ok bool) {
 	var (
 		textBuf     strings.Builder
@@ -238,7 +269,8 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		currentArgs.Reset()
 	}
 
-	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), llm.GenerateOptions{}, func(ev models.Event) {
+	opts := llm.GenerateOptions{EphemeralSuffix: r.stepReminder()}
+	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), opts, func(ev models.Event) {
 		if hasErr || !r.emit(ctx, ev) {
 			return
 		}

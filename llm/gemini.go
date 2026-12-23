@@ -54,6 +54,9 @@ func (c *geminiClient) GenerateStream(
 		if len(steps) == 0 {
 			return errors.New("no non-empty messages to send to Gemini API")
 		}
+		if opts.EphemeralSuffix != "" {
+			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(opts.EphemeralSuffix)}))
+		}
 		geminiTools, err := mapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
 			fn := interactions.Function{
 				Name:       new(t.Name),

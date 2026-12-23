@@ -495,3 +495,96 @@ func TestRunCanceledBeforeProgressSkipsSave(t *testing.T) {
 		}
 	})
 }
+
+func TestStepReminderEphemeralSuffix(t *testing.T) {
+	t.Run("counts down, skips checkpoint call, resets, and is not persisted", func(t *testing.T) {
+		store := &memStore{}
+		model := &fakeModel{
+			callEvents: [][]models.Event{
+				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},
+				{&models.OutputFnCall{CallId: "c2", Name: "noop"}},
+				{&models.OutputFnCall{CallId: "c3", Name: "noop"}},
+				{&models.OutputText{Text: "# Progress checkpoint\nok"}},
+				{&models.OutputText{Text: "done"}},
+			},
+		}
+		a := &Agent{
+			Model:                   model,
+			Store:                   store,
+			Tools:                   []*tool.Tool{noopTool("noop"), compactTool()},
+			MaxStepsAfterUserPrompt: 3,
+		}
+		ctxID := a.Run(t.Context(), "", "work", nil)
+		if len(model.calls) != 5 {
+			t.Fatalf("got %d model calls, want 5", len(model.calls))
+		}
+
+		wants := []string{
+			"Step 1 of 3 (2 steps remaining after this step before automatic progress checkpoint).",
+			"Step 2 of 3 (1 step remaining after this step before automatic progress checkpoint).",
+			"Step 3 of 3 (0 steps remaining before automatic progress checkpoint).",
+			"",
+			"Step 1 of 3 (2 steps remaining after this step before automatic progress checkpoint).",
+		}
+		for i, want := range wants {
+			got := model.calls[i].opts.EphemeralSuffix
+			if want == "" {
+				if got != "" || !model.calls[i].opts.DisableCacheWrites {
+					t.Fatalf("call %d (checkpoint): opts=%+v, want DisableCacheWrites=true and empty EphemeralSuffix", i, model.calls[i].opts)
+				}
+				continue
+			}
+			if !strings.Contains(got, want) {
+				t.Fatalf("call %d suffix = %q, want substring %q", i, got, want)
+			}
+			if !strings.HasPrefix(got, "<system-reminder>") || !strings.HasSuffix(got, "</system-reminder>") {
+				t.Fatalf("call %d suffix = %q, want <system-reminder> wrapper", i, got)
+			}
+		}
+		if !strings.Contains(model.calls[2].opts.EphemeralSuffix, "compact") {
+			t.Fatalf("step 3 suffix = %q, want compact mention when compact tool is available", model.calls[2].opts.EphemeralSuffix)
+		}
+
+		for i, call := range model.calls {
+			raw, err := json.Marshal(call.messages)
+			if err != nil {
+				t.Fatalf("marshal call %d messages: %v", i, err)
+			}
+			if strings.Contains(string(raw), "system-reminder") {
+				t.Fatalf("call %d messages unexpectedly contain reminder: %s", i, raw)
+			}
+		}
+		rawSaved, err := json.Marshal(store.contexts[ctxID])
+		if err != nil {
+			t.Fatalf("marshal saved context: %v", err)
+		}
+		if strings.Contains(string(rawSaved), "system-reminder") {
+			t.Fatalf("saved context unexpectedly contains reminder: %s", rawSaved)
+		}
+	})
+
+	t.Run("omits compact hint when compact tool is unavailable", func(t *testing.T) {
+		model := newFakeModel(&models.OutputText{Text: "done"})
+		a := &Agent{
+			Model:                   model,
+			Tools:                   []*tool.Tool{noopTool("noop")},
+			MaxStepsAfterUserPrompt: 1,
+		}
+		a.Run(t.Context(), "", "work", nil)
+		got := model.calls[0].opts.EphemeralSuffix
+		if !strings.Contains(got, "0 steps remaining") || strings.Contains(got, "compact") {
+			t.Fatalf("suffix = %q, want 0-steps notice without compact hint", got)
+		}
+	})
+
+	t.Run("disabled when MaxStepsAfterUserPrompt <= 0", func(t *testing.T) {
+		for _, limit := range []int{0, -1} {
+			model := newFakeModel(&models.OutputText{Text: "done"})
+			a := &Agent{Model: model, MaxStepsAfterUserPrompt: limit}
+			a.Run(t.Context(), "", "work", nil)
+			if got := model.calls[0].opts.EphemeralSuffix; got != "" {
+				t.Fatalf("limit=%d: suffix = %q, want empty", limit, got)
+			}
+		}
+	})
+}

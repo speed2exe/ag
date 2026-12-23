@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -297,5 +298,118 @@ func TestAnthropicPreservesCacheControlWithDisableCacheWrites(t *testing.T) {
 		if !strings.Contains(body, `"cache_control":{"type":"ephemeral"}`) {
 			t.Fatalf("request %d missing ephemeral cache_control: %s", i, body)
 		}
+	}
+}
+
+func TestAnthropicEphemeralSuffixAndCacheBreakpoint(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n")
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+
+	client := newAnthropicTestClient(srv.URL)
+	opts := GenerateOptions{EphemeralSuffix: "<system-reminder>step 1</system-reminder>"}
+
+	// Empty messages must still fail without sending the suffix alone.
+	var emptyEvs []models.Event
+	client.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}}, opts, func(ev models.Event) {
+		emptyEvs = append(emptyEvs, ev)
+	})
+	if len(bodies) != 0 || len(emptyEvs) != 1 {
+		t.Fatalf("empty input: bodies=%d events=%#v, want 0 bodies and 1 OutputErr", len(bodies), emptyEvs)
+	}
+	if _, ok := emptyEvs[0].(*models.OutputErr); !ok {
+		t.Fatalf("empty input event = %#v, want *models.OutputErr", emptyEvs[0])
+	}
+
+	// 1) Trailing user prompt: cache_control moves onto the user block before suffix.
+	client.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}}, opts, func(models.Event) {})
+
+	// 2) Trailing empty tool_result: cache_control skips empty block to prior non-empty tool_result.
+	tools := []*tool.Tool{{Name: "bash", InputSchema: []byte(`{"type":"object"}`)}}
+	client.GenerateStream(t.Context(), nil, tools, []models.Message{
+		&models.UserPrompt{Text: "run"},
+		&models.ToolCalls{Items: []*models.ToolCall{
+			{CallId: "c1", Name: "bash", Args: "{}", Result: "ok"},
+			{CallId: "c2", Name: "bash", Args: "{}", Result: ""},
+		}},
+	}, opts, func(models.Event) {})
+
+	// 3) Trailing assistant turn: suffix does not re-enable thinking and appends a new user message.
+	client.GenerateStream(t.Context(), nil, nil, []models.Message{
+		&models.UserPrompt{Text: "hi"},
+		&models.AgentResponse{Text: "partial"},
+	}, opts, func(models.Event) {})
+
+	if len(bodies) != 3 {
+		t.Fatalf("captured %d requests, want 3", len(bodies))
+	}
+
+	type block struct {
+		Type         string         `json:"type"`
+		Text         string         `json:"text"`
+		ToolUseID    string         `json:"tool_use_id"`
+		CacheControl map[string]any `json:"cache_control"`
+	}
+	type payload struct {
+		CacheControl map[string]any `json:"cache_control"`
+		Thinking     map[string]any `json:"thinking"`
+		Messages     []struct {
+			Role    string  `json:"role"`
+			Content []block `json:"content"`
+		} `json:"messages"`
+	}
+	decode := func(raw string) payload {
+		t.Helper()
+		var p payload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			t.Fatalf("unmarshal payload: %v\n%s", err, raw)
+		}
+		if p.CacheControl != nil {
+			t.Fatalf("expected top-level cache_control omitted when block breakpoint set: %s", raw)
+		}
+		return p
+	}
+
+	p1 := decode(bodies[0])
+	if len(p1.Messages) != 1 || len(p1.Messages[0].Content) != 2 {
+		t.Fatalf("p1 messages = %+v, want 1 user message with 2 blocks", p1.Messages)
+	}
+	if p1.Messages[0].Content[0].CacheControl["type"] != "ephemeral" {
+		t.Fatalf("p1 prompt block missing ephemeral cache_control: %+v", p1.Messages[0].Content[0])
+	}
+	if p1.Messages[0].Content[1].Text != opts.EphemeralSuffix || p1.Messages[0].Content[1].CacheControl != nil {
+		t.Fatalf("p1 suffix block = %+v, want uncached suffix", p1.Messages[0].Content[1])
+	}
+
+	p2 := decode(bodies[1])
+	lastBlocks := p2.Messages[len(p2.Messages)-1].Content
+	if len(lastBlocks) != 3 {
+		t.Fatalf("p2 last blocks = %+v, want 2 tool_result + suffix", lastBlocks)
+	}
+	if lastBlocks[0].CacheControl["type"] != "ephemeral" {
+		t.Fatalf("p2 expected cache_control on first non-empty tool_result: %+v", lastBlocks[0])
+	}
+	if lastBlocks[1].CacheControl != nil {
+		t.Fatalf("p2 expected empty tool_result skipped for cache_control: %+v", lastBlocks[1])
+	}
+	if lastBlocks[2].Text != opts.EphemeralSuffix || lastBlocks[2].CacheControl != nil {
+		t.Fatalf("p2 suffix block = %+v, want uncached suffix", lastBlocks[2])
+	}
+
+	p3 := decode(bodies[2])
+	if p3.Thinking != nil {
+		t.Fatalf("p3 expected thinking disabled after trailing assistant turn: %+v", p3.Thinking)
+	}
+	if len(p3.Messages) != 3 || p3.Messages[2].Role != "user" || len(p3.Messages[2].Content) != 1 || p3.Messages[2].Content[0].Text != opts.EphemeralSuffix {
+		t.Fatalf("p3 messages = %+v, want separate trailing user suffix message", p3.Messages)
+	}
+	if p3.Messages[1].Content[0].CacheControl["type"] != "ephemeral" {
+		t.Fatalf("p3 assistant block missing ephemeral cache_control: %+v", p3.Messages[1].Content[0])
 	}
 }

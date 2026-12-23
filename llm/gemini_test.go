@@ -415,3 +415,58 @@ func TestGeminiDisableCacheWritesOption(t *testing.T) {
 		t.Fatalf("Vertex AI request unexpectedly set cache_control: %s", bodies[2])
 	}
 }
+
+func TestGeminiEphemeralSuffix(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		ev := interactionCompleted("int_suf", interactions.InteractionSseEventInteractionStatusCompleted, nil)
+		data, err := json.Marshal(ev.Data)
+		if err != nil {
+			t.Errorf("marshal SSE event: %v", err)
+			return
+		}
+		_, _ = io.WriteString(w, "data: "+string(data)+"\n\n")
+	}))
+	defer srv.Close()
+
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+	c, err := NewGemini("test-key", srv.URL, "gemini-2.5-flash")
+	if err != nil {
+		t.Fatalf("NewGemini: %v", err)
+	}
+	opts := GenerateOptions{EphemeralSuffix: "<system-reminder>step 2</system-reminder>"}
+
+	var emptyEvs []models.Event
+	c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}}, opts, func(ev models.Event) {
+		emptyEvs = append(emptyEvs, ev)
+	})
+	if len(bodies) != 0 || len(emptyEvs) != 1 {
+		t.Fatalf("empty input: bodies=%d events=%#v, want 0 bodies and 1 OutputErr", len(bodies), emptyEvs)
+	}
+	if _, ok := emptyEvs[0].(*models.OutputErr); !ok {
+		t.Fatalf("empty input event = %#v, want *models.OutputErr", emptyEvs[0])
+	}
+
+	c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}}, opts, func(models.Event) {})
+	if len(bodies) != 1 {
+		t.Fatalf("captured %d requests, want 1", len(bodies))
+	}
+	var payload struct {
+		Input []struct {
+			Type    string `json:"type"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v\n%s", err, bodies[0])
+	}
+	if len(payload.Input) != 2 || len(payload.Input[1].Content) != 1 || payload.Input[1].Content[0].Text != opts.EphemeralSuffix {
+		t.Fatalf("input = %+v, want trailing user step with suffix %q", payload.Input, opts.EphemeralSuffix)
+	}
+}

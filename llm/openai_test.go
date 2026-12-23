@@ -1,6 +1,10 @@
 package llm
 
 import (
+	"encoding/json/v2"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -163,4 +167,46 @@ func TestOpenAIRefusalDeltaAndDone(t *testing.T) {
 		}, "hi")
 		assertEvents(t, evs, &models.OutputErr{Err: "response refused: Refused."})
 	})
+}
+
+func TestOpenAIEphemeralSuffix(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	c := NewOpenAI("test-key", srv.URL, "gpt-5")
+	opts := GenerateOptions{EphemeralSuffix: "<system-reminder>step 2</system-reminder>"}
+
+	var emptyEvs []models.Event
+	c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: ""}}, opts, func(ev models.Event) {
+		emptyEvs = append(emptyEvs, ev)
+	})
+	if len(bodies) != 0 || len(emptyEvs) != 1 {
+		t.Fatalf("empty input: bodies=%d events=%#v, want 0 bodies and 1 OutputErr", len(bodies), emptyEvs)
+	}
+	if _, ok := emptyEvs[0].(*models.OutputErr); !ok {
+		t.Fatalf("empty input event = %#v, want *models.OutputErr", emptyEvs[0])
+	}
+
+	c.GenerateStream(t.Context(), nil, nil, []models.Message{&models.UserPrompt{Text: "hi"}}, opts, func(models.Event) {})
+	if len(bodies) != 1 {
+		t.Fatalf("captured %d requests, want 1", len(bodies))
+	}
+	var payload struct {
+		Input []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v\n%s", err, bodies[0])
+	}
+	if len(payload.Input) != 2 || payload.Input[1].Role != "user" || payload.Input[1].Content != opts.EphemeralSuffix {
+		t.Fatalf("input = %+v, want trailing user suffix %q", payload.Input, opts.EphemeralSuffix)
+	}
 }
