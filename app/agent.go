@@ -17,10 +17,21 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-// ContextStore persists and loads conversation histories keyed by context ID.
+// ContextStore persists and loads immutable conversation snapshots keyed by
+// context ID, along with optional cached pre-turn summaries.
+//
+// Implementations must treat saved contexts as immutable for a given contextId.
+// LoadContextSummary returns ("", nil) when no summary is cached.
+// SaveContextSummary rejects empty or whitespace-only summaries and preserves
+// the first stored value when a summary already exists. Summaries are keyed
+// intentionally by contextId alone (not model, instructions, tools, or prompt
+// version) so branches share one cached summary and prefix; callers can bypass
+// a cached summary by raising or disabling MaxMessagesBeforeUserPrompt.
 type ContextStore interface {
 	LoadContext(contextId string) ([]models.Message, error)
 	SaveContext(contextId string, messages []models.Message) error
+	LoadContextSummary(contextId string) (string, error)
+	SaveContextSummary(contextId, summary string) error
 }
 
 // Agent runs streaming agentic turns against an LLM with a fixed set of tools,
@@ -44,10 +55,11 @@ func turnFromContext(ctx context.Context) *turnRunner {
 // turnRunner holds all mutable state for a single Agent.Run invocation.
 // All steps, tool calls, and event callbacks run sequentially on one goroutine.
 type turnRunner struct {
-	agent    *Agent
-	onEvent  func(models.Event)
-	messages []models.Message
-	step     int
+	agent       *Agent
+	onEvent     func(models.Event)
+	sourceCtxId string
+	messages    []models.Message
+	step        int
 
 	ctxScope         map[string]bool
 	compactRequested bool
@@ -111,6 +123,7 @@ func agentOutputs(items []*models.ToolCall) iter.Seq[models.AgentOutput] {
 }
 
 func (r *turnRunner) initHistory(ctxId string, messages []models.Message) {
+	r.sourceCtxId = ctxId
 	r.allowContext(ctxId)
 	for _, msg := range messages {
 		if tcs, ok := msg.(*models.ToolCalls); ok && tcs != nil {
@@ -141,6 +154,9 @@ func (a *Agent) Run(ctx context.Context, ctxId, prompt string, onEvent func(mode
 	return runner.run(ctx, prompt)
 }
 
+// runWithHistory runs a turn against preloaded history. When ctxId != "",
+// priorMessages must match a.Store.LoadContext(ctxId) so summary caching stays
+// consistent with the stored snapshot.
 func (a *Agent) runWithHistory(ctx context.Context, ctxId string, priorMessages []models.Message, prompt string, onEvent func(models.Event)) string {
 	if ctx.Err() != nil {
 		return ""

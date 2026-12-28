@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -33,6 +34,12 @@ CREATE TABLE IF NOT EXISTS context_messages (
 	kind TEXT NOT NULL,
 	payload TEXT NOT NULL,
 	PRIMARY KEY (context_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS context_summaries (
+	context_id TEXT PRIMARY KEY REFERENCES contexts(id) ON DELETE CASCADE,
+	summary TEXT NOT NULL,
+	created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -237,8 +244,44 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	return messages, nil
 }
 
-// RemoveOldContexts deletes contexts (and their messages via ON DELETE CASCADE)
-// created earlier than now - ttl. Returns the number of deleted contexts.
+// LoadContextSummary returns the cached summary for contextId, or "" if none is cached.
+func (s *Store) LoadContextSummary(contextId string) (string, error) {
+	if contextId == "" {
+		return "", errEmptyContextID
+	}
+	var summary string
+	err := s.db.QueryRow(`SELECT summary FROM context_summaries WHERE context_id = ?`, contextId).Scan(&summary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to query summary for context %q: %w", contextId, err)
+	}
+	return summary, nil
+}
+
+// SaveContextSummary caches a non-empty summary for contextId without
+// overwriting an existing entry so subsequent readers converge on the first
+// stored summary (a losing concurrent writer keeps its own text for its turn).
+func (s *Store) SaveContextSummary(contextId, summary string) error {
+	if contextId == "" {
+		return errEmptyContextID
+	}
+	if strings.TrimSpace(summary) == "" {
+		return errors.New("summary must not be empty")
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO context_summaries (context_id, summary, created_at) VALUES (?, ?, ?) ON CONFLICT(context_id) DO NOTHING`,
+		contextId, summary, time.Now().UnixNano(),
+	); err != nil {
+		return fmt.Errorf("failed to save summary for context %q: %w", contextId, err)
+	}
+	return nil
+}
+
+// RemoveOldContexts deletes contexts (plus their messages and cached summaries
+// via ON DELETE CASCADE) created earlier than now - ttl. Returns the number of
+// deleted contexts.
 func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 	if ttl <= 0 {
 		return 0, nil

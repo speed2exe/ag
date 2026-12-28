@@ -305,3 +305,46 @@ func TestRemoveOldContextsPrunesOrphanedSessions(t *testing.T) {
 		t.Fatalf("GetSession(sess-new) = (%q, %v), want new-ctx", got, err)
 	}
 }
+
+func TestContextSummariesCacheAndCascadeDelete(t *testing.T) {
+	s := openTempStore(t)
+
+	if _, err := s.LoadContextSummary(""); err == nil {
+		t.Fatal(`LoadContextSummary("") succeeded, want error`)
+	}
+	if err := s.SaveContextSummary("", "sum"); err == nil {
+		t.Fatal(`SaveContextSummary("") succeeded, want error`)
+	}
+	if got, err := s.LoadContextSummary("missing"); err != nil || got != "" {
+		t.Fatalf("LoadContextSummary(missing) = (%q, %v), want (\"\", nil)", got, err)
+	}
+	if err := s.SaveContextSummary("missing", "sum"); err == nil {
+		t.Fatal("SaveContextSummary for missing context succeeded, want foreign key error")
+	}
+
+	mustSaveContext(t, s, "ctx-1", &models.UserPrompt{Text: "hi"})
+	if err := s.SaveContextSummary("ctx-1", "   "); err == nil {
+		t.Fatal("SaveContextSummary with whitespace succeeded, want error")
+	}
+	if err := s.SaveContextSummary("ctx-1", "first summary"); err != nil {
+		t.Fatalf("SaveContextSummary first: %v", err)
+	}
+	// Second save must not overwrite the existing cached summary.
+	if err := s.SaveContextSummary("ctx-1", "second summary"); err != nil {
+		t.Fatalf("SaveContextSummary second: %v", err)
+	}
+	if got, err := s.LoadContextSummary("ctx-1"); err != nil || got != "first summary" {
+		t.Fatalf("LoadContextSummary(ctx-1) = (%q, %v), want (\"first summary\", nil)", got, err)
+	}
+
+	if _, err := s.db.Exec(`UPDATE contexts SET created_at = ? WHERE id = ?`, time.Now().Add(-48*time.Hour).UnixNano(), "ctx-1"); err != nil {
+		t.Fatalf("backdate context: %v", err)
+	}
+	if removed, err := s.RemoveOldContexts(24 * time.Hour); err != nil || removed != 1 {
+		t.Fatalf("RemoveOldContexts = (%d, %v), want (1, nil)", removed, err)
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM context_summaries WHERE context_id = ?`, "ctx-1").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("remaining summaries = (%d, %v), want (0, nil)", count, err)
+	}
+}

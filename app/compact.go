@@ -60,12 +60,32 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		return true
 	}
 
-	summary, ok := r.summarize(ctx,
-		promptBeforeLastUserPrompt,
-		"Summarizing messages before last user prompt to reduce context length...",
-		false)
-	if !ok {
-		return false
+	var summary *models.Summary
+	canCache := r.agent.Store != nil && r.sourceCtxId != ""
+	if canCache {
+		if cached, err := r.agent.Store.LoadContextSummary(r.sourceCtxId); err != nil {
+			r.warnf(ctx, "failed to load cached summary for context %s: %v", r.sourceCtxId, err)
+		} else if strings.TrimSpace(cached) != "" {
+			if !r.emit(ctx, &models.Log{Text: "Reusing cached summary for earlier messages."}) {
+				return false
+			}
+			summary = &models.Summary{Text: cached}
+		}
+	}
+	if summary == nil {
+		var ok bool
+		summary, ok = r.summarize(ctx,
+			promptBeforeLastUserPrompt,
+			"Summarizing messages before last user prompt to reduce context length...",
+			false)
+		if !ok {
+			return false
+		}
+		if summary != nil && canCache {
+			if err := r.agent.Store.SaveContextSummary(r.sourceCtxId, summary.Text); err != nil {
+				r.warnf(ctx, "failed to save cached summary for context %s: %v", r.sourceCtxId, err)
+			}
+		}
 	}
 	if summary == nil {
 		// Only take the last MaxMessagesBeforeUserPrompt messages as context,

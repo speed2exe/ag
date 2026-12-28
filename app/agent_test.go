@@ -57,8 +57,11 @@ func newRunner(agent *Agent, msgs ...models.Message) *turnRunner {
 }
 
 type memStore struct {
-	contexts map[string][]models.Message
-	loadErr  error
+	contexts       map[string][]models.Message
+	summaries      map[string]string
+	loadErr        error
+	loadSummaryErr error
+	saveSummaryErr error
 }
 
 func (m *memStore) LoadContext(id string) ([]models.Message, error) {
@@ -77,6 +80,26 @@ func (m *memStore) SaveContext(id string, messages []models.Message) error {
 		m.contexts = make(map[string][]models.Message)
 	}
 	m.contexts[id] = slices.Clone(messages)
+	return nil
+}
+
+func (m *memStore) LoadContextSummary(id string) (string, error) {
+	if m.loadSummaryErr != nil {
+		return "", m.loadSummaryErr
+	}
+	return m.summaries[id], nil
+}
+
+func (m *memStore) SaveContextSummary(id, summary string) error {
+	if m.saveSummaryErr != nil {
+		return m.saveSummaryErr
+	}
+	if m.summaries == nil {
+		m.summaries = make(map[string]string)
+	}
+	if _, exists := m.summaries[id]; !exists {
+		m.summaries[id] = summary
+	}
 	return nil
 }
 
@@ -305,6 +328,149 @@ func TestMaybeSummarizeBeforeUserPromptTrailingMessageRetention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaybeSummarizeBeforeUserPromptCachesAcrossBranches(t *testing.T) {
+	t.Run("reuses cached summary on second branch and preserves raw snapshot", func(t *testing.T) {
+		prior := []models.Message{
+			&models.UserPrompt{Text: "first"},
+			&models.AgentResponse{Text: "middle"},
+			&models.AgentResponse{Text: "trailing question?"},
+		}
+		st := &memStore{contexts: map[string][]models.Message{"ctx-base": slices.Clone(prior)}}
+		model := &fakeModel{callEvents: [][]models.Event{
+			{&models.OutputText{Text: "# Summary\nCached."}},
+			{&models.OutputText{Text: "branch A reply"}},
+			{&models.OutputText{Text: "branch B reply"}},
+		}}
+		agent := &Agent{Model: model, Store: st, MaxMessagesBeforeUserPrompt: 2}
+
+		agent.Run(t.Context(), "ctx-base", "go A", nil)
+		var branchBEvents []models.Event
+		agent.Run(t.Context(), "ctx-base", "go B", func(ev models.Event) { branchBEvents = append(branchBEvents, ev) })
+
+		if len(model.calls) != 3 {
+			t.Fatalf("model calls = %d, want 3 (1 summarize + 2 turns)", len(model.calls))
+		}
+		if st.summaries["ctx-base"] != "# Summary\nCached." {
+			t.Fatalf("cached summary = %q, want %q", st.summaries["ctx-base"], "# Summary\nCached.")
+		}
+		if len(st.contexts["ctx-base"]) != len(prior) {
+			t.Fatalf("raw snapshot len = %d, want %d", len(st.contexts["ctx-base"]), len(prior))
+		}
+		// Both branch turns see [Summary, trailing AgentResponse, UserPrompt].
+		for _, idx := range []int{1, 2} {
+			msgs := model.calls[idx].messages
+			if len(msgs) != 3 {
+				t.Fatalf("call %d len(messages) = %d, want 3", idx, len(msgs))
+			}
+			if s, ok := msgs[0].(*models.Summary); !ok || s.Text != "# Summary\nCached." {
+				t.Fatalf("call %d messages[0] = %#v, want cached Summary", idx, msgs[0])
+			}
+			if a, ok := msgs[1].(*models.AgentResponse); !ok || a.Text != "trailing question?" {
+				t.Fatalf("call %d messages[1] = %#v, want trailing AgentResponse", idx, msgs[1])
+			}
+		}
+		reusedLog := slices.ContainsFunc(branchBEvents, func(ev models.Event) bool {
+			l, ok := ev.(*models.Log)
+			return ok && strings.Contains(l.Text, "Reusing cached summary")
+		})
+		if !reusedLog {
+			t.Fatal("expected branch B to emit cached summary reuse log")
+		}
+		if slices.ContainsFunc(branchBEvents, func(ev models.Event) bool { _, ok := ev.(*models.Summary); return ok }) {
+			t.Fatal("expected branch B not to re-emit Summary events on cache hit")
+		}
+		// Higher threshold bypasses cached summary and uses raw history.
+		agent.MaxMessagesBeforeUserPrompt = 10
+		model.callEvents = append(model.callEvents, []models.Event{&models.OutputText{Text: "branch C reply"}})
+		agent.Run(t.Context(), "ctx-base", "go C", nil)
+		if got := len(model.calls[3].messages); got != len(prior)+1 {
+			t.Fatalf("branch C len(messages) = %d, want %d (raw history + prompt)", got, len(prior)+1)
+		}
+		// runWithHistory (used by resumed subagents) shares the same cache.
+		agent.MaxMessagesBeforeUserPrompt = 2
+		model.callEvents = append(model.callEvents, []models.Event{&models.OutputText{Text: "subagent reply"}})
+		agent.runWithHistory(t.Context(), "ctx-base", slices.Clone(prior), "go sub", nil)
+		if len(model.calls) != 5 {
+			t.Fatalf("model calls after runWithHistory = %d, want 5 (cache hit)", len(model.calls))
+		}
+	})
+
+	t.Run("ignores whitespace-only cached summary", func(t *testing.T) {
+		st := &memStore{
+			contexts: map[string][]models.Message{
+				"ctx-base": {
+					&models.UserPrompt{Text: "first"},
+					&models.AgentResponse{Text: "second"},
+					&models.AgentResponse{Text: "third"},
+				},
+			},
+			summaries: map[string]string{"ctx-base": "   \n\t  "},
+		}
+		model := &fakeModel{callEvents: [][]models.Event{
+			{&models.OutputText{Text: "# Fresh Summary"}},
+			{&models.OutputText{Text: "reply"}},
+		}}
+		agent := &Agent{Model: model, Store: st, MaxMessagesBeforeUserPrompt: 2}
+		agent.Run(t.Context(), "ctx-base", "next", nil)
+		if len(model.calls) != 2 {
+			t.Fatalf("model calls = %d, want 2 (re-summarized)", len(model.calls))
+		}
+		if s, ok := model.calls[1].messages[0].(*models.Summary); !ok || s.Text != "# Fresh Summary" {
+			t.Fatalf("messages[0] = %#v, want fresh summary", model.calls[1].messages[0])
+		}
+	})
+
+	t.Run("does not cache tail-trim fallback on summarize failure", func(t *testing.T) {
+		st := &memStore{contexts: map[string][]models.Message{
+			"ctx-base": {
+				&models.UserPrompt{Text: "first"},
+				&models.AgentResponse{Text: "second"},
+				&models.AgentResponse{Text: "third"},
+			},
+		}}
+		model := &fakeModel{callEvents: [][]models.Event{
+			{&models.OutputErr{Err: "boom"}},
+			{&models.OutputText{Text: "reply"}},
+		}}
+		agent := &Agent{Model: model, Store: st, MaxMessagesBeforeUserPrompt: 2}
+		agent.Run(t.Context(), "ctx-base", "next", nil)
+		if len(st.summaries) != 0 {
+			t.Fatalf("unexpected cached summaries after failure: %+v", st.summaries)
+		}
+	})
+
+	t.Run("warns and falls back to model when summary store errors", func(t *testing.T) {
+		st := &memStore{
+			contexts: map[string][]models.Message{
+				"ctx-base": {
+					&models.UserPrompt{Text: "first"},
+					&models.AgentResponse{Text: "second"},
+					&models.AgentResponse{Text: "third"},
+				},
+			},
+			loadSummaryErr: errors.New("read fail"),
+			saveSummaryErr: errors.New("write fail"),
+		}
+		model := &fakeModel{callEvents: [][]models.Event{
+			{&models.OutputText{Text: "# Summary"}},
+			{&models.OutputText{Text: "reply"}},
+		}}
+		agent := &Agent{Model: model, Store: st, MaxMessagesBeforeUserPrompt: 2}
+		var warns []string
+		agent.Run(t.Context(), "ctx-base", "next", func(ev models.Event) {
+			if l, ok := ev.(*models.Log); ok && l.Warn {
+				warns = append(warns, l.Text)
+			}
+		})
+		if len(model.calls) != 2 {
+			t.Fatalf("model calls = %d, want 2", len(model.calls))
+		}
+		if len(warns) != 2 {
+			t.Fatalf("warnings = %v, want 2 (load + save)", warns)
+		}
+	})
 }
 
 func TestTurnContextScopeSeedingAndIsolation(t *testing.T) {
