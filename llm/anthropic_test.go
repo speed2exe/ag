@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -82,8 +83,8 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	}
 
 	var c anthropicClient
-	c.thoughts.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "thought1")})
-	c.thoughts.put("c2", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig2", "thought2")})
+	c.thoughts.put("c1", []anthropicThought{{block: anthropic.NewThinkingBlock("sig1", "thought1")}})
+	c.thoughts.put("c2", []anthropicThought{{block: anthropic.NewThinkingBlock("sig2", "thought2")}})
 	msgsWithThoughts := c.toAnthropicMessages([]models.Message{
 		&models.UserPrompt{Text: "run"},
 		&models.ToolCalls{Items: []*models.ToolCall{
@@ -98,6 +99,67 @@ func TestAnthropicEmptyToolResultAndCanEnableThinking(t *testing.T) {
 	asst := msgsWithThoughts[1].Content
 	if len(asst) != 4 || asst[0].OfThinking == nil || asst[1].OfToolUse == nil || asst[2].OfThinking == nil || asst[3].OfToolUse == nil {
 		t.Fatalf("unexpected interleaved block order: %+v", asst)
+	}
+}
+
+func TestAnthropicReplaysThoughtsAroundText(t *testing.T) {
+	tests := []struct {
+		name   string
+		stream []string // "text" or the thinking content
+		want   []string
+	}{
+		{"think text call", []string{"A", "text"}, []string{"A", "text", "call"}},
+		{"think text think call", []string{"A", "text", "B"}, []string{"A", "text", "B", "call"}},
+		{"think think text think call", []string{"A", "B", "text", "C"}, []string{"A", "B", "text", "C", "call"}},
+		// The turn must begin with a thought for thinking to stay enabled.
+		{"text think call", []string{"text", "A"}, []string{"A", "text", "call"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c anthropicClient
+			state := anthropicStreamState{thoughts: &c.thoughts, send: func(models.Event) {}}
+			handle := func(event string) {
+				t.Helper()
+				var ev anthropic.MessageStreamEventUnion
+				if err := json.Unmarshal([]byte(event), &ev); err != nil {
+					t.Fatalf("unmarshal event: %v", err)
+				}
+				state.handleEvent(ev)
+			}
+			for _, block := range tt.stream {
+				if block == "text" {
+					handle(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+					handle(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"text"}}`)
+				} else {
+					handle(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"` + block + `","signature":"sig"}}`)
+				}
+				handle(`{"type":"content_block_stop","index":0}`)
+			}
+			handle(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"bash","input":{}}}`)
+
+			msgs := c.toAnthropicMessages([]models.Message{
+				&models.UserPrompt{Text: "go"},
+				&models.AgentResponse{Text: "text"},
+				&models.ToolCalls{Items: []*models.ToolCall{{CallId: "c1", Name: "bash", Args: "{}", Result: "ok"}}},
+			}, true)
+			var got []string
+			for _, b := range msgs[1].Content {
+				switch {
+				case b.OfThinking != nil:
+					got = append(got, b.OfThinking.Thinking)
+				case b.OfText != nil:
+					got = append(got, b.OfText.Text)
+				case b.OfToolUse != nil:
+					got = append(got, "call")
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("replayed order = %v, want %v", got, tt.want)
+			}
+			if !canEnableThinking(msgs) {
+				t.Fatal("canEnableThinking = false, want true")
+			}
+		})
 	}
 }
 
@@ -123,7 +185,7 @@ func TestCanEnableThinkingWithCoalescedUserTextAfterToolCalls(t *testing.T) {
 
 	// With cached thinking block present, canEnableThinking must return true.
 	var c anthropicClient
-	c.thoughts.put("c1", []anthropic.ContentBlockParamUnion{anthropic.NewThinkingBlock("sig1", "planning")})
+	c.thoughts.put("c1", []anthropicThought{{block: anthropic.NewThinkingBlock("sig1", "planning")}})
 	if !canEnableThinking(c.toAnthropicMessages(history, true)) {
 		t.Fatal("expected canEnableThinking=true when active tool_use has thinking with trailing user text")
 	}
@@ -160,7 +222,7 @@ func TestGenerateStreamSSE(t *testing.T) {
 		&models.TokenUsage{InputTokens: 175, InputTokensCached: 25, OutputTokens: 42, OutputTokensReasoning: 10},
 	)
 	// Verify thinking block was cached for call_1 so next turn preserves it.
-	if cached := c.thoughts.get("call_1"); len(cached) != 1 || cached[0].OfThinking == nil {
+	if cached := c.thoughts.get("call_1"); len(cached) != 1 || cached[0].block.OfThinking == nil {
 		t.Fatalf("expected cached thinking block for call_1, got blocks=%+v", cached)
 	}
 }
