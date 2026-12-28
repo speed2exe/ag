@@ -225,9 +225,9 @@ func TestSendValidationInterceptorRejectsBeforeExecutionAndPreservesRefs(t *test
 
 func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	exec := newAgentExecutor(nil, nil, []string{"text/plain"})
-	ctx, cleanup, ok := exec.startRun(t.Context(), "t1")
-	if !ok {
-		t.Fatal("startRun failed")
+	ctx, cleanup, err := exec.startRun(t.Context(), "t1")
+	if err != nil {
+		t.Fatalf("startRun failed: %v", err)
 	}
 	go func() {
 		<-ctx.Done()
@@ -239,8 +239,8 @@ func TestExecutorShutdownCancelsAndDrainsActiveRuns(t *testing.T) {
 	if !errors.Is(context.Cause(ctx), errServerShuttingDown) {
 		t.Fatalf("context.Cause(ctx) = %v, want errServerShuttingDown", context.Cause(ctx))
 	}
-	if _, _, ok := exec.startRun(t.Context(), "t2"); ok {
-		t.Fatal("expected startRun to reject after shutdown")
+	if _, _, err := exec.startRun(t.Context(), "t2"); !errors.Is(err, errServerShuttingDown) {
+		t.Fatalf("startRun after shutdown err = %v, want errServerShuttingDown", err)
 	}
 }
 
@@ -300,12 +300,12 @@ func TestNewWithNilStoreDoesNotSetTypedNilSessionStore(t *testing.T) {
 
 func TestStartRunRejectsDuplicateActiveTaskID(t *testing.T) {
 	exec := newAgentExecutor(nil, nil, []string{"text/plain"})
-	_, cleanup, ok := exec.startRun(t.Context(), "dup-task")
-	if !ok {
-		t.Fatal("first startRun failed")
+	_, cleanup, err := exec.startRun(t.Context(), "dup-task")
+	if err != nil {
+		t.Fatalf("first startRun failed: %v", err)
 	}
 	defer cleanup()
-	if _, _, ok := exec.startRun(t.Context(), "dup-task"); ok {
-		t.Fatal("expected duplicate active taskID to be rejected")
+	if _, _, err := exec.startRun(t.Context(), "dup-task"); err == nil || errors.Is(err, errServerShuttingDown) {
+		t.Fatalf("duplicate startRun err = %v, want non-shutdown error", err)
 	}
 }

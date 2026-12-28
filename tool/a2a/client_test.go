@@ -263,6 +263,15 @@ func TestParseAgentCard(t *testing.T) {
 				ProtocolVersion: a2av0.Version,
 			},
 		},
+		{
+			name: "legacy v0.3 card with empty supportedInterfaces and mention in description",
+			body: `{"name": "legacy-agent", "description": "no supportedInterfaces yet", "url": "https://example.com/v0/jsonrpc", "supportedInterfaces": []}`,
+			want: a2acore.AgentInterface{
+				URL:             "https://example.com/v0/jsonrpc",
+				ProtocolBinding: a2acore.TransportProtocolJSONRPC,
+				ProtocolVersion: a2av0.Version,
+			},
+		},
 	}
 
 	for _, tc := range tests {

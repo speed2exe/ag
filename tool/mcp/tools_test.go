@@ -142,14 +142,16 @@ func TestURLRoundTripperValidationAndHeaders(t *testing.T) {
 		t.Fatalf("headers = (Authorization=%q, Accept=%q), want (Bearer secret, text/event-stream)", gotAuth, gotAccept)
 	}
 
-	// Reject cross-host, disallowed scheme, and HTTPS->HTTP downgrade.
+	// Reject cross-host, cross-port, disallowed scheme, and HTTPS->HTTP downgrade.
 	httpsRT := &urlRoundTripper{baseHost: u.Hostname(), requireTLS: true}
+	portRT := &urlRoundTripper{baseHost: u.Hostname(), basePort: effectivePort(u)}
 	for _, tc := range []struct {
 		name string
 		rt   *urlRoundTripper
 		raw  string
 	}{
 		{"cross-host", rt, "http://evil.example/rpc"},
+		{"cross-port", portRT, "http://" + u.Hostname() + ":1/rpc"},
 		{"file scheme", rt, "file:///etc/passwd"},
 		{"https downgrade", httpsRT, srv.URL + "/rpc"},
 	} {

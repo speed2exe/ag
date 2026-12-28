@@ -29,9 +29,8 @@ var (
 		return style
 	}()
 
-	rendererMu   sync.Mutex
-	cachedWidth  = -1
-	cachedRender *glamour.TermRenderer
+	rendererMu    sync.Mutex
+	rendererCache = map[int]*glamour.TermRenderer{}
 )
 
 func fencedCodeBlock(lang, body string) string {
@@ -45,15 +44,19 @@ func fencedCodeBlock(lang, body string) string {
 func renderWithGlamour(width int, s string) (string, error) {
 	rendererMu.Lock()
 	defer rendererMu.Unlock()
-	if cachedRender == nil || cachedWidth != width {
-		r, err := glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
+	r, ok := rendererCache[width]
+	if !ok {
+		var err error
+		r, err = glamour.NewTermRenderer(glamour.WithStyles(markdownStyle), glamour.WithWordWrap(width))
 		if err != nil {
 			return "", fmt.Errorf("failed to initialize markdown renderer: %w", err)
 		}
-		cachedRender = r
-		cachedWidth = width
+		if len(rendererCache) >= 8 {
+			clear(rendererCache)
+		}
+		rendererCache[width] = r
 	}
-	rendered, err := cachedRender.Render(s)
+	rendered, err := r.Render(s)
 	if err != nil {
 		return "", fmt.Errorf("failed to render markdown: %w", err)
 	}
@@ -91,6 +94,14 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 
 // trimANSISpace trims trailing (and optionally leading) whitespace from s while
 // keeping surrounding ANSI escape sequences intact.
+func csiEnd(s string, i int) (int, bool) {
+	if i+1 < len(s) && s[i] == '\x1b' && s[i+1] == '[' {
+		end, _ := scanCSI(s, i+2)
+		return end, true
+	}
+	return i, false
+}
+
 func trimANSISpace(s string, trimLeft bool) string {
 	var leading strings.Builder
 	start, lastEnd := 0, -1
@@ -98,8 +109,7 @@ func trimANSISpace(s string, trimLeft bool) string {
 		start = -1
 	}
 	for i := 0; i < len(s); {
-		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			end, _ := scanCSI(s, i+2)
+		if end, ok := csiEnd(s, i); ok {
 			if start == -1 {
 				leading.WriteString(s[i:end])
 			}
@@ -120,8 +130,7 @@ func trimANSISpace(s string, trimLeft bool) string {
 	}
 	var trailing strings.Builder
 	for i := lastEnd; i < len(s); {
-		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			end, _ := scanCSI(s, i+2)
+		if end, ok := csiEnd(s, i); ok {
 			seq := s[i:end]
 			trailing.WriteString(seq)
 			if seq == reset || seq == "\x1b[m" {
@@ -130,8 +139,7 @@ func trimANSISpace(s string, trimLeft bool) string {
 			i = end
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		i += size
+		i++
 	}
 	if leading.Len() == start && lastEnd+trailing.Len() == len(s) {
 		return s

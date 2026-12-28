@@ -46,14 +46,9 @@ func (c *geminiClient) GenerateStream(
 	opts GenerateOptions,
 	emit func(models.Event),
 ) {
-	if ctx.Err() != nil || emit == nil {
-		return
-	}
-	steps := c.toSteps(messages)
-	runStream(ctx, emit, func(send eventSender) error {
-		if len(steps) == 0 {
-			return errors.New("no non-empty messages to send to Gemini API")
-		}
+	runStreamFor(ctx, emit, "Gemini", func() []interactions.Step {
+		return c.toSteps(messages)
+	}, func(steps []interactions.Step, send eventSender) error {
 		if opts.EphemeralSuffix != "" {
 			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(opts.EphemeralSuffix)}))
 		}

@@ -39,9 +39,12 @@ func sanitizeANSI(s string, keepSGR bool) string {
 		)
 		switch {
 		case c == '\x1b':
-			if i+1 < len(s) {
-				code = rune(s[i+1])
+			if i+1 >= len(s) {
+				drop(i, i+1)
+				i++
+				continue
 			}
+			code = rune(s[i+1])
 			body = i + 2
 		case c < 0x80:
 			if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f {

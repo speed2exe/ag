@@ -3,6 +3,7 @@ package a2aserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"log/slog"
 	"maps"
@@ -70,9 +71,9 @@ func (e *agentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 }
 
 func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorContext, yield func(a2a.Event, error) bool) {
-	runCtx, cleanupRun, ok := e.startRun(ctx, execCtx.TaskID)
-	if !ok {
-		yield(nil, errServerShuttingDown)
+	runCtx, cleanupRun, err := e.startRun(ctx, execCtx.TaskID)
+	if err != nil {
+		yield(nil, err)
 		return
 	}
 	defer cleanupRun()
@@ -148,9 +149,10 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	}
 
 	var prevAgCtxID string
+	var sessionLoadErr error
 	if e.sessions != nil {
-		if prevAgCtxID, err = e.sessions.GetSession(sessionKey); err != nil {
-			slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", err)
+		if prevAgCtxID, sessionLoadErr = e.sessions.GetSession(sessionKey); sessionLoadErr != nil {
+			slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", sessionLoadErr)
 		}
 	}
 
@@ -160,7 +162,8 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		return
 	}
 
-	if !sink.failed() && nextAgCtxID != "" && e.sessions != nil {
+	// Skip SaveSession when GetSession failed so a transient error does not orphan prior history.
+	if sessionLoadErr == nil && sink.err == nil && nextAgCtxID != "" && e.sessions != nil {
 		if err := e.sessions.SaveSession(sessionKey, nextAgCtxID); err != nil {
 			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 		}
@@ -186,11 +189,14 @@ func (e *agentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorCont
 	}
 }
 
-func (e *agentExecutor) startRun(ctx context.Context, taskID a2a.TaskID) (context.Context, func(), bool) {
+func (e *agentExecutor) startRun(ctx context.Context, taskID a2a.TaskID) (context.Context, func(), error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.shuttingDown || e.active[taskID] != nil {
-		return nil, nil, false
+	if e.shuttingDown {
+		return nil, nil, errServerShuttingDown
+	}
+	if e.active[taskID] != nil {
+		return nil, nil, fmt.Errorf("task %q is already executing", taskID)
 	}
 	runCtx, cancel := context.WithCancelCause(ctx)
 	run := &activeRun{cancel: cancel, done: make(chan struct{})}
@@ -198,12 +204,10 @@ func (e *agentExecutor) startRun(ctx context.Context, taskID a2a.TaskID) (contex
 	return runCtx, func() {
 		cancel(nil)
 		e.mu.Lock()
-		if e.active[taskID] == run {
-			delete(e.active, taskID)
-		}
+		delete(e.active, taskID)
 		e.mu.Unlock()
 		close(run.done)
-	}, true
+	}, nil
 }
 
 // shutdown rejects new executions, cancels all active runs, and waits for them
@@ -241,7 +245,7 @@ type keyedLockEntry struct {
 	refs int
 }
 
-// keyedLock provides FIFO per-key context-aware mutual exclusion so operations
+// keyedLock provides serialized per-key context-aware mutual exclusion so operations
 // on the same key are serialized without blocking unrelated keys or waking all
 // waiters on release.
 type keyedLock struct {
@@ -269,7 +273,7 @@ func (k *keyedLock) lock(ctx context.Context, key string) (func(), error) {
 	releaseRef := func() {
 		k.mu.Lock()
 		entry.refs--
-		if entry.refs == 0 && k.entries[key] == entry {
+		if entry.refs == 0 {
 			delete(k.entries, key)
 		}
 		k.mu.Unlock()

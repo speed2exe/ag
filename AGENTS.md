@@ -113,7 +113,7 @@ go build ./... && go vet ./... && go test -race ./...
     providers panic and `SaveContext` returns an error on unknown message types.
   - New `models.Event` types should be checked against `app/agent.go`
     (`runModelStep`), `render/event_printer.go` (`EventPrinter`), and
-    `a2aserver/executor.go` (`artifactSink`).
+    `a2aserver/sink.go` (`artifactSink`).
 - **Adding a built-in tool**: Define any cross-package name constant or I/O
   structs in `models/models.go`, build standalone local tools with
   `tool.NewJSONTool` in `tool/builtin/` (or colocate turn/runtime-coupled tools

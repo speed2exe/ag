@@ -200,6 +200,7 @@ static const char *ag_lua_pcall(lua_State *L, int nargs, int nresults) {
 import "C"
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -288,12 +289,7 @@ package.searchers[2] = function(name)
 end
 `
 
-const luaProbeModuleScript = `
-local mod_name = ...
-local require, type, error = require, type, error
-if package.loaded[mod_name] ~= nil then
-	error("module name conflicts with Lua standard library", 0)
-end
+const luaLoadModulePrefix = `local require, type, error = require, type, error
 local m = require(mod_name)
 if type(m) ~= 'table' then
 	error("module must return a table", 0)
@@ -301,7 +297,13 @@ end
 if type(m.call) ~= 'function' then
 	error("module field 'call' must be a function", 0)
 end
-local name, desc, schema = m.name, m.description, m.input_schema
+`
+
+const luaProbeModuleScript = `local mod_name = ...
+if package.loaded[mod_name] ~= nil then
+	error("module name conflicts with Lua standard library", 0)
+end
+` + luaLoadModulePrefix + `local name, desc, schema = m.name, m.description, m.input_schema
 if name ~= nil and type(name) ~= 'string' then
 	error("module field 'name' must be a string", 0)
 end
@@ -314,18 +316,8 @@ end
 return name, desc, schema
 `
 
-const luaCallModuleScript = `
-local mod_name, args = ...
-local require, type, error = require, type, error
-local m = require(mod_name)
-if type(m) ~= 'table' then
-	error("module must return a table", 0)
-end
-local call = m.call
-if type(call) ~= 'function' then
-	error("module field 'call' must be a function", 0)
-end
-return call(args)
+const luaCallModuleScript = `local mod_name, args = ...
+` + luaLoadModulePrefix + `return m.call(args)
 `
 
 var emptyCChar C.char
@@ -375,22 +367,23 @@ func withLuaSession[T any](ctx context.Context, pkgPath string, fn func(sess *C.
 	return fn(sess)
 }
 
-func runLuaChunk(ctx context.Context, state *C.lua_State, name, script string, nargs, nresults C.int, pushArgs func() error) error {
+func runLuaChunk(ctx context.Context, state *C.lua_State, name, script string, nargs, nresults C.int, pushArgs func(*C.lua_State) error) error {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
 
-	if errMsg := C.ag_lua_load(state, cName, cStringPtr(script), C.size_t(len(script))); errMsg != nil {
+	errMsg := C.ag_lua_load(state, cName, cStringPtr(script), C.size_t(len(script)))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if errMsg != nil {
 		return errors.New(C.GoString(errMsg))
 	}
 	if pushArgs != nil {
-		if err := pushArgs(); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
+		if err := pushArgs(state); err != nil {
+			return cmp.Or(ctx.Err(), err)
 		}
 	}
-	errMsg := C.ag_lua_pcall(state, nargs, nresults)
+	errMsg = C.ag_lua_pcall(state, nargs, nresults)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -419,54 +412,31 @@ func readLuaFile(file *C.FILE) (string, error) {
 	return string(buf), nil
 }
 
-func captureLuaOutput(ctx context.Context, sess *C.ag_lua_session) (stdout, stderr string, result any, err error) {
-	result, err = captureLuaResult(ctx, sess.state)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", "", nil, ctx.Err()
-		}
-		return "", "", nil, fmt.Errorf("failed to capture Lua result: %w", err)
-	}
-	stdout, err = readLuaFile(sess.streams[C.AG_STREAM_STDOUT])
-	if err != nil {
-		return "", "", nil, err
-	}
-	stderr, err = readLuaFile(sess.streams[C.AG_STREAM_STDERR])
-	if err != nil {
-		return "", "", nil, err
-	}
-	return stdout, stderr, result, nil
-}
-
 func runLuaOutput(
 	ctx context.Context,
 	pkgPath, chunkName, script string,
 	nargs C.int,
 	errPrefix string,
-	pushArgs func(state *C.lua_State) error,
-) (stdout, stderr string, result any, err error) {
-	type luaExecResult struct {
-		stdout, stderr string
-		result         any
-	}
-	res, err := withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (luaExecResult, error) {
-		var push func() error
-		if pushArgs != nil {
-			push = func() error { return pushArgs(sess.state) }
+	pushArgs func(*C.lua_State) error,
+) (*models.LuaOutput, error) {
+	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*models.LuaOutput, error) {
+		if err := runLuaChunk(ctx, sess.state, chunkName, script, nargs, C.LUA_MULTRET, pushArgs); err != nil {
+			return nil, cmp.Or(ctx.Err(), fmt.Errorf("%s: %w", errPrefix, err))
 		}
-		if err := runLuaChunk(ctx, sess.state, chunkName, script, nargs, C.LUA_MULTRET, push); err != nil {
-			if ctx.Err() != nil {
-				return luaExecResult{}, ctx.Err()
-			}
-			return luaExecResult{}, fmt.Errorf("%s: %w", errPrefix, err)
-		}
-		stdout, stderr, result, err := captureLuaOutput(ctx, sess)
+		result, err := captureLuaResult(ctx, sess.state)
 		if err != nil {
-			return luaExecResult{}, err
+			return nil, cmp.Or(ctx.Err(), fmt.Errorf("failed to capture Lua result: %w", err))
 		}
-		return luaExecResult{stdout: stdout, stderr: stderr, result: result}, nil
+		stdout, err := readLuaFile(sess.streams[C.AG_STREAM_STDOUT])
+		if err != nil {
+			return nil, err
+		}
+		stderr, err := readLuaFile(sess.streams[C.AG_STREAM_STDERR])
+		if err != nil {
+			return nil, err
+		}
+		return &models.LuaOutput{Stdout: stdout, Stderr: stderr, Result: result}, nil
 	})
-	return res.stdout, res.stderr, res.result, err
 }
 
 func executeLua(ctx context.Context, pkgPath string, input *models.LuaInput) (*models.LuaOutput, error) {
@@ -474,11 +444,7 @@ func executeLua(ctx context.Context, pkgPath string, input *models.LuaInput) (*m
 	if strings.IndexByte(input.Name, 0) >= 0 {
 		return nil, errors.New("Lua script name contains a NUL byte")
 	}
-	stdout, stderr, result, err := runLuaOutput(ctx, pkgPath, input.Name, input.Script, 0, "failed to execute Lua script", nil)
-	if err != nil {
-		return nil, err
-	}
-	return &models.LuaOutput{Stdout: stdout, Stderr: stderr, Result: result}, nil
+	return runLuaOutput(ctx, pkgPath, input.Name, input.Script, 0, "failed to execute Lua script", nil)
 }
 
 type luaModuleMeta struct {
@@ -489,8 +455,8 @@ type luaModuleMeta struct {
 
 func probeLuaModule(ctx context.Context, pkgPath, modName string) (*luaModuleMeta, error) {
 	return withLuaSession(ctx, pkgPath, func(sess *C.ag_lua_session) (*luaModuleMeta, error) {
-		if err := runLuaChunk(ctx, sess.state, "=probe", luaProbeModuleScript, 1, 3, func() error {
-			C.lua_pushlstring(sess.state, cStringPtr(modName), C.size_t(len(modName)))
+		if err := runLuaChunk(ctx, sess.state, "=probe", luaProbeModuleScript, 1, 3, func(state *C.lua_State) error {
+			C.lua_pushlstring(state, cStringPtr(modName), C.size_t(len(modName)))
 			return nil
 		}); err != nil {
 			return nil, err
@@ -539,13 +505,9 @@ func probeLuaModule(ctx context.Context, pkgPath, modName string) (*luaModuleMet
 	})
 }
 
-func executeLuaModuleFunc(ctx context.Context, pkgPath, modName string, args []byte) (*luaFuncOutput, error) {
-	stdout, stderr, result, err := runLuaOutput(ctx, pkgPath, "=call", luaCallModuleScript, 2, "failed to execute Lua function "+modName, func(state *C.lua_State) error {
+func executeLuaModuleFunc(ctx context.Context, pkgPath, modName string, args []byte) (*models.LuaOutput, error) {
+	return runLuaOutput(ctx, pkgPath, "=call", luaCallModuleScript, 2, "failed to execute Lua function "+modName, func(state *C.lua_State) error {
 		C.lua_pushlstring(state, cStringPtr(modName), C.size_t(len(modName)))
 		return pushLuaJSONObject(ctx, state, args)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return &luaFuncOutput{Stdout: stdout, Stderr: stderr, Result: result}, nil
 }

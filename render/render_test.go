@@ -291,6 +291,19 @@ func TestRewriteFnArgsPreservesLuaIndentAndStderrTrim(t *testing.T) {
 		}
 	})
 
+	t.Run("empty command skips rewrite", func(t *testing.T) {
+		var buf bytes.Buffer
+		ep := NewEventPrinter(NewPrinter(&buf))
+		ep.toolCallName = models.BashToolName
+		ep.rewriteBuf.WriteString(`{"command":"   "}`)
+		if ep.rewriteFnArgs() {
+			t.Fatalf("expected rewriteFnArgs to return false for whitespace command, wrote %q", buf.String())
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("expected no output when rewrite skipped, wrote %q", buf.String())
+		}
+	})
+
 	t.Run("formatCommandOutput trims stderr trailing newline", func(t *testing.T) {
 		got := formatCommandOutput(1, "boom\n", "", nil)
 		if strings.Contains(got, "boom\n") {

@@ -163,6 +163,7 @@ func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string
 		return nil, fmt.Errorf("unexpected positional argument: %s", fs.Arg(0))
 	}
 
+	// Keyed by pointer-comparable flag.Value so shorthands sharing the same Value (via fs.Var) match their long flag.
 	cliSet := map[flag.Value]bool{}
 	fs.Visit(func(f *flag.Flag) { cliSet[f.Value] = true })
 
@@ -191,7 +192,7 @@ func parse(progName string, a2aServer bool, argv []string, lookupEnv func(string
 		return nil, errors.New("missing required setting: --llm-provider or environment variable AG_LLM_PROVIDER")
 	}
 
-	if !a2aServer && p.CLI.SessionKey != "" && p.CLI.ContextID != "" {
+	if p.CLI.SessionKey != "" && p.CLI.ContextID != "" {
 		return nil, errors.New("cannot specify both --session-key (AG_SESSION_KEY) and --context-id (AG_CONTEXT_ID); use one or the other")
 	}
 
@@ -262,7 +263,7 @@ func (l *LLMSettings) registerFlags(fs *flag.FlagSet) {
 	fs.StringVar(&l.AnthropicAPIKey, "anthropic-api-key", "", "Anthropic API key (falls back to ANTHROPIC_API_KEY)")
 	fs.StringVar(&l.AnthropicModel, "anthropic-model", "", "Anthropic model name, e.g. glm-5")
 	fs.StringVar(&l.OpenAIBaseURL, "openai-base-url", "", "OpenAI-compatible API base URL")
-	fs.StringVar(&l.OpenAIAPIKey, "openai-api-key", "", "OpenAI API key")
+	fs.StringVar(&l.OpenAIAPIKey, "openai-api-key", "", "OpenAI API key (falls back to OPENAI_API_KEY)")
 	fs.StringVar(&l.OpenAIModel, "openai-model", "", "OpenAI model name, e.g. gpt-4o")
 	fs.StringVar(&l.GeminiBaseURL, "gemini-base-url", "", "Gemini API base URL")
 	fs.StringVar(&l.GeminiAPIKey, "gemini-api-key", "", "Gemini API key (falls back to GEMINI_API_KEY / GOOGLE_API_KEY)")
@@ -277,7 +278,7 @@ func (c *CLISettings) registerFlags(fs *flag.FlagSet) {
 		"Context ID from a previous run, to continue a prior conversation")
 	fs.Var(fs.Lookup("context-id").Value, "c", "Shorthand for --context-id")
 	fs.IntVar(&c.HistoryMaxCount, "history-max-count", 128,
-		"Maximum number of historical user input to keep")
+		"Maximum number of historical user inputs to keep (0 disables recording, < 0 is unlimited)")
 	fs.BoolVar(&c.BellOnDone, "bell-on-done", true,
 		"Ring the terminal bell when an interactive response finishes")
 }

@@ -1,4 +1,3 @@
-
 STOP. Do not continue the task above. Your only job now is to write a progress
 checkpoint for it. Do not call any tools; reply with text only.
 
@@ -6,8 +5,7 @@ checkpoint for it. Do not call any tools; reply with text only.
 The active task is the most recent user request before this message (not this
 message). User-role messages starting with "# Progress checkpoint",
 "# Summary of earlier conversation", or "# Compacted conversation context" were
-written automatically by an earlier
-summarizer; they are never the active request. The agent will keep everything
+written automatically by an earlier summarizer; they are never the active request. The agent will keep everything
 up to and including that request. Every message after it (the agent's replies,
 tool calls and tool results) will be deleted and replaced by your checkpoint,
 delivered as a user message. The agent will then continue working from it.

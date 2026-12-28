@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -115,4 +116,15 @@ func TestLoadSkillSkipsNonUTF8FilePath(t *testing.T) {
 	if !strings.Contains(strings.Join(logs, ""), "warning:") {
 		t.Fatalf("expected warning log for skipped non-UTF-8 skill, got %v", logs)
 	}
+}
+
+func TestFromSkillsConcurrentNoRace(t *testing.T) {
+	input := []*Skill{{FilePath: "/tmp/a/SKILL.md", Frontmatter: map[string]any{"name": "a"}}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_ = FromSkills(input, nil)
+		})
+	}
+	wg.Wait()
 }

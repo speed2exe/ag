@@ -8,82 +8,38 @@ package readline
 #cgo pkg-config: readline
 
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <readline/readline.h>
 #include <readline/history.h>
-#include <signal.h>
-#include <stdatomic.h>
 #include <unistd.h>
 
 enum {
 	AG_SIG_INT   = 1 << 0,
 	AG_SIG_TERM  = 1 << 1,
 	AG_SIG_WINCH = 1 << 2,
-	AG_SIG_ABORT = AG_SIG_INT | AG_SIG_TERM,
 };
 
-static atomic_int got_sigs = 0;
+// Guarded by Go's mu mutex (only one ReadLine call runs at a time).
 static int sig_pipe_read = -1;
-static atomic_int sig_pipe_write = -1;
+static int pending_sigs = 0;
+static int handled_abort = 0;
 
-static const int handled_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGWINCH};
-#define HANDLED_SIGNAL_COUNT (sizeof(handled_signals) / sizeof(handled_signals[0]))
-
-// Initializes a process-lifetime non-blocking self-pipe used to wake poll()
-// immediately when a signal is delivered to any Go OS thread. Kept open for
-// process lifetime so an in-flight signal handler can never write to a reused fd.
-static void init_sig_pipe(void) {
-	if (sig_pipe_read >= 0) {
-		return;
-	}
-	int fds[2];
-	if (pipe(fds) != 0) {
-		return;
-	}
-	for (int i = 0; i < 2; i++) {
-		int fl = fcntl(fds[i], F_GETFL, 0);
-		if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) != 0) {
-			close(fds[0]);
-			close(fds[1]);
-			return;
-		}
-		int fdfl = fcntl(fds[i], F_GETFD, 0);
-		if (fdfl >= 0) {
-			fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
-		}
-	}
-	sig_pipe_read = fds[0];
-	atomic_store(&sig_pipe_write, fds[1]);
-}
-
-static void drain_sig_pipe(void) {
-	if (sig_pipe_read < 0) {
-		return;
-	}
+static int read_sig_pipe(void) {
 	char buf[64];
-	for (;;) {
-		ssize_t r = read(sig_pipe_read, buf, sizeof(buf));
-		if (r > 0 || (r < 0 && errno == EINTR)) {
-			continue;
-		}
-		break;
+	ssize_t n;
+	do {
+		n = read(sig_pipe_read, buf, sizeof(buf));
+	} while (n < 0 && errno == EINTR);
+	if (n <= 0) {
+		return 0;
 	}
-}
-
-static void native_signal_handler(int signo) {
-	int saved_errno = errno;
-	int bit = signo == SIGWINCH ? AG_SIG_WINCH : signo == SIGINT ? AG_SIG_INT : AG_SIG_TERM;
-	atomic_fetch_or(&got_sigs, bit);
-	int wfd = atomic_load(&sig_pipe_write);
-	if (wfd >= 0) {
-		char b = 1;
-		ssize_t ignored = write(wfd, &b, 1);
-		(void)ignored;
+	for (ssize_t i = 0; i < n; i++) {
+		pending_sigs |= (unsigned char)buf[i];
 	}
-	errno = saved_errno;
+	return 1;
 }
 
 // Ctrl+C while readline owns the terminal should abort the current input
@@ -93,13 +49,15 @@ static void native_signal_handler(int signo) {
 // '\n' on the first abort so readline dispatches rl_newline once, or EOF if
 // rl_done is already set (breaking internal readers such as bracketed paste).
 static int handle_pending_signals(void) {
-	if (atomic_fetch_and(&got_sigs, ~AG_SIG_WINCH) & AG_SIG_WINCH) {
+	if (pending_sigs & AG_SIG_WINCH) {
+		pending_sigs &= ~AG_SIG_WINCH;
 		rl_resize_terminal();
 	}
-	int sig = atomic_load(&got_sigs) & AG_SIG_ABORT;
+	int sig = pending_sigs & (AG_SIG_INT | AG_SIG_TERM);
 	if (sig == 0) {
 		return 0;
 	}
+	handled_abort |= sig;
 	if (rl_done) {
 		return EOF;
 	}
@@ -113,8 +71,8 @@ static int handle_pending_signals(void) {
 	return '\n';
 }
 
-// Custom rl_getc_function that waits on both stdin and the signal self-pipe so
-// signals delivered to any Go thread wake readline immediately without
+// Custom rl_getc_function that waits on both stdin and the Go-managed signal
+// pipe so signals delivered to any Go thread wake readline immediately without
 // rl_event_hook's 100ms polling delay.
 static int signal_getc(FILE *stream) {
 	if (stream == NULL) {
@@ -134,17 +92,18 @@ static int signal_getc(FILE *stream) {
 		if (abort_ch != 0) {
 			return abort_ch;
 		}
-
-		int n = poll(fds, nfds, nfds == 2 ? -1 : 100);
+		int n = poll(fds, nfds, -1);
 		if (n < 0) {
 			if (errno == EINTR) {
 				continue;
 			}
 			return EOF;
 		}
-
 		if (nfds == 2 && (fds[1].revents & POLLIN)) {
-			drain_sig_pipe();
+			if (!read_sig_pipe()) {
+				sig_pipe_read = -1;
+				nfds = 1;
+			}
 			continue;
 		}
 		if (nfds == 2 && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
@@ -152,7 +111,6 @@ static int signal_getc(FILE *stream) {
 			nfds = 1;
 			continue;
 		}
-
 		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
 			unsigned char c;
 			ssize_t r = read(in_fd, &c, 1);
@@ -170,31 +128,17 @@ static int signal_getc(FILE *stream) {
 	}
 }
 
-// Runs readline with custom signal handlers installed and restores previous
-// handlers before reading sticky signal flags so signals arriving while
-// unwinding are observed. Sets *sig_out to a bitmask of SIGINT (1) and SIGTERM/SIGHUP (2).
-static char *read_line_with_signals(const char *prompt, int *sig_out) {
-	struct sigaction action = {0};
-	struct sigaction old_actions[HANDLED_SIGNAL_COUNT];
-	int installed[HANDLED_SIGNAL_COUNT] = {0};
-
-	init_sig_pipe();
-	drain_sig_pipe();
-
+static char *read_line_with_signals(const char *prompt, int sig_fd, int *sig_out) {
 	int old_catch_signals = rl_catch_signals;
 	int old_catch_sigwinch = rl_catch_sigwinch;
+	rl_getc_func_t *old_getc = rl_getc_function;
+
+	sig_pipe_read = sig_fd;
+	pending_sigs = 0;
+	handled_abort = 0;
 	rl_catch_signals = 0;
 	rl_catch_sigwinch = 0;
-	atomic_store(&got_sigs, 0);
 	rl_last_func = NULL;
-	action.sa_handler = native_signal_handler;
-	action.sa_flags = SA_ONSTACK;
-	sigemptyset(&action.sa_mask);
-
-	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
-		installed[i] = sigaction(handled_signals[i], &action, &old_actions[i]) == 0;
-	}
-	rl_getc_func_t *old_getc = rl_getc_function;
 	rl_getc_function = signal_getc;
 
 	char *line = readline(prompt);
@@ -202,13 +146,9 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 	rl_getc_function = old_getc;
 	rl_catch_signals = old_catch_signals;
 	rl_catch_sigwinch = old_catch_sigwinch;
-	for (size_t i = 0; i < HANDLED_SIGNAL_COUNT; i++) {
-		if (installed[i]) {
-			sigaction(handled_signals[i], &old_actions[i], NULL);
-		}
-	}
-	int sig = atomic_load(&got_sigs) & AG_SIG_ABORT;
-	if (sig != 0 && rl_last_func != rl_newline) {
+	sig_pipe_read = -1;
+
+	if (handled_abort != 0 && rl_last_func != rl_newline) {
 		// Modal states (e.g. Ctrl+R incremental search) or EOF-unwound readers
 		// (e.g. bracketed paste) exit without running rl_newline; advance one line.
 		rl_crlf();
@@ -216,10 +156,9 @@ static char *read_line_with_signals(const char *prompt, int *sig_out) {
 			fflush(rl_outstream);
 		}
 	}
-	*sig_out = sig;
+	*sig_out = handled_abort;
 	return line;
 }
-
 */
 import "C"
 
@@ -227,7 +166,10 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"unsafe"
 )
 
@@ -244,22 +186,66 @@ func ReadLine(prompt string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
 
+	r, w, err := os.Pipe()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = r.Close() }()
+
+	// Use os/signal.Notify rather than C sigaction so callers' signal.NotifyContext
+	// subscriptions still receive SIGTERM/SIGHUP while ReadLine is active.
+	sigCh := make(chan os.Signal, 16)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
+	stopCh := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		gotTerm := false
+		defer func() { done <- gotTerm }()
+		for {
+			select {
+			case s := <-sigCh:
+				b := byte(C.AG_SIG_TERM)
+				switch s {
+				case syscall.SIGINT:
+					b = C.AG_SIG_INT
+				case syscall.SIGWINCH:
+					b = C.AG_SIG_WINCH
+				default:
+					gotTerm = true
+				}
+				_, _ = w.Write([]byte{b})
+			case <-stopCh:
+				return
+			}
+		}
+	}()
+
 	promptCStr := C.CString(prompt)
 	defer C.free(unsafe.Pointer(promptCStr))
 
 	var sig C.int
-	line := C.read_line_with_signals(promptCStr, &sig)
+	line := C.read_line_with_signals(promptCStr, C.int(r.Fd()), &sig)
 	defer C.free(unsafe.Pointer(line))
-	if sig&C.AG_SIG_TERM != 0 {
+
+	signal.Stop(sigCh)
+	close(stopCh)
+	_ = w.Close() // unblocks any in-flight Write if the pipe filled up
+	gotTerm := <-done
+	for len(sigCh) > 0 {
+		if s := <-sigCh; s == syscall.SIGTERM || s == syscall.SIGHUP {
+			gotTerm = true
+		}
+	}
+
+	if gotTerm || sig&C.AG_SIG_TERM != 0 {
 		return "", io.EOF
 	}
-	if sig&C.AG_SIG_INT != 0 && (line == nil || *line == 0) {
+	if sig&C.AG_SIG_INT != 0 {
 		return "", ErrInterrupt
 	}
 	if line == nil {
 		return "", io.EOF
 	}
-
 	return C.GoString(line), nil
 }
 

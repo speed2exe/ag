@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -67,15 +68,14 @@ func (ep *EventPrinter) SubagentObserver() func() (func(models.Event), func(stri
 	ep.hasObserver = true
 	ep.mu.Unlock()
 	var mu sync.Mutex
-	active := ep
+	stack := []*EventPrinter{ep}
 	return func() (func(models.Event), func(string)) {
 		mu.Lock()
-		prev := active
-		prev.FinishCurrentOutput()
+		stack[len(stack)-1].FinishCurrentOutput()
 		ep.printer.indent()
 		child := NewEventPrinter(ep.printer)
 		child.hasObserver = true
-		active = child
+		stack = append(stack, child)
 		mu.Unlock()
 
 		done := false
@@ -89,7 +89,9 @@ func (ep *EventPrinter) SubagentObserver() func() (func(models.Event), func(stri
 			child.FinishCurrentOutput()
 			ep.printer.ContextID(ctxID)
 			ep.printer.unIndent()
-			active = prev
+			if idx := slices.Index(stack, child); idx != -1 {
+				stack = slices.Delete(stack, idx, idx+1)
+			}
 		}
 	}
 }
@@ -275,13 +277,17 @@ type rewriteSpec struct {
 }
 
 func (ep *EventPrinter) rewriteTTY(spec rewriteSpec) bool {
-	termWidth, leftOffset := ep.printer.width(), ep.printer.indentWidth()
+	termWidth, termHeight := ep.printer.size()
+	leftOffset := ep.printer.indentWidth()
+	lines := countTextLines(spec.rawText, termWidth, leftOffset, leftOffset+spec.rawPrefixCols)
+	if termHeight > 0 && lines >= termHeight {
+		return false
+	}
 	rendered, err := renderMarkdown(termWidth-leftOffset-spec.prefixWidth, spec.markdown, spec.trimLeft)
 	if err != nil {
 		slog.Error("failed to render output", "kind", spec.errLabel, "err", err)
 		return false
 	}
-	lines := countTextLines(spec.rawText, termWidth, leftOffset, leftOffset+spec.rawPrefixCols)
 	clear := strings.Repeat(clearLine+up1Line, lines) + clearLine + "\r"
 	if rendered == "" {
 		ep.printer.Print(clear)
@@ -419,6 +425,9 @@ func (ep *EventPrinter) rewriteFnArgs() bool {
 		}
 		code, header = in.Script, colorPurple+"$ "+sanitizeTerminal(in.Name)+reset+"\n"
 	default:
+		return false
+	}
+	if strings.TrimSpace(code) == "" {
 		return false
 	}
 	return ep.rewriteTTY(rewriteSpec{

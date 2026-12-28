@@ -44,8 +44,6 @@ type artifactSink struct {
 	stopped      bool
 }
 
-func (a *artifactSink) failed() bool { return a.err != nil }
-
 func (a *artifactSink) recordInputRequest(req *requestInputInput) {
 	if a.inputReq == nil {
 		a.inputReq = req
@@ -104,7 +102,8 @@ func (a *artifactSink) handle(rawEv models.Event) {
 	case *models.ToolCalls:
 		if a.inputReq != nil {
 			// Stop the agent loop after recording the tool batch so no extra LLM turn
-			// runs before transitioning to input-required.
+			// runs before transitioning to input-required (relies on app's emit checking
+			// ctx.Err() before invoking this callback).
 			a.stopStream()
 			return
 		}

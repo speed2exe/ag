@@ -45,14 +45,9 @@ func (c *openaiClient) GenerateStream(
 ) {
 	// OpenAI Responses API manages prompt caching automatically and does not
 	// expose a per-request parameter to opt out of caching (opts.DisableCacheWrites).
-	if ctx.Err() != nil || emit == nil {
-		return
-	}
-	inputItems := toResponsesInput(messages)
-	runStream(ctx, emit, func(send eventSender) error {
-		if len(inputItems) == 0 {
-			return errors.New("no non-empty messages to send to OpenAI API")
-		}
+	runStreamFor(ctx, emit, "OpenAI", func() responses.ResponseInputParam {
+		return toResponsesInput(messages)
+	}, func(inputItems responses.ResponseInputParam, send eventSender) error {
 		if opts.EphemeralSuffix != "" {
 			inputItems = append(inputItems, responses.ResponseInputItemParamOfMessage(opts.EphemeralSuffix, responses.EasyInputMessageRoleUser))
 		}

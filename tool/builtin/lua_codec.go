@@ -75,11 +75,11 @@ func (b *luaBudget) step(depth int) error {
 	return nil
 }
 
-func (b *luaBudget) takeBytes(n int) error {
-	if n < 0 || n > b.bytes {
+func (b *luaBudget) takeBytes(n uint64) error {
+	if n > uint64(b.bytes) {
 		return b.tooLarge
 	}
-	b.bytes -= n
+	b.bytes -= int(n)
 	return nil
 }
 
@@ -119,7 +119,7 @@ func pushLuaJSONObject(ctx context.Context, state *C.lua_State, raw []byte) erro
 }
 
 func (e *luaEncoder) pushString(s string) error {
-	if err := e.takeBytes(len(s)); err != nil {
+	if err := e.takeBytes(uint64(len(s))); err != nil {
 		return err
 	}
 	C.lua_pushlstring(e.state, cStringPtr(s), C.size_t(len(s)))
@@ -235,10 +235,9 @@ func captureLuaResult(ctx context.Context, state *C.lua_State) (any, error) {
 func (d *luaDecoder) readString(index C.int) (string, error) {
 	var length C.size_t
 	text := C.lua_tolstring(d.state, index, &length)
-	if length > C.size_t(d.bytes) {
-		return "", d.tooLarge
+	if err := d.takeBytes(uint64(length)); err != nil {
+		return "", err
 	}
-	d.bytes -= int(length)
 	return C.GoStringN(text, C.int(length)), nil
 }
 

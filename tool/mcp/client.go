@@ -23,7 +23,10 @@ import (
 	"github.com/speed2exe/ag/tool"
 )
 
-const mcpConnectTimeout = 30 * time.Second
+const (
+	mcpConnectTimeout        = 30 * time.Second
+	mcpResponseHeaderTimeout = 3 * time.Minute
+)
 
 type serverConfig struct {
 	path string
@@ -41,10 +44,10 @@ type serverConfig struct {
 
 // Clients manages connected MCP client sessions and their discovered tools.
 type Clients struct {
-	sessions    []*mcp.ClientSession
-	httpClients []*http.Client
-	tools       []*tool.Tool
-	closeOnce   sync.Once
+	sessions      []*mcp.ClientSession
+	httpTransport *http.Transport
+	tools         []*tool.Tool
+	closeOnce     sync.Once
 }
 
 // Tools returns all tools discovered across connected MCP servers.
@@ -65,8 +68,8 @@ func (c *Clients) Close() {
 		for _, s := range c.sessions {
 			_ = s.Close()
 		}
-		for _, hc := range c.httpClients {
-			hc.CloseIdleConnections()
+		if c.httpTransport != nil {
+			c.httpTransport.CloseIdleConnections()
 		}
 	})
 }
@@ -80,11 +83,20 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 	servers := loadMcpConfig(log, configPaths)
 	serverNames := slices.Sorted(maps.Keys(servers))
 
+	var sharedTransport *http.Transport
+	var baseTransport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && slices.ContainsFunc(serverNames, func(name string) bool {
+		return servers[name].URL != ""
+	}) {
+		sharedTransport = dt.Clone()
+		sharedTransport.ResponseHeaderTimeout = mcpResponseHeaderTimeout
+		baseTransport = sharedTransport
+	}
+
 	type serverResult struct {
-		session    *mcp.ClientSession
-		httpClient *http.Client
-		tools      []*tool.Tool
-		logs       []string
+		session *mcp.ClientSession
+		tools   []*tool.Tool
+		logs    []string
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "ag", Version: "1.0.0"}, nil)
 	results := make([]serverResult, len(serverNames))
@@ -98,12 +110,12 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 			recLog := func(format string, args ...any) {
 				r.logs = append(r.logs, fmt.Sprintf(format, args...))
 			}
-			session, httpClient, tools, err := connectServer(serverCtx, client, recLog, serverName, cfg)
+			session, tools, err := connectServer(serverCtx, client, baseTransport, recLog, serverName, cfg)
 			if err != nil {
 				recLog("warning: failed to initialize MCP server %q: %v; skipping\n", serverName, err)
 				return
 			}
-			r.session, r.httpClient, r.tools = session, httpClient, tools
+			r.session, r.tools = session, tools
 		})
 	}
 	wg.Wait()
@@ -116,10 +128,14 @@ func New(ctx context.Context, log func(string), configPaths []string) *Clients {
 		if r.session != nil {
 			c.sessions = append(c.sessions, r.session)
 		}
-		if r.httpClient != nil {
-			c.httpClients = append(c.httpClients, r.httpClient)
-		}
 		c.tools = append(c.tools, r.tools...)
+	}
+	if sharedTransport != nil {
+		if len(c.sessions) > 0 {
+			c.httpTransport = sharedTransport
+		} else {
+			sharedTransport.CloseIdleConnections()
+		}
 	}
 	return c
 }
@@ -149,38 +165,40 @@ func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfi
 	return merged
 }
 
-func buildTransport(cfg *serverConfig) (mcp.Transport, *http.Client, error) {
+func buildTransport(baseTransport http.RoundTripper, cfg *serverConfig) (mcp.Transport, error) {
 	typ := strings.ToLower(strings.TrimSpace(cfg.Type))
 	switch {
 	case cfg.URL != "" && cfg.Command != "":
-		return nil, nil, errors.New(`only one of "url" or "command" may be set`)
+		return nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
 		baseURL, err := url.Parse(cfg.URL)
 		if err != nil || baseURL.Hostname() == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
-			return nil, nil, fmt.Errorf("invalid MCP server URL %q", cfg.URL)
+			return nil, fmt.Errorf("invalid MCP server URL %q", cfg.URL)
 		}
-		baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-		baseTransport.ResponseHeaderTimeout = 30 * time.Second
+		var isSSE bool
+		switch typ {
+		case "sse":
+			isSSE = true
+		case "", "http", "streamable_http", "streamable-http":
+		default:
+			return nil, fmt.Errorf("unsupported MCP transport type %q for url server", cfg.Type)
+		}
 		httpClient := &http.Client{
 			Transport: &urlRoundTripper{
 				base:       baseTransport,
 				baseHost:   baseURL.Hostname(),
+				basePort:   effectivePort(baseURL),
 				requireTLS: baseURL.Scheme == "https",
 				headers:    cfg.Headers,
 			},
 		}
-		switch typ {
-		case "sse":
-			return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, httpClient, nil
-		case "", "http", "streamable_http", "streamable-http":
-			return &mcp.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, httpClient, nil
-		default:
-			httpClient.CloseIdleConnections()
-			return nil, nil, fmt.Errorf("unsupported MCP transport type %q for url server", cfg.Type)
+		if isSSE {
+			return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
 		}
+		return &mcp.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
 	case cfg.Command != "":
 		if typ != "" && typ != "stdio" {
-			return nil, nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
+			return nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
 		}
 		cmd := exec.Command(cfg.Command, cfg.Args...)
 		if len(cfg.Env) > 0 {
@@ -189,26 +207,21 @@ func buildTransport(cfg *serverConfig) (mcp.Transport, *http.Client, error) {
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
 		}
-		return &mcp.CommandTransport{Command: cmd}, nil, nil
+		return &mcp.CommandTransport{Command: cmd}, nil
 	default:
-		return nil, nil, errors.New(`one of "url" or "command" must be set`)
+		return nil, errors.New(`one of "url" or "command" must be set`)
 	}
 }
 
-func connectServer(ctx context.Context, client *mcp.Client, logf func(string, ...any), serverName string, cfg *serverConfig) (retSession *mcp.ClientSession, retHTTPClient *http.Client, tools []*tool.Tool, err error) {
-	transport, httpClient, err := buildTransport(cfg)
+func connectServer(ctx context.Context, client *mcp.Client, baseTransport http.RoundTripper, logf func(string, ...any), serverName string, cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {
+	transport, err := buildTransport(baseTransport, cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	defer func() {
-		if retHTTPClient == nil && httpClient != nil {
-			httpClient.CloseIdleConnections()
-		}
-	}()
 
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to connect: %w", err)
+		return nil, nil, fmt.Errorf("failed to connect: %w", err)
 	}
 	defer func() {
 		if retSession == nil {
@@ -218,7 +231,7 @@ func connectServer(ctx context.Context, client *mcp.Client, logf func(string, ..
 
 	for mt, err := range session.Tools(ctx, nil) {
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to list tools: %w", err)
+			return nil, nil, fmt.Errorf("failed to list tools: %w", err)
 		}
 		t, err := convertTool(session, serverName, mt)
 		if err != nil {
@@ -230,16 +243,27 @@ func connectServer(ctx context.Context, client *mcp.Client, logf func(string, ..
 
 	logf("loaded MCP server from file: %s %q (%d tools)\n", cfg.path, serverName, len(tools))
 	if len(tools) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
-	return session, httpClient, tools, nil
+	return session, tools, nil
 }
 
 type urlRoundTripper struct {
 	base       http.RoundTripper
 	baseHost   string
+	basePort   string
 	requireTLS bool
 	headers    map[string]string
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func (rt *urlRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -251,6 +275,9 @@ func (rt *urlRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	if !strings.EqualFold(req.URL.Hostname(), rt.baseHost) {
 		return nil, fmt.Errorf("disallowed cross-host MCP request to %q (configured host %q)", req.URL.Hostname(), rt.baseHost)
+	}
+	if rt.basePort != "" && effectivePort(req.URL) != rt.basePort {
+		return nil, fmt.Errorf("disallowed cross-port MCP request to %s (configured port %s)", req.URL.Host, rt.basePort)
 	}
 	if len(rt.headers) > 0 {
 		req = req.Clone(req.Context())

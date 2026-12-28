@@ -3,6 +3,7 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -114,6 +115,22 @@ func runStream(ctx context.Context, emit func(models.Event), run func(send event
 	}
 }
 
+// runStreamFor prepares provider messages before entering runStream so panics
+// on unknown models.Message types escape runStream's recover(), then rejects
+// empty message slices uniformly.
+func runStreamFor[S ~[]E, E any](ctx context.Context, emit func(models.Event), provider string, build func() S, run func(S, eventSender) error) {
+	if ctx.Err() != nil || emit == nil {
+		return
+	}
+	msgs := build()
+	runStream(ctx, emit, func(send eventSender) error {
+		if len(msgs) == 0 {
+			return fmt.Errorf("no non-empty messages to send to %s API", provider)
+		}
+		return run(msgs, send)
+	})
+}
+
 type rawStream interface {
 	Next() bool
 	Err() error
@@ -148,11 +165,18 @@ func mapTools[Out any](tools []*tool.Tool, build func(t *tool.Tool, schema map[s
 	if len(tools) == 0 {
 		return nil, nil
 	}
-	res := make([]Out, len(tools))
-	for i, t := range tools {
+	cmpTool := func(a, b *tool.Tool) int { return cmp.Compare(a.Name, b.Name) }
+	for _, t := range tools {
 		if t == nil {
 			return nil, errors.New("missing tool input schema for tool <nil>")
 		}
+	}
+	if !slices.IsSortedFunc(tools, cmpTool) {
+		tools = slices.Clone(tools)
+		slices.SortFunc(tools, cmpTool)
+	}
+	res := make([]Out, len(tools))
+	for i, t := range tools {
 		if jsontext.Value(t.InputSchema).Kind() != '{' {
 			return nil, fmt.Errorf("invalid tool input schema for tool %s: expected JSON object", t.Name)
 		}

@@ -4,7 +4,6 @@
 package a2a
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -35,11 +34,9 @@ import (
 )
 
 type agent struct {
-	URL       string             `json:"url"`
-	Card      *a2acore.AgentCard `json:"agent_card"`
-	client    *a2aclient.Client
-	normURL   string
-	ifaceURLs []string
+	URL    string             `json:"url"`
+	Card   *a2acore.AgentCard `json:"agent_card"`
+	client *a2aclient.Client
 }
 
 // Clients manages a collection of initialized A2A agent clients.
@@ -69,6 +66,8 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 	if len(unique) == 0 {
 		return &Clients{}
 	}
+	// Sort so BuildInstructions() and resolveClient tie-breaking are deterministic.
+	slices.Sort(unique)
 
 	const a2aDiscoveryTimeout = 30 * time.Second
 	httpClient := newHTTPClient()
@@ -99,13 +98,7 @@ func New(ctx context.Context, log func(string), urls []string) *Clients {
 				logs[i] = fmt.Sprintf("warning: failed to create A2A client for %q (%s): %v; skipping\n", rawURL, card.Name, err)
 				return
 			}
-			ifaceURLs := make([]string, 0, len(card.SupportedInterfaces))
-			for _, iface := range card.SupportedInterfaces {
-				if iface != nil {
-					ifaceURLs = append(ifaceURLs, normalizeURL(iface.URL))
-				}
-			}
-			results[i] = &agent{URL: rawURL, Card: card, client: client, normURL: normalizeURL(rawURL), ifaceURLs: ifaceURLs}
+			results[i] = &agent{URL: rawURL, Card: card, client: client}
 			logs[i] = fmt.Sprintf("loaded A2A agent %q from %s (%d skills)\n", card.Name, rawURL, len(card.Skills))
 		})
 	}
@@ -172,12 +165,12 @@ func (c *Clients) resolveClient(target string) (*a2aclient.Client, error) {
 	nameMatches := 0
 	for _, a := range c.agents {
 		if key != "" {
-			if cmp.Or(a.normURL, normalizeURL(a.URL)) == key {
+			if normalizeURL(a.URL) == key {
 				return a.client, nil
 			}
-			if ifaceMatch == nil && (slices.Contains(a.ifaceURLs, key) || (len(a.ifaceURLs) == 0 && slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
+			if ifaceMatch == nil && slices.ContainsFunc(a.Card.SupportedInterfaces, func(iface *a2acore.AgentInterface) bool {
 				return iface != nil && normalizeURL(iface.URL) == key
-			}))) {
+			}) {
 				ifaceMatch = a
 			}
 		}
@@ -223,20 +216,18 @@ func ParseAgentCard(body []byte) (*a2acore.AgentCard, error) {
 	if err != nil {
 		return nil, err
 	}
-	if bytes.Contains(body, []byte(`"url"`)) && !bytes.Contains(body, []byte(`"supportedInterfaces"`)) {
-		var legacy struct {
-			URL                 string                  `json:"url"`
-			PreferredTransport  string                  `json:"preferredTransport"`
-			ProtocolVersion     a2acore.ProtocolVersion `json:"protocolVersion"`
-			SupportedInterfaces []jsontext.Value        `json:"supportedInterfaces"`
-		}
-		if err := json.Unmarshal(body, &legacy); err == nil && len(legacy.SupportedInterfaces) == 0 && legacy.URL != "" && legacy.PreferredTransport == "" {
-			card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2acore.AgentInterface{
-				URL:             legacy.URL,
-				ProtocolBinding: a2acore.TransportProtocolJSONRPC,
-				ProtocolVersion: cmp.Or(legacy.ProtocolVersion, a2av0.Version),
-			})
-		}
+	var legacy struct {
+		URL                 string                  `json:"url"`
+		PreferredTransport  string                  `json:"preferredTransport"`
+		ProtocolVersion     a2acore.ProtocolVersion `json:"protocolVersion"`
+		SupportedInterfaces []jsontext.Value        `json:"supportedInterfaces"`
+	}
+	if err := json.Unmarshal(body, &legacy); err == nil && len(legacy.SupportedInterfaces) == 0 && legacy.URL != "" && legacy.PreferredTransport == "" {
+		card.SupportedInterfaces = slices.Insert(card.SupportedInterfaces, 0, &a2acore.AgentInterface{
+			URL:             legacy.URL,
+			ProtocolBinding: a2acore.TransportProtocolJSONRPC,
+			ProtocolVersion: cmp.Or(legacy.ProtocolVersion, a2av0.Version),
+		})
 	}
 	return card, nil
 }

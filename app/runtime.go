@@ -235,12 +235,8 @@ func (r *Runtime) Close() {
 			slog.Warn("failed to close sqlite store", "err", err)
 		}
 		if r.logFile != nil {
-			if r.prevLogger != nil {
-				slog.SetDefault(r.prevLogger)
-				r.prevLogger = nil
-			} else {
-				slog.SetDefault(slog.New(slog.DiscardHandler))
-			}
+			slog.SetDefault(r.prevLogger)
+			r.prevLogger = nil
 			_ = r.logFile.Close()
 			r.logFile = nil
 		}

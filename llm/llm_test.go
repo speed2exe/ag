@@ -135,6 +135,18 @@ func TestUnmarshalToolSchemaReturnsError(t *testing.T) {
 	if got[0]["type"] != "object" {
 		t.Fatalf("got schema %v, want type=object", got[0])
 	}
+
+	unsorted := []*tool.Tool{
+		{Name: "z", InputSchema: []byte(`{"type":"object"}`)},
+		{Name: "a", InputSchema: []byte(`{"type":"object"}`)},
+	}
+	names, err := mapTools(unsorted, func(tl *tool.Tool, _ map[string]any) string { return tl.Name })
+	if err != nil || names[0] != "a" || names[1] != "z" {
+		t.Fatalf("mapTools order = (%v, %v), want [a z]", names, err)
+	}
+	if unsorted[0].Name != "z" {
+		t.Fatalf("mapTools mutated caller slice: %v", unsorted[0].Name)
+	}
 }
 
 func TestNormalizeToolArgsJSON(t *testing.T) {

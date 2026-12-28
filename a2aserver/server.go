@@ -331,11 +331,10 @@ type validatedPushConfigStore struct {
 }
 
 func (s *validatedPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, cfg *a2a.PushConfig) (*a2a.PushConfig, error) {
-	if cfg == nil {
-		return nil, fmt.Errorf("%w: push config cannot be nil", a2a.ErrInvalidParams)
-	}
-	if u, err := url.Parse(cfg.URL); err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, fmt.Errorf("%w: invalid push config endpoint URL %q: must be an http or https URL with a host", a2a.ErrInvalidParams, cfg.URL)
+	if cfg != nil {
+		if u, err := url.Parse(cfg.URL); err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("%w: invalid push config endpoint URL %q: must be an http or https URL with a host", a2a.ErrInvalidParams, cfg.URL)
+		}
 	}
 	return s.InMemoryPushConfigStore.Save(ctx, taskID, cfg)
 }

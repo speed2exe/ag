@@ -154,7 +154,7 @@ func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
 				if err != nil {
 					return nil, err
 				}
-				bs, err := json.Marshal(out, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+				bs, err := json.Marshal(luaFuncOutput(*out), json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
 				if err != nil {
 					return nil, fmt.Errorf("failed to marshal Lua tool output: %w", err)
 				}
@@ -204,7 +204,7 @@ func discoverLuaModules(log func(string), absDir string) []string {
 			continue
 		}
 
-		if modName == "" || strings.ContainsAny(modName, "./\\\x00") {
+		if strings.ContainsAny(modName, "./\\\x00") {
 			log(fmt.Sprintf("warning: skipping %s in %s: unsupported Lua module name %q\n", name, absDir, modName))
 			continue
 		}

@@ -45,7 +45,7 @@ func compactTool() *tool.Tool {
 			r.requestCompaction(in.Instructions)
 			return &output{
 				Compacted: true,
-				Message:   "Conversation compaction scheduled; history will be compacted before the next turn.",
+				Message:   "Conversation compaction scheduled; history will be compacted before the next step.",
 			}, nil
 		},
 	)

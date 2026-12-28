@@ -19,9 +19,8 @@ import (
 
 // Skill represents a loaded Agent Skills package (https://agentskills.io/specification).
 type Skill struct {
-	Frontmatter   map[string]any `json:"frontmatter"` // raw YAML frontmatter as a generic map
-	FilePath      string         `json:"file_path"`   // discovered path to the SKILL.md file
-	canonicalPath string
+	Frontmatter map[string]any `json:"frontmatter"` // raw YAML frontmatter as a generic map
+	FilePath    string         `json:"file_path"`   // discovered path to the SKILL.md file
 }
 
 // String returns a trimmed string value from Frontmatter[key], or "".
@@ -78,13 +77,9 @@ func FromSkills(skills []*Skill, preloaded []string) *Skills {
 	}
 	dedup := make(map[string]*Skill, len(skills))
 	for _, sk := range skills {
-		if sk == nil {
-			continue
+		if sk != nil {
+			dedup[sk.FilePath] = sk
 		}
-		if sk.canonicalPath == "" {
-			sk.canonicalPath = canonicalKey(sk.FilePath)
-		}
-		dedup[sk.FilePath] = sk
 	}
 	s.skills = slices.SortedFunc(maps.Values(dedup), func(a, b *Skill) int {
 		return cmp.Compare(a.FilePath, b.FilePath)
@@ -92,8 +87,8 @@ func FromSkills(skills []*Skill, preloaded []string) *Skills {
 	s.byPath = make(map[string]*Skill, len(s.skills)*2)
 	for _, sk := range s.skills {
 		s.byPath[sk.FilePath] = sk
-		if s.byPath[sk.canonicalPath] == nil {
-			s.byPath[sk.canonicalPath] = sk
+		if canon := canonicalKey(sk.FilePath); s.byPath[canon] == nil {
+			s.byPath[canon] = sk
 		}
 	}
 	return s
@@ -250,9 +245,8 @@ func loadSkillFile(filePath string) (*Skill, error) {
 		return nil, errors.New("SKILL.md frontmatter must be a non-empty YAML mapping")
 	}
 	sk := &Skill{
-		Frontmatter:   fm,
-		FilePath:      filePath,
-		canonicalPath: canonicalKey(filePath),
+		Frontmatter: fm,
+		FilePath:    filePath,
 	}
 	if _, err := json.Marshal(sk); err != nil {
 		return nil, fmt.Errorf("SKILL.md is not JSON-serializable: %w", err)

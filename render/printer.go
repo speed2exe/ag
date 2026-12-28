@@ -64,20 +64,19 @@ func (p *Printer) IsTTY() bool {
 	return p.ttyFD >= 0
 }
 
-// width returns the terminal width in columns for this Printer's writer
-// (falling back to $COLUMNS), or 0 if the writer is not a terminal or its
-// width cannot be determined.
-func (p *Printer) width() int {
+// size returns the terminal width and height for this Printer's writer
+// (falling back to $COLUMNS for width), or (0, 0) if unavailable.
+func (p *Printer) size() (int, int) {
 	if p.ttyFD < 0 {
-		return 0
+		return 0, 0
 	}
-	if w, _, err := term.GetSize(p.ttyFD); err == nil && w > 0 {
-		return w
+	if w, h, err := term.GetSize(p.ttyFD); err == nil && w > 0 {
+		return w, h
 	}
 	if w, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && w > 0 {
-		return w
+		return w, 0
 	}
-	return 0
+	return 0, 0
 }
 
 func (p *Printer) indent() {

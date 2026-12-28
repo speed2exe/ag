@@ -114,13 +114,15 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 			textBuf.WriteString(e.Text)
 		case *models.TokenUsage:
 			tokens.Add(*e)
-		case *models.ToolCalls:
-			if textBuf.Len() > 0 {
-				lastText = textBuf.String()
-				textBuf.Reset()
+		case *models.OutputFnCall, *models.ToolCalls:
+			if text := strings.TrimSpace(textBuf.String()); text != "" {
+				lastText = text
 			}
-			for subOut := range agentOutputs(e.Items) {
-				tokens.Add(subOut.Tokens)
+			textBuf.Reset()
+			if tcs, ok := e.(*models.ToolCalls); ok {
+				for subOut := range agentOutputs(tcs.Items) {
+					tokens.Add(subOut.Tokens)
+				}
 			}
 		case *models.OutputErr:
 			lastErr = e
@@ -140,7 +142,7 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 	if lastErr != nil {
 		out.Error = fmt.Sprintf("error generating response: %s", lastErr.Err)
 	} else {
-		out.LastResponseText = cmp.Or(textBuf.String(), lastText)
+		out.LastResponseText = cmp.Or(strings.TrimSpace(textBuf.String()), lastText)
 	}
 	return out, nil
 }

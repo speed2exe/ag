@@ -244,16 +244,23 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	return messages, nil
 }
 
+func (s *Store) queryOptionalString(query string, args ...any) (string, error) {
+	var val string
+	if err := s.db.QueryRow(query, args...).Scan(&val); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	return val, nil
+}
+
 // LoadContextSummary returns the cached summary for contextId, or "" if none is cached.
 func (s *Store) LoadContextSummary(contextId string) (string, error) {
 	if contextId == "" {
 		return "", errEmptyContextID
 	}
-	var summary string
-	err := s.db.QueryRow(`SELECT summary FROM context_summaries WHERE context_id = ?`, contextId).Scan(&summary)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	summary, err := s.queryOptionalString(`SELECT summary FROM context_summaries WHERE context_id = ?`, contextId)
 	if err != nil {
 		return "", fmt.Errorf("failed to query summary for context %q: %w", contextId, err)
 	}
@@ -311,11 +318,7 @@ func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 
 // GetSession returns the stored context ID for key, or "" if no session exists.
 func (s *Store) GetSession(key string) (string, error) {
-	var contextId string
-	err := s.db.QueryRow(`SELECT context_id FROM sessions WHERE key = ?`, key).Scan(&contextId)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	contextId, err := s.queryOptionalString(`SELECT context_id FROM sessions WHERE key = ?`, key)
 	if err != nil {
 		return "", fmt.Errorf("failed to query session %q: %w", key, err)
 	}
@@ -390,29 +393,24 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 }
 
 func messageKind(msg models.Message) (string, error) {
+	var kind string
+	var ok bool
 	switch m := msg.(type) {
 	case *models.Summary:
-		if m != nil {
-			return "summary", nil
-		}
+		kind, ok = "summary", m != nil
 	case *models.UserPrompt:
-		if m != nil {
-			return "user", nil
-		}
+		kind, ok = "user", m != nil
 	case *models.AgentResponse:
-		if m != nil {
-			return "agent_response", nil
-		}
+		kind, ok = "agent_response", m != nil
 	case *models.ToolCalls:
-		if m != nil {
-			return "tools", nil
-		}
+		kind, ok = "tools", m != nil
 	case *models.OutputErr:
-		if m != nil {
-			return "error", nil
-		}
+		kind, ok = "error", m != nil
 	}
-	return "", fmt.Errorf("unsupported or nil message: %T", msg)
+	if !ok {
+		return "", fmt.Errorf("unsupported or nil message: %T", msg)
+	}
+	return kind, nil
 }
 
 func newMessage(kind string) (models.Message, error) {

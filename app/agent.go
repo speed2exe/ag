@@ -94,6 +94,9 @@ func (r *turnRunner) allowsContext(contextId string) bool {
 	return r != nil && contextId != "" && r.ctxScope[contextId]
 }
 
+// emit checks ctx.Err() before (not after) calling onEvent; callers such as
+// a2aserver's artifactSink cancel ctx inside onEvent on *models.ToolCalls and
+// rely on emit still returning true so the batch is recorded before exiting.
 func (r *turnRunner) emit(ctx context.Context, ev models.Event) bool {
 	if ctx.Err() != nil {
 		return false
@@ -132,7 +135,7 @@ func (r *turnRunner) initHistory(ctxId string, messages []models.Message) {
 			}
 		}
 	}
-	r.messages = dropLeadingNonUserMessages(messages)
+	r.messages = slices.Clip(dropLeadingNonUserMessages(messages))
 }
 
 // Run executes a full agentic user turn, optionally continuing from prior
@@ -172,7 +175,7 @@ func (r *turnRunner) run(ctx context.Context, prompt string) string {
 	}
 
 	r.messages = append(r.messages, &models.UserPrompt{Text: prompt})
-	if !r.runToolLoop(ctx) && ctx.Err() != nil {
+	if !r.runToolLoop(ctx) {
 		return ""
 	}
 
@@ -243,18 +246,15 @@ func (r *turnRunner) stepReminder() string {
 			r.step, maxSteps, remaining, unit,
 		)
 	}
-	hasCompact := slices.ContainsFunc(r.agent.Tools, func(t *tool.Tool) bool {
+	compactHint := ""
+	if slices.ContainsFunc(r.agent.Tools, func(t *tool.Tool) bool {
 		return t != nil && t.Name == compactToolName
-	})
-	if hasCompact {
-		return fmt.Sprintf(
-			"<system-reminder>Step %d of %d (0 steps remaining before automatic progress checkpoint). If you call tools on this step, an automatic progress checkpoint will run before the next step. Reply without tool calls to finish, or call %s to summarize with custom instructions instead.</system-reminder>",
-			r.step, maxSteps, compactToolName,
-		)
+	}) {
+		compactHint = ", or call " + compactToolName + " to summarize with custom instructions instead"
 	}
 	return fmt.Sprintf(
-		"<system-reminder>Step %d of %d (0 steps remaining before automatic progress checkpoint). If you call tools on this step, an automatic progress checkpoint will run before the next step. Reply without tool calls to finish.</system-reminder>",
-		r.step, maxSteps,
+		"<system-reminder>Step %d of %d (0 steps remaining before automatic progress checkpoint). If you call tools on this step, an automatic progress checkpoint will run before the next step. Reply without tool calls to finish%s.</system-reminder>",
+		r.step, maxSteps, compactHint,
 	)
 }
 
@@ -287,20 +287,27 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 
 	opts := llm.GenerateOptions{EphemeralSuffix: r.stepReminder()}
 	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), opts, func(ev models.Event) {
-		if hasErr || !r.emit(ctx, ev) {
+		if hasErr || ctx.Err() != nil {
+			return
+		}
+		if fc, ok := ev.(*models.OutputFnCall); ok && (fc.CallId == "" || fc.Name == "") {
+			flushText()
+			flushTool()
+			return
+		}
+		if _, ok := ev.(*models.OutputFnArgs); ok && currentTool == nil {
+			return
+		}
+		if !r.emit(ctx, ev) {
 			return
 		}
 		switch e := ev.(type) {
 		case *models.OutputFnCall:
 			flushText()
 			flushTool()
-			if e.CallId != "" && e.Name != "" {
-				currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
-			}
+			currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
 		case *models.OutputFnArgs:
-			if currentTool != nil {
-				currentArgs.WriteString(e.Args)
-			}
+			currentArgs.WriteString(e.Args)
 		case *models.OutputText:
 			if e.Text == "" {
 				return
