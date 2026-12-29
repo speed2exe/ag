@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
@@ -181,6 +182,19 @@ func TestWalkMessagesSkipsNilAndEmptyToolCallFields(t *testing.T) {
 	}
 	if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0].CallId != "c2" {
 		t.Fatalf("unexpected batches: %+v", batches)
+	}
+}
+
+func TestWalkMessagesUserPromptTime(t *testing.T) {
+	at := time.Date(2025, 1, 2, 10, 0, 0, 0, time.FixedZone("", 8*60*60))
+	users, _, _ := collectWalk([]models.Message{
+		&models.UserPrompt{Text: "hi", Time: at},
+		&models.UserPrompt{Text: "", Time: at},
+		&models.UserPrompt{Text: "untimed"},
+	}, false)
+	want := []string{"<system-reminder>Message sent at 2025-01-02T10:00:00+08:00</system-reminder>\n\nhi", "untimed"}
+	if !slices.Equal(users, want) {
+		t.Fatalf("users = %q, want %q", users, want)
 	}
 }
 

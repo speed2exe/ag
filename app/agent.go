@@ -186,7 +186,7 @@ func (r *turnRunner) run(ctx context.Context, prompt string) string {
 		return ""
 	}
 
-	r.messages = append(r.messages, &models.UserPrompt{Text: prompt})
+	r.messages = append(r.messages, &models.UserPrompt{Text: prompt, Time: time.Now().Truncate(time.Second)})
 	r.contextTokens = estimateTokens(r.messages)
 	if !r.runToolLoop(ctx) {
 		return ""
@@ -314,11 +314,29 @@ func (s *modelStep) add(ev models.Event) {
 	}
 }
 
+// stepReminders returns the reminders sent with the next model call only.
+func (r *turnRunner) stepReminders() string {
+	reminders := []string{r.timeReminder(), r.compactReminder()}
+	return strings.Join(slices.DeleteFunc(reminders, func(s string) bool { return s == "" }), "\n")
+}
+
+// timeReminder tells the model the current time, so that it notices time spent
+// in earlier steps. It returns "" right after a user prompt, which carries its
+// own time.
+func (r *turnRunner) timeReminder() string {
+	if n := len(r.messages); n > 0 {
+		if _, ok := r.messages[n-1].(*models.UserPrompt); ok {
+			return ""
+		}
+	}
+	return "<system-reminder>Current time: " + time.Now().Format(time.RFC3339) + "</system-reminder>"
+}
+
 // runModelStep streams one model call. A failed stream keeps its messages but
 // none of its tool calls. ok is false only if ctx was cancelled.
 func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, usage models.TokenUsage, ok bool) {
 	var step modelStep
-	opts := llm.GenerateOptions{EphemeralSuffix: r.compactReminder()}
+	opts := llm.GenerateOptions{EphemeralSuffix: r.stepReminders()}
 	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), opts, func(ev models.Event) {
 		if !step.failed && step.accepts(ev) && r.emit(ctx, ev) {
 			step.add(ev)

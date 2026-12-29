@@ -251,7 +251,7 @@ func TestCompactReminder(t *testing.T) {
 	model, saved := run(withCompact, 80_000)
 	for i, want := range []bool{false, false, true} {
 		got := model.calls[i].opts.EphemeralSuffix
-		if strings.Contains(got, "Context: 81k tokens") != want || (!want && got != "") {
+		if strings.Contains(got, "Context: 81k tokens") != want || strings.Contains(got, "Context:") != want {
 			t.Fatalf("call %d suffix = %q, want reminder=%v", i, got, want)
 		}
 	}
@@ -263,8 +263,8 @@ func TestCompactReminder(t *testing.T) {
 		"disabled":        func() *fakeModel { m, _ := run(withCompact, 0); return m }(),
 		"no compact tool": func() *fakeModel { m, _ := run(withCompact[:1], 80_000); return m }(),
 	} {
-		if got := m.calls[2].opts.EphemeralSuffix; got != "" {
-			t.Fatalf("%s: suffix = %q, want empty", name, got)
+		if got := m.calls[2].opts.EphemeralSuffix; strings.Contains(got, "Context:") {
+			t.Fatalf("%s: suffix = %q, want no compact reminder", name, got)
 		}
 	}
 }

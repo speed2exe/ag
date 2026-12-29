@@ -9,6 +9,8 @@
 // OutputErr, ToolCalls, and Summary intentionally implement both Event and Message.
 package models
 
+import "time"
+
 // Event is a sealed interface implemented by all items streamed from LLM
 // providers and app.Agent.Run.
 type Event interface{ isEvent() }
@@ -67,6 +69,9 @@ type Spin struct{}
 // UserPrompt is a prompt submitted by the user.
 type UserPrompt struct {
 	Text string `json:"Text"`
+	// Time is when the prompt was submitted. It is zero for prompts saved
+	// before it was recorded, and for internal ones.
+	Time time.Time `json:"Time,omitzero"`
 }
 
 // AgentResponse is the accumulated response text from a model turn.

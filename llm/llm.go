@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/speed2exe/ag/models"
 	"github.com/speed2exe/ag/tool"
@@ -253,7 +254,7 @@ func walkMessages(messages []models.Message, h messageHandler) {
 			}
 		case *models.UserPrompt:
 			if m != nil {
-				emitUser(m.Text)
+				emitUser(userPromptText(m))
 			}
 		case *models.AgentResponse:
 			if m != nil {
@@ -274,6 +275,15 @@ func walkMessages(messages []models.Message, h messageHandler) {
 			panic(fmt.Sprintf("unsupported message type: %T", msg))
 		}
 	}
+}
+
+// userPromptText returns the prompt preceded by the time it was submitted, if
+// known. The result depends only on m, so replayed history stays cacheable.
+func userPromptText(m *models.UserPrompt) string {
+	if m.Text == "" || m.Time.IsZero() {
+		return m.Text
+	}
+	return "<system-reminder>Message sent at " + m.Time.Format(time.RFC3339) + "</system-reminder>\n\n" + m.Text
 }
 
 // newToolCalls returns the well-formed items whose CallId is not in seen, and

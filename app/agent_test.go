@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/speed2exe/ag/llm"
 	"github.com/speed2exe/ag/models"
@@ -658,6 +660,40 @@ func TestRunCanceledBeforeProgressSkipsSave(t *testing.T) {
 		})
 		if id == "" || len(store.contexts) != 1 {
 			t.Fatalf("expected saved context after progress; got id=%q stored=%d", id, len(store.contexts))
+		}
+	})
+}
+
+func TestModelSeesTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		slow := noopTool("slow")
+		slow.Call = func(context.Context, []byte) ([]byte, error) {
+			time.Sleep(time.Hour)
+			return []byte("{}"), nil
+		}
+		store := &memStore{}
+		model := &fakeModel{callEvents: [][]models.Event{
+			callEvents("1", "slow", 10),
+			callEvents("2", "slow", 10),
+			{&models.OutputText{Text: "done"}},
+		}}
+		a := &Agent{Model: model, Store: store, Tools: []*tool.Tool{slow}}
+		saved := store.contexts[a.Run(t.Context(), "", "work", nil)]
+
+		if up := saved[0].(*models.UserPrompt); up.Text != "work" || !up.Time.Equal(start) {
+			t.Fatalf("saved prompt = %+v, want time %v", up, start)
+		}
+		if got := describe(saved); got != "user:work tools:1 tools:2 agent:done" {
+			t.Fatalf("saved = %s, want no step times persisted", got)
+		}
+		reminder := func(d time.Duration) string {
+			return "<system-reminder>Current time: " + start.Add(d).Format(time.RFC3339) + "</system-reminder>"
+		}
+		for i, want := range []string{"", reminder(time.Hour), reminder(2 * time.Hour)} {
+			if got := model.calls[i].opts.EphemeralSuffix; got != want {
+				t.Errorf("call %d suffix = %q, want %q", i, got, want)
+			}
 		}
 	})
 }

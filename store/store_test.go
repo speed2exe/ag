@@ -47,6 +47,21 @@ func mustLoadContext(t *testing.T, s *Store, id string) []models.Message {
 	return msgs
 }
 
+func TestStoreUserPromptTime(t *testing.T) {
+	s := openTempStore(t)
+	at := time.Date(2025, 1, 2, 10, 0, 0, 0, time.FixedZone("", 8*60*60))
+	mustSaveContext(t, s, "ctx", &models.UserPrompt{Text: "hi", Time: at}, &models.UserPrompt{Text: "untimed"})
+
+	msgs := mustLoadContext(t, s, "ctx")
+	// The offset must survive too, or the replayed prompt text would change.
+	if got := msgs[0].(*models.UserPrompt).Time.Format(time.RFC3339); got != "2025-01-02T10:00:00+08:00" {
+		t.Errorf("time = %s, want 2025-01-02T10:00:00+08:00", got)
+	}
+	if got := msgs[1].(*models.UserPrompt).Time; !got.IsZero() {
+		t.Errorf("untimed prompt loaded with time %v", got)
+	}
+}
+
 func TestStoreContextSaveLoadAndAtomicFailure(t *testing.T) {
 	s := openTempStore(t)
 
