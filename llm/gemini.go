@@ -49,38 +49,9 @@ func (c *geminiClient) GenerateStream(
 	runStreamFor(ctx, emit, "Gemini", func() []interactions.Step {
 		return c.toSteps(messages)
 	}, func(steps []interactions.Step, send eventSender) error {
-		if opts.EphemeralSuffix != "" {
-			steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(opts.EphemeralSuffix)}))
-		}
-		geminiTools, err := mapTools(tools, func(t *tool.Tool, params map[string]any) interactions.Tool {
-			fn := interactions.Function{
-				Name:       new(t.Name),
-				Parameters: params,
-			}
-			if t.Description != "" {
-				fn.Description = new(t.Description)
-			}
-			return interactions.NewTool(fn)
-		})
+		body, err := c.buildParams(instructions, tools, steps, opts)
 		if err != nil {
 			return err
-		}
-		body := interactions.CreateModelInteraction{
-			Model:  interactions.Model(c.model),
-			Input:  new(interactions.NewInteractionsInput(steps)),
-			Tools:  geminiTools,
-			Stream: new(true),
-			GenerationConfig: &interactions.GenerationConfig{
-				ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
-			},
-		}
-		if joined := joinInstructions(instructions); joined != "" {
-			body.SystemInstruction = new(joined)
-		}
-		if opts.DisableCacheWrites && c.client.ClientConfig().Backend != genai.BackendVertexAI {
-			body.CacheControl = new(interactions.NewCreateModelInteractionCacheControl(
-				interactions.RequestCacheControl{Mode: interactions.RequestCacheControlModeOff},
-			))
 		}
 		res, err := c.client.Interactions.Create(ctx, operations.CreateInteractionRequest{
 			Body: operations.NewCreateInteractionRequestBody(body),
@@ -94,9 +65,7 @@ func (c *geminiClient) GenerateStream(
 		}
 
 		state := geminiStreamState{thoughts: &c.thoughts, send: send}
-		defer func() {
-			send.usage(state.totalUsage())
-		}()
+		defer func() { send.usage(state.totalUsage()) }()
 		if err := drainStream(ctx, stream, func() error {
 			return state.handleSSEEvent(stream.Value())
 		}); err != nil {
@@ -107,6 +76,44 @@ func (c *geminiClient) GenerateStream(
 		}
 		return nil
 	})
+}
+
+func (c *geminiClient) buildParams(instructions []string, tools []*tool.Tool, steps []interactions.Step, opts GenerateOptions) (interactions.CreateModelInteraction, error) {
+	params := interactions.CreateModelInteraction{
+		Model:  interactions.Model(c.model),
+		Stream: new(true),
+		GenerationConfig: &interactions.GenerationConfig{
+			ThinkingSummaries: new(interactions.ThinkingSummariesAuto),
+		},
+	}
+	var err error
+	if params.Tools, err = mapTools(tools, toGeminiTool); err != nil {
+		return params, err
+	}
+	if joined := joinInstructions(instructions); joined != "" {
+		params.SystemInstruction = new(joined)
+	}
+	if opts.DisableCacheWrites && c.client.ClientConfig().Backend != genai.BackendVertexAI {
+		params.CacheControl = new(interactions.NewCreateModelInteractionCacheControl(
+			interactions.RequestCacheControl{Mode: interactions.RequestCacheControlModeOff},
+		))
+	}
+	if opts.EphemeralSuffix != "" {
+		steps = append(steps, interactions.NewStep(interactions.UserInputStep{Content: textContent(opts.EphemeralSuffix)}))
+	}
+	params.Input = new(interactions.NewInteractionsInput(steps))
+	return params, nil
+}
+
+func toGeminiTool(t *tool.Tool, schema map[string]any) interactions.Tool {
+	fn := interactions.Function{
+		Name:       new(t.Name),
+		Parameters: schema,
+	}
+	if t.Description != "" {
+		fn.Description = new(t.Description)
+	}
+	return interactions.NewTool(fn)
 }
 
 type pendingFnCall struct {
@@ -209,21 +216,7 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 	case d.StepStart != nil:
 		return s.handleStepStart(d.StepStart)
 	case d.StepDelta != nil:
-		delta := d.StepDelta.Delta
-		switch {
-		case delta.TextDelta != nil:
-			s.send.text(delta.TextDelta.Text)
-		case delta.ThoughtSummaryDelta != nil:
-			if thought := delta.ThoughtSummaryDelta.GetContentText(); thought != nil {
-				s.send.reasoning(thought.Text)
-			}
-		case delta.ThoughtSignatureDelta != nil:
-			s.addThoughtSignature(delta.ThoughtSignatureDelta.Signature)
-		case delta.ArgumentsDelta != nil:
-			if i := s.fnCallIndex(d.StepDelta.Index); i >= 0 {
-				s.fnCalls[i].deltaArgs.WriteString(deref(delta.ArgumentsDelta.Arguments))
-			}
-		}
+		s.handleStepDelta(d.StepDelta)
 	case d.StepStop != nil:
 		if i := s.fnCallIndex(d.StepStop.Index); i >= 0 {
 			c := s.fnCalls[i]
@@ -242,6 +235,24 @@ func (s *geminiStreamState) handleSSEEvent(ev *interactions.InteractionSSEStream
 		return fmt.Errorf("interaction error: %s", msg)
 	}
 	return nil
+}
+
+func (s *geminiStreamState) handleStepDelta(step *interactions.StepDelta) {
+	delta := step.Delta
+	switch {
+	case delta.TextDelta != nil:
+		s.send.text(delta.TextDelta.Text)
+	case delta.ThoughtSummaryDelta != nil:
+		if thought := delta.ThoughtSummaryDelta.GetContentText(); thought != nil {
+			s.send.reasoning(thought.Text)
+		}
+	case delta.ThoughtSignatureDelta != nil:
+		s.addThoughtSignature(delta.ThoughtSignatureDelta.Signature)
+	case delta.ArgumentsDelta != nil:
+		if i := s.fnCallIndex(step.Index); i >= 0 {
+			s.fnCalls[i].deltaArgs.WriteString(deref(delta.ArgumentsDelta.Arguments))
+		}
+	}
 }
 
 func (s *geminiStreamState) handleStepStart(start *interactions.StepStart) error {

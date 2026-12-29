@@ -121,9 +121,7 @@ func (r *turnRunner) overLimit(limit int) bool {
 // compactReminder invites the model to compact at a moment of its choosing once
 // the context reaches CompactReminderTokens. It returns "" below that size.
 func (r *turnRunner) compactReminder() string {
-	if !r.overLimit(r.agent.CompactReminderTokens) || !slices.ContainsFunc(r.agent.Tools, func(t *tool.Tool) bool {
-		return t != nil && t.Name == compactToolName
-	}) {
+	if !r.overLimit(r.agent.CompactReminderTokens) || findTool(r.agent.Tools, compactToolName) == nil {
 		return ""
 	}
 	return fmt.Sprintf("<system-reminder>Context: %dk tokens, past the point where compacting pays off. You choose when. "+
@@ -144,49 +142,14 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		return true
 	}
 
-	var summary *models.Summary
-	canCache := r.agent.Store != nil && r.sourceCtxId != ""
-	if canCache {
-		if cached, err := r.agent.Store.LoadContextSummary(r.sourceCtxId); err != nil {
-			r.warnf(ctx, "failed to load cached summary for context %s: %v", r.sourceCtxId, err)
-		} else if strings.TrimSpace(cached) != "" {
-			if !r.emit(ctx, &models.Log{Text: "Reusing cached summary for earlier messages."}) {
-				return false
-			}
-			summary = &models.Summary{Text: cached}
-		}
+	summary, ok := r.sourceSummary(ctx)
+	if !ok {
+		return false
 	}
 	if summary == nil {
-		var ok bool
-		summary, ok = r.summarize(ctx,
-			promptBeforeLastUserPrompt,
-			"Summarizing messages before last user prompt to reduce context length...",
-			false)
-		if !ok {
-			return false
-		}
-		if summary != nil && canCache {
-			if err := r.agent.Store.SaveContextSummary(r.sourceCtxId, summary.Text); err != nil {
-				r.warnf(ctx, "failed to save cached summary for context %s: %v", r.sourceCtxId, err)
-			}
-		}
-	}
-	if summary == nil {
-		if !overMsgs {
-			return true // few but large messages: leave them to maybeCompactMessages
-		}
-		// Only take the last MaxMessagesBeforeUserPrompt messages as context,
-		// aligned to a user turn so providers do not reject a leading tool/model turn.
-		// If the tail contains no user/summary turn (e.g. a long multi-step tool run),
-		// keep the most recent user/summary message ahead of the tail rather than wiping
-		// the entire conversation history.
-		tail := r.messages[len(r.messages)-maxMsgs:]
-		if trimmed := dropLeadingNonUserMessages(tail); len(trimmed) > 0 {
-			r.messages = slices.Clone(trimmed)
-		} else if idx := lastMessageIndex(r.messages, isUserTurn); idx != -1 {
-			r.messages = slices.Concat(r.messages[idx:idx+1], tail)
-		} else {
-			r.messages = nil
+		// Few but large messages are left to maybeCompactMessages.
+		if overMsgs {
+			r.messages = trimToTail(r.messages, maxMsgs)
 		}
 		return true
 	}
@@ -199,6 +162,47 @@ func (r *turnRunner) maybeSummarizeBeforeUserPrompt(ctx context.Context) bool {
 		r.messages = []models.Message{summary}
 	}
 	return true
+}
+
+// sourceSummary returns a summary of the prior conversation, reusing the one
+// cached for sourceCtxId if there is one. The summary is nil if summarization
+// failed; ok is false only if ctx was cancelled.
+func (r *turnRunner) sourceSummary(ctx context.Context) (summary *models.Summary, ok bool) {
+	canCache := r.agent.Store != nil && r.sourceCtxId != ""
+	if canCache {
+		cached, err := r.agent.Store.LoadContextSummary(r.sourceCtxId)
+		if err != nil {
+			r.warnf(ctx, "failed to load cached summary for context %s: %v", r.sourceCtxId, err)
+		} else if strings.TrimSpace(cached) != "" {
+			return &models.Summary{Text: cached}, r.emit(ctx, &models.Log{Text: "Reusing cached summary for earlier messages."})
+		}
+	}
+
+	summary, ok = r.summarize(ctx,
+		promptBeforeLastUserPrompt,
+		"Summarizing messages before last user prompt to reduce context length...",
+		false)
+	if summary != nil && canCache {
+		if err := r.agent.Store.SaveContextSummary(r.sourceCtxId, summary.Text); err != nil {
+			r.warnf(ctx, "failed to save cached summary for context %s: %v", r.sourceCtxId, err)
+		}
+	}
+	return summary, ok
+}
+
+// trimToTail keeps the last n messages, aligned to a user turn so providers do
+// not reject a leading tool/model turn. If the tail contains no user/summary
+// turn (e.g. a long multi-step tool run), the most recent one is kept ahead of
+// the tail rather than wiping the entire conversation history.
+func trimToTail(messages []models.Message, n int) []models.Message {
+	tail := messages[len(messages)-n:]
+	if trimmed := dropLeadingNonUserMessages(tail); len(trimmed) > 0 {
+		return slices.Clone(trimmed)
+	}
+	if idx := lastMessageIndex(messages, isUserTurn); idx != -1 {
+		return slices.Concat(messages[idx:idx+1], tail)
+	}
+	return nil
 }
 
 // maybeCompactMessages compacts r.messages when requested by the compact tool,
@@ -228,52 +232,66 @@ func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
 	prompt := promptAfterLastUserPrompt
 	startLog := "Summarizing messages after last user prompt to reduce context length..."
 	if full {
-		prompt = promptCompact
+		prompt = compactPrompt(notes)
 		startLog = "Compacting conversation messages..."
-		if len(notes) > 0 {
-			prompt += "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + strings.Join(notes, "\n")
-		}
 	}
-
 	summary, ok := r.summarize(ctx, prompt, startLog, full)
 	if !ok {
 		return false
 	}
-	r.compactBase = -1
-	if summary == nil {
-		if requested {
-			r.setCompactResult(compactOutput{
-				Status:  "failed",
-				Message: "Compaction failed and the history is unchanged. Continue the task; do not retry right away.",
-			})
-		}
-		if maxSteps > 0 && r.step >= maxSteps-1 {
-			// Back off auto-compaction by another full step window rather than
-			// retrying a failing summarization call on every subsequent step.
-			r.step = 0
-		}
-		return r.emit(ctx, &models.Spin{})
-	}
-	if requested {
-		r.setCompactResult(compactOutput{
-			Status:  "compacted",
-			Message: "Earlier history was replaced by the summary below. Continue the task from there.",
-		})
-	}
 
-	// The summary goes after the recent steps, in the order things happened;
-	// placed before them, models mistake the kept steps for repeated work.
+	r.compactBase = -1
+	if requested {
+		r.setCompactResult(compactOutcome(summary != nil))
+	}
+	if summary != nil {
+		r.messages = compactedHistory(r.messages, lastUserIdx, full, summary)
+		r.step = 0
+	} else if maxSteps > 0 && r.step >= maxSteps-1 {
+		// Back off auto-compaction by another full step window rather than
+		// retrying a failing summarization call on every subsequent step.
+		r.step = 0
+	}
+	return r.emit(ctx, &models.Spin{})
+}
+
+// compactPrompt returns the full compaction prompt, with any guidance the
+// agent passed to the compact tool.
+func compactPrompt(notes []string) string {
+	if len(notes) == 0 {
+		return promptCompact
+	}
+	return promptCompact + "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + strings.Join(notes, "\n")
+}
+
+func compactOutcome(compacted bool) compactOutput {
+	if !compacted {
+		return compactOutput{
+			Status:  "failed",
+			Message: "Compaction failed and the history is unchanged. Continue the task; do not retry right away.",
+		}
+	}
+	return compactOutput{
+		Status:  "compacted",
+		Message: "Earlier history was replaced by the summary below. Continue the task from there.",
+	}
+}
+
+// compactedHistory rebuilds messages around summary, keeping the user prompt at
+// lastUserIdx (if >= 0), the most recent steps after it, and, unless full, the
+// turns before it.
+func compactedHistory(messages []models.Message, lastUserIdx int, full bool, summary *models.Summary) []models.Message {
 	var kept, recent []models.Message
 	if lastUserIdx >= 0 {
-		kept = r.messages[:lastUserIdx+1]
+		kept = messages[:lastUserIdx+1]
 		if full {
 			kept = kept[lastUserIdx:]
 		}
-		recent = recentSteps(r.messages[lastUserIdx+1:])
+		recent = recentSteps(messages[lastUserIdx+1:])
 	}
-	r.messages = slices.Concat(kept, recent, []models.Message{summary})
-	r.step = 0
-	return r.emit(ctx, &models.Spin{})
+	// The summary goes after the recent steps, in the order things happened;
+	// placed before them, models mistake the kept steps for repeated work.
+	return slices.Concat(kept, recent, []models.Message{summary})
 }
 
 // setCompactResult replaces the result of the compact calls in the last message

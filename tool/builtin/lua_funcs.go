@@ -93,80 +93,94 @@ func LoadLuaFuncs(ctx context.Context, log func(string), dir string) *LuaFuncs {
 		log = func(string) {}
 	}
 
-	absDir, err := filepath.Abs(dir)
+	absDir, err := resolveLuaFuncDir(dir)
 	if err != nil {
-		log(fmt.Sprintf("warning: failed to resolve lua func dir %s: %v\n", dir, err))
-		return &LuaFuncs{}
-	}
-	if strings.ContainsAny(absDir, ";?\x00") {
-		log(fmt.Sprintf("warning: lua func dir %s contains unsupported path characters (';', '?', or NUL)\n", dir))
-		return &LuaFuncs{}
-	}
-
-	if info, err := os.Stat(absDir); err == nil && !info.IsDir() {
-		log(fmt.Sprintf("warning: lua func dir %s is not a directory\n", absDir))
+		log(fmt.Sprintf("warning: %v\n", err))
 		return &LuaFuncs{}
 	}
 	out := &LuaFuncs{dir: absDir}
-
-	modNames := discoverLuaModules(log, absDir)
 	pkgPath := out.PackagePath()
 
-	type probeResult struct {
-		meta *luaModuleMeta
-		err  error
+	seenTools := make(map[string]string)
+	for _, mod := range probeLuaModules(ctx, pkgPath, discoverLuaModules(log, absDir)) {
+		if mod.err != nil {
+			log(fmt.Sprintf("warning: failed to load lua function %s from %s: %v\n", mod.name, absDir, mod.err))
+			continue
+		}
+		toolName := mod.meta.name
+		if !isValidToolName(toolName) {
+			log(fmt.Sprintf("warning: skipping lua function %s from %s: invalid tool name %q (must match [a-zA-Z0-9_-]{1,64})\n", mod.name, absDir, toolName))
+			continue
+		}
+		if prevMod, exists := seenTools[toolName]; exists {
+			log(fmt.Sprintf("warning: skipping lua function %s from %s: duplicate tool name %q (already registered by %s)\n", mod.name, absDir, toolName, prevMod))
+			continue
+		}
+		seenTools[toolName] = mod.name
+		out.tools = append(out.tools, newLuaFuncTool(pkgPath, mod.name, mod.meta))
 	}
-	probed := make([]probeResult, len(modNames))
+	if len(out.tools) > 0 {
+		log(fmt.Sprintf("loaded %d lua functions from %s\n", len(out.tools), absDir))
+	}
+	return out
+}
+
+// resolveLuaFuncDir returns dir as an absolute path usable in package.path. A
+// missing directory is allowed.
+func resolveLuaFuncDir(dir string) (string, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve lua func dir %s: %w", dir, err)
+	}
+	if strings.ContainsAny(absDir, ";?\x00") {
+		return "", fmt.Errorf("lua func dir %s contains unsupported path characters (';', '?', or NUL)", dir)
+	}
+	if info, err := os.Stat(absDir); err == nil && !info.IsDir() {
+		return "", fmt.Errorf("lua func dir %s is not a directory", absDir)
+	}
+	return absDir, nil
+}
+
+type probedLuaModule struct {
+	name string
+	meta *luaModuleMeta
+	err  error
+}
+
+// probeLuaModules loads the named modules concurrently, returning one result
+// per name in the same order.
+func probeLuaModules(ctx context.Context, pkgPath string, names []string) []probedLuaModule {
+	probed := make([]probedLuaModule, len(names))
 	var wg sync.WaitGroup
-	for i, modName := range modNames {
+	for i, name := range names {
 		wg.Go(func() {
 			probeCtx, cancel := context.WithTimeout(ctx, luaFuncInitTimeout)
 			defer cancel()
-			probed[i].meta, probed[i].err = probeLuaModule(probeCtx, pkgPath, modName)
+			meta, err := probeLuaModule(probeCtx, pkgPath, name)
+			probed[i] = probedLuaModule{name: name, meta: meta, err: err}
 		})
 	}
 	wg.Wait()
+	return probed
+}
 
-	seenTools := make(map[string]string, len(modNames))
-	var tools []*tool.Tool
-	for i, modName := range modNames {
-		if probed[i].err != nil {
-			log(fmt.Sprintf("warning: failed to load lua function %s from %s: %v\n", modName, absDir, probed[i].err))
-			continue
-		}
-		meta := probed[i].meta
-		if !isValidToolName(meta.name) {
-			log(fmt.Sprintf("warning: skipping lua function %s from %s: invalid tool name %q (must match [a-zA-Z0-9_-]{1,64})\n", modName, absDir, meta.name))
-			continue
-		}
-		if prevMod, exists := seenTools[meta.name]; exists {
-			log(fmt.Sprintf("warning: skipping lua function %s from %s: duplicate tool name %q (already registered by %s)\n", modName, absDir, meta.name, prevMod))
-			continue
-		}
-		seenTools[meta.name] = modName
-
-		tools = append(tools, &tool.Tool{
-			Name:        meta.name,
-			Description: meta.description,
-			InputSchema: meta.inputSchema,
-			Call: func(callCtx context.Context, args []byte) ([]byte, error) {
-				out, err := executeLuaModuleFunc(callCtx, pkgPath, modName, args)
-				if err != nil {
-					return nil, err
-				}
-				bs, err := json.Marshal(luaFuncOutput(*out), json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
-				if err != nil {
-					return nil, fmt.Errorf("failed to marshal Lua tool output: %w", err)
-				}
-				return bs, nil
-			},
-		})
+func newLuaFuncTool(pkgPath, modName string, meta *luaModuleMeta) *tool.Tool {
+	return &tool.Tool{
+		Name:        meta.name,
+		Description: meta.description,
+		InputSchema: meta.inputSchema,
+		Call: func(ctx context.Context, args []byte) ([]byte, error) {
+			out, err := executeLuaModuleFunc(ctx, pkgPath, modName, args)
+			if err != nil {
+				return nil, err
+			}
+			bs, err := json.Marshal(luaFuncOutput(*out), json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal Lua tool output: %w", err)
+			}
+			return bs, nil
+		},
 	}
-	out.tools = tools
-	if len(tools) > 0 {
-		log(fmt.Sprintf("loaded %d lua functions from %s\n", len(tools), absDir))
-	}
-	return out
 }
 
 func discoverLuaModules(log func(string), absDir string) []string {

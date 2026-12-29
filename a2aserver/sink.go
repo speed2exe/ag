@@ -83,22 +83,7 @@ func (a *artifactSink) handle(rawEv models.Event) {
 			a.emit(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateWorking, nil))
 		}
 	case *models.OutputText:
-		if ev.Text == "" || a.inputReq != nil {
-			return
-		}
-		if a.outputMediaType == jsonOutputMimeType {
-			if a.buf.Len()+len(ev.Text) > maxJSONBufferBytes {
-				a.err = errJSONResponseTooLarge
-				a.stopStream()
-				return
-			}
-			a.buf.WriteString(ev.Text)
-			return
-		}
-		if a.pending != "" && !a.emitArtifactPart(a2a.Text(a.pending), false) {
-			return
-		}
-		a.pending = ev.Text
+		a.addText(ev.Text)
 	case *models.ToolCalls:
 		if a.inputReq != nil {
 			// Stop the agent loop after recording the tool batch so no extra LLM turn
@@ -124,6 +109,24 @@ func (a *artifactSink) handle(rawEv models.Event) {
 	}
 }
 
+func (a *artifactSink) addText(text string) {
+	if text == "" || a.inputReq != nil {
+		return
+	}
+	if a.outputMediaType == jsonOutputMimeType {
+		if a.buf.Len()+len(text) > maxJSONBufferBytes {
+			a.err = errJSONResponseTooLarge
+			a.stopStream()
+			return
+		}
+		a.buf.WriteString(text)
+		return
+	}
+	if a.pending == "" || a.emitArtifactPart(a2a.Text(a.pending), false) {
+		a.pending = text
+	}
+}
+
 func (a *artifactSink) conclude() {
 	if a.err != nil {
 		slog.Error("a2aserver: task execution failed", "taskID", a.execCtx.TaskID, "err", a.err)
@@ -145,6 +148,28 @@ func (a *artifactSink) conclude() {
 	}
 	if a.flush() {
 		a.emitFinal(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateCompleted, nil))
+	}
+}
+
+// interrupt ends the stream of a run whose runCtx was cancelled. The task is
+// only marked canceled on server shutdown: Cancel does so itself, and nothing
+// can be sent once the request's own ctx is done.
+func (a *artifactSink) interrupt(ctx context.Context, taskSubmitted bool) {
+	if a.stopped {
+		return
+	}
+	if !errors.Is(context.Cause(a.runCtx), errServerShuttingDown) {
+		if ctx.Err() == nil {
+			a.closeStartedArtifact()
+		}
+		return
+	}
+	if !taskSubmitted {
+		a.yield(nil, errServerShuttingDown)
+		return
+	}
+	if a.closeStartedArtifact() {
+		a.emitFinal(a2a.NewStatusUpdateEvent(a.execCtx, a2a.TaskStateCanceled, nil))
 	}
 }
 

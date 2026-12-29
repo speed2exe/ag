@@ -245,84 +245,109 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 	}
 }
 
-func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, usage models.TokenUsage, ok bool) {
-	var (
-		textBuf     strings.Builder
-		hasErr      bool
-		currentTool *models.ToolCall
-		currentArgs strings.Builder
-	)
-	flushText := func() {
-		if textBuf.Len() == 0 {
-			return
-		}
-		messages = append(messages, &models.AgentResponse{Text: textBuf.String()})
-		textBuf.Reset()
-	}
-	flushTool := func() {
-		if currentTool == nil {
-			return
-		}
-		// Some models (e.g. GLM) emit an empty arguments string for tools that
-		// take no parameters instead of "{}". Default to an empty JSON object so
-		// downstream JSON decoding does not fail and the call is not dropped.
-		currentTool.Args = cmp.Or(strings.TrimSpace(currentArgs.String()), "{}")
-		toolCalls = append(toolCalls, currentTool)
-		currentTool = nil
-		currentArgs.Reset()
-	}
+// modelStep accumulates the output of one streamed model call.
+type modelStep struct {
+	messages  []models.Message
+	toolCalls []*models.ToolCall
+	usage     models.TokenUsage
+	failed    bool
 
+	text strings.Builder  // response text not yet in messages
+	call *models.ToolCall // tool call still receiving arguments
+	args strings.Builder
+}
+
+func (s *modelStep) flushText() {
+	if s.text.Len() == 0 {
+		return
+	}
+	s.messages = append(s.messages, &models.AgentResponse{Text: s.text.String()})
+	s.text.Reset()
+}
+
+func (s *modelStep) flushCall() {
+	if s.call == nil {
+		return
+	}
+	// Some models (e.g. GLM) emit an empty arguments string for tools that
+	// take no parameters instead of "{}". Default to an empty JSON object so
+	// downstream JSON decoding does not fail and the call is not dropped.
+	s.call.Args = cmp.Or(strings.TrimSpace(s.args.String()), "{}")
+	s.toolCalls = append(s.toolCalls, s.call)
+	s.call = nil
+	s.args.Reset()
+}
+
+// accepts reports whether ev is well formed. Tool calls without an ID or name,
+// and arguments that belong to no call, are dropped before being emitted. A new
+// tool call, even a dropped one, ends the pending text and call.
+func (s *modelStep) accepts(ev models.Event) bool {
+	switch e := ev.(type) {
+	case *models.OutputFnCall:
+		s.flushText()
+		s.flushCall()
+		return e.CallId != "" && e.Name != ""
+	case *models.OutputFnArgs:
+		return s.call != nil
+	}
+	return true
+}
+
+// add records an accepted event.
+func (s *modelStep) add(ev models.Event) {
+	switch e := ev.(type) {
+	case *models.OutputFnCall:
+		s.call = &models.ToolCall{CallId: e.CallId, Name: e.Name}
+	case *models.OutputFnArgs:
+		s.args.WriteString(e.Args)
+	case *models.TokenUsage:
+		s.usage = *e
+	case *models.OutputText:
+		if e.Text != "" {
+			s.flushCall()
+			s.text.WriteString(e.Text)
+		}
+	case *models.OutputErr:
+		s.flushText()
+		s.messages = append(s.messages, e)
+		s.failed = true
+	}
+}
+
+// runModelStep streams one model call. A failed stream keeps its messages but
+// none of its tool calls. ok is false only if ctx was cancelled.
+func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, usage models.TokenUsage, ok bool) {
+	var step modelStep
 	opts := llm.GenerateOptions{EphemeralSuffix: r.compactReminder()}
 	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), opts, func(ev models.Event) {
-		if hasErr || ctx.Err() != nil {
-			return
-		}
-		if fc, ok := ev.(*models.OutputFnCall); ok && (fc.CallId == "" || fc.Name == "") {
-			flushText()
-			flushTool()
-			return
-		}
-		if _, ok := ev.(*models.OutputFnArgs); ok && currentTool == nil {
-			return
-		}
-		if !r.emit(ctx, ev) {
-			return
-		}
-		switch e := ev.(type) {
-		case *models.OutputFnCall:
-			flushText()
-			flushTool()
-			currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
-		case *models.OutputFnArgs:
-			currentArgs.WriteString(e.Args)
-		case *models.TokenUsage:
-			usage = *e
-		case *models.OutputText:
-			if e.Text == "" {
-				return
-			}
-			flushTool()
-			textBuf.WriteString(e.Text)
-		case *models.OutputErr:
-			flushText()
-			messages = append(messages, e)
-			hasErr = true
+		if !step.failed && step.accepts(ev) && r.emit(ctx, ev) {
+			step.add(ev)
 		}
 	})
 	if ctx.Err() != nil {
-		return nil, nil, usage, false
+		return nil, nil, step.usage, false
 	}
-	flushText()
-	if hasErr {
-		return messages, nil, usage, true
+	step.flushText()
+	if step.failed {
+		return step.messages, nil, step.usage, true
 	}
-	flushTool()
-	return messages, toolCalls, usage, true
+	step.flushCall()
+	return step.messages, step.toolCalls, step.usage, true
+}
+
+// findTool returns the tool called name, or nil.
+func findTool(tools []*tool.Tool, name string) *tool.Tool {
+	for _, t := range tools {
+		if t != nil && t.Name == name {
+			return t
+		}
+	}
+	return nil
 }
 
 func executeToolCall(ctx context.Context, tools []*tool.Tool, tc *models.ToolCall) (result string) {
-	idx := slices.IndexFunc(tools, func(t *tool.Tool) bool { return t != nil && t.Name == tc.Name })
-	if idx < 0 || tools[idx].Call == nil {
+	t := findTool(tools, tc.Name)
+	if t == nil || t.Call == nil {
 		return fmt.Sprintf("tool %s not found", tc.Name)
 	}
 	defer func() {
@@ -330,7 +355,7 @@ func executeToolCall(ctx context.Context, tools []*tool.Tool, tc *models.ToolCal
 			result = fmt.Sprintf("failed to call tool %s: panic: %v", tc.Name, rec)
 		}
 	}()
-	output, err := tools[idx].Call(ctx, []byte(tc.Args))
+	output, err := t.Call(ctx, []byte(tc.Args))
 	if err != nil {
 		return fmt.Sprintf("failed to call tool %s: %v", tc.Name, err)
 	}

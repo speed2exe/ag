@@ -56,43 +56,10 @@ func (c *anthropicClient) GenerateStream(
 	runStreamFor(ctx, emit, "Anthropic", func() []anthropic.MessageParam {
 		return c.toAnthropicMessages(messages, len(tools) > 0)
 	}, func(anthropicMsgs []anthropic.MessageParam, send eventSender) error {
-		anthropicTools, err := mapTools(tools, func(t *tool.Tool, schema map[string]any) anthropic.ToolUnionParam {
-			// Marshal via param.Override so map keys serialize in deterministic order for prompt caching.
-			tp := &anthropic.ToolParam{
-				InputSchema: param.Override[anthropic.ToolInputSchemaParam](schema),
-				Name:        t.Name,
-			}
-			if t.Description != "" {
-				tp.Description = anthropic.String(t.Description)
-			}
-			return anthropic.ToolUnionParam{OfTool: tp}
-		})
+		params, err := c.buildParams(instructions, tools, anthropicMsgs, opts)
 		if err != nil {
 			return err
 		}
-		thinking := canEnableThinking(anthropicMsgs)
-		if opts.EphemeralSuffix != "" {
-			// Place the cache breakpoint before the throwaway suffix so the
-			// conversation prefix stays reusable when the suffix changes next turn.
-			markLastCacheableBlock(anthropicMsgs)
-			anthropicMsgs = appendAnthropicRole(anthropicMsgs, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(opts.EphemeralSuffix))
-		}
-		params := anthropic.MessageNewParams{
-			Messages:  anthropicMsgs,
-			Model:     c.model,
-			Tools:     anthropicTools,
-			MaxTokens: defaultMaxTokens,
-		}
-		if opts.EphemeralSuffix == "" {
-			params.CacheControl = anthropic.NewCacheControlEphemeralParam()
-		}
-		if joined := joinInstructions(instructions); joined != "" {
-			params.System = []anthropic.TextBlockParam{{Text: joined}}
-		}
-		if thinking {
-			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
-		}
-
 		state := anthropicStreamState{thoughts: &c.thoughts, send: send}
 		stream := c.client.Messages.NewStreaming(ctx, params)
 		defer func() { send.usage(state.tokenUsage()) }()
@@ -113,6 +80,45 @@ func (c *anthropicClient) GenerateStream(
 		}
 		return nil
 	})
+}
+
+func (c *anthropicClient) buildParams(instructions []string, tools []*tool.Tool, msgs []anthropic.MessageParam, opts GenerateOptions) (anthropic.MessageNewParams, error) {
+	params := anthropic.MessageNewParams{
+		Model:     c.model,
+		MaxTokens: defaultMaxTokens,
+	}
+	var err error
+	if params.Tools, err = mapTools(tools, toAnthropicTool); err != nil {
+		return params, err
+	}
+	if joined := joinInstructions(instructions); joined != "" {
+		params.System = []anthropic.TextBlockParam{{Text: joined}}
+	}
+	if canEnableThinking(msgs) {
+		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(defaultThinkingBudgetTokens)
+	}
+	if opts.EphemeralSuffix == "" {
+		params.CacheControl = anthropic.NewCacheControlEphemeralParam()
+	} else {
+		// Place the cache breakpoint before the throwaway suffix so the
+		// conversation prefix stays reusable when the suffix changes next turn.
+		markLastCacheableBlock(msgs)
+		msgs = appendAnthropicRole(msgs, anthropic.MessageParamRoleUser, anthropic.NewTextBlock(opts.EphemeralSuffix))
+	}
+	params.Messages = msgs
+	return params, nil
+}
+
+func toAnthropicTool(t *tool.Tool, schema map[string]any) anthropic.ToolUnionParam {
+	// Marshal via param.Override so map keys serialize in deterministic order for prompt caching.
+	tp := &anthropic.ToolParam{
+		InputSchema: param.Override[anthropic.ToolInputSchemaParam](schema),
+		Name:        t.Name,
+	}
+	if t.Description != "" {
+		tp.Description = anthropic.String(t.Description)
+	}
+	return anthropic.ToolUnionParam{OfTool: tp}
 }
 
 type anthropicStreamState struct {
@@ -156,52 +162,15 @@ func (s *anthropicStreamState) handleEvent(ev anthropic.MessageStreamEventUnion)
 	case "message_start":
 		s.usage = ev.Message.Usage
 	case "content_block_start":
-		cb := ev.ContentBlock
 		s.activeBlock = ev.Index
 		s.resetBlock()
-		switch cb.Type {
-		case "thinking":
-			s.blockType = "thinking"
-			s.thinking.WriteString(cb.Thinking)
-			s.signature.WriteString(cb.Signature)
-			s.send.reasoning(cb.Thinking)
-		case "text":
-			s.addText(cb.Text)
-		case "redacted_thinking":
-			if cb.Data != "" {
-				s.addThought(anthropic.NewRedactedThinkingBlock(cb.Data))
-			}
-		case "tool_use":
-			if cb.ID != "" && cb.Name != "" {
-				s.blockType = "tool_use"
-				s.thoughts.put(cb.ID, s.pendingThoughts)
-				s.pendingThoughts = nil
-				s.send.fnCall(cb.ID, cb.Name, "")
-			}
-		}
+		s.startBlock(ev.ContentBlock)
 	case "content_block_delta":
-		delta := ev.Delta
 		activeType := ""
 		if ev.Index == s.activeBlock {
 			activeType = s.blockType
 		}
-		switch delta.Type {
-		case "thinking_delta":
-			if activeType == "thinking" {
-				s.thinking.WriteString(delta.Thinking)
-				s.send.reasoning(delta.Thinking)
-			}
-		case "signature_delta":
-			if activeType == "thinking" {
-				s.signature.WriteString(delta.Signature)
-			}
-		case "text_delta":
-			s.addText(delta.Text)
-		case "input_json_delta":
-			if activeType == "tool_use" {
-				s.send.fnArgs(delta.PartialJSON)
-			}
-		}
+		s.handleDelta(ev.Delta, activeType)
 	case "content_block_stop":
 		if ev.Index == s.activeBlock {
 			if s.blockType == "thinking" && s.signature.Len() > 0 {
@@ -219,6 +188,51 @@ func (s *anthropicStreamState) handleEvent(ev anthropic.MessageStreamEventUnion)
 		s.stopReason = cmp.Or(ev.Delta.StopReason, s.stopReason)
 	case "message_stop":
 		s.sawMessageStop = true
+	}
+}
+
+func (s *anthropicStreamState) startBlock(cb anthropic.ContentBlockStartEventContentBlockUnion) {
+	switch cb.Type {
+	case "thinking":
+		s.blockType = "thinking"
+		s.thinking.WriteString(cb.Thinking)
+		s.signature.WriteString(cb.Signature)
+		s.send.reasoning(cb.Thinking)
+	case "text":
+		s.addText(cb.Text)
+	case "redacted_thinking":
+		if cb.Data != "" {
+			s.addThought(anthropic.NewRedactedThinkingBlock(cb.Data))
+		}
+	case "tool_use":
+		if cb.ID != "" && cb.Name != "" {
+			s.blockType = "tool_use"
+			s.thoughts.put(cb.ID, s.pendingThoughts)
+			s.pendingThoughts = nil
+			s.send.fnCall(cb.ID, cb.Name, "")
+		}
+	}
+}
+
+// handleDelta applies delta to a block of type activeType, which is "" when the
+// block is not the active one.
+func (s *anthropicStreamState) handleDelta(delta anthropic.MessageStreamEventUnionDelta, activeType string) {
+	switch delta.Type {
+	case "thinking_delta":
+		if activeType == "thinking" {
+			s.thinking.WriteString(delta.Thinking)
+			s.send.reasoning(delta.Thinking)
+		}
+	case "signature_delta":
+		if activeType == "thinking" {
+			s.signature.WriteString(delta.Signature)
+		}
+	case "text_delta":
+		s.addText(delta.Text)
+	case "input_json_delta":
+		if activeType == "tool_use" {
+			s.send.fnArgs(delta.PartialJSON)
+		}
 	}
 }
 
@@ -301,6 +315,9 @@ func markLastCacheableBlock(msgs []anthropic.MessageParam) {
 	}
 }
 
+// toAnthropicMessages converts messages to alternating user and assistant
+// turns. Tool calls become plain text when allowToolBlocks is false, since the
+// API rejects tool blocks in requests that define no tools.
 func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowToolBlocks bool) []anthropic.MessageParam {
 	res := make([]anthropic.MessageParam, 0, len(messages))
 	appendRole := func(role anthropic.MessageParamRole, blocks ...anthropic.ContentBlockParamUnion) {
@@ -317,46 +334,51 @@ func (c *anthropicClient) toAnthropicMessages(messages []models.Message, allowTo
 		toolCalls: func(items []*models.ToolCall) {
 			useBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
 			resultBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(items))
-			if !allowToolBlocks {
-				for _, tc := range items {
+			for i, tc := range items {
+				if !allowToolBlocks {
 					useBlocks = append(useBlocks, anthropic.NewTextBlock(
 						fmt.Sprintf("[Tool call: %s(%s)]", tc.Name, normalizeToolArgsJSON(tc.Args)),
 					))
 					resultBlocks = append(resultBlocks, anthropic.NewTextBlock(
 						fmt.Sprintf("[Tool result: %s]\n%s", tc.Name, cmp.Or(tc.Result, "(empty)")),
 					))
+					continue
 				}
-			} else {
-				for i, tc := range items {
-					cached := c.thoughts.get(tc.CallId)
-					// Anthropic requires initial thinking/redacted_thinking blocks at
-					// the beginning of the assistant turn ahead of any text/tool_use,
-					// while preserving interleaved thinking before subsequent tool_use blocks.
-					if i == 0 && len(res) > 0 && res[len(res)-1].Role == anthropic.MessageParamRoleAssistant {
-						// Keep thoughts streamed after the text in place, unless the turn
-						// would then not begin with a thought.
-						lead := slices.IndexFunc(cached, func(th anthropicThought) bool { return th.afterText })
-						if lead <= 0 {
-							lead = len(cached)
-						}
-						res[len(res)-1].Content = slices.Concat(thoughtBlocks(cached[:lead]), res[len(res)-1].Content)
-						cached = cached[lead:]
-					}
-					useBlocks = append(useBlocks, thoughtBlocks(cached)...)
-					useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, parseToolArgsMap(tc.Args), tc.Name))
-					if tc.Result == "" {
-						// Avoid anthropic.NewToolResultBlock emitting an empty text block.
-						resultBlocks = append(resultBlocks, anthropic.ContentBlockParamUnion{
-							OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
-						})
-					} else {
-						resultBlocks = append(resultBlocks, anthropic.NewToolResultBlock(tc.CallId, tc.Result, false))
-					}
+				thoughts := c.thoughts.get(tc.CallId)
+				if n := len(res); i == 0 && n > 0 && res[n-1].Role == anthropic.MessageParamRoleAssistant {
+					var leading []anthropicThought
+					leading, thoughts = splitLeadingThoughts(thoughts)
+					res[n-1].Content = slices.Concat(thoughtBlocks(leading), res[n-1].Content)
 				}
+				useBlocks = append(useBlocks, thoughtBlocks(thoughts)...)
+				useBlocks = append(useBlocks, anthropic.NewToolUseBlock(tc.CallId, parseToolArgsMap(tc.Args), tc.Name))
+				resultBlocks = append(resultBlocks, toolResultBlock(tc))
 			}
 			appendRole(anthropic.MessageParamRoleAssistant, useBlocks...)
 			appendRole(anthropic.MessageParamRoleUser, resultBlocks...)
 		},
 	})
 	return res
+}
+
+// splitLeadingThoughts splits the thoughts of a turn's first tool call into
+// those that go ahead of the turn's text and those that stay before the call.
+// Anthropic requires the turn to begin with its initial thinking blocks, so
+// thoughts streamed after the text stay in place only if others lead the turn.
+func splitLeadingThoughts(thoughts []anthropicThought) (leading, rest []anthropicThought) {
+	n := slices.IndexFunc(thoughts, func(th anthropicThought) bool { return th.afterText })
+	if n <= 0 {
+		n = len(thoughts)
+	}
+	return thoughts[:n], thoughts[n:]
+}
+
+func toolResultBlock(tc *models.ToolCall) anthropic.ContentBlockParamUnion {
+	if tc.Result == "" {
+		// Avoid anthropic.NewToolResultBlock emitting an empty text block.
+		return anthropic.ContentBlockParamUnion{
+			OfToolResult: &anthropic.ToolResultBlockParam{ToolUseID: tc.CallId},
+		}
+	}
+	return anthropic.NewToolResultBlock(tc.CallId, tc.Result, false)
 }

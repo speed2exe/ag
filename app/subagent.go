@@ -54,7 +54,42 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 	if err != nil {
 		return nil, err
 	}
+	subAgent, err := r.newSubagent(in, cfg)
+	if err != nil {
+		return nil, err
+	}
 
+	var (
+		persistedCtxID string
+		output         subagentOutput
+		onEvent        = output.add
+	)
+	if cfg.observer != nil {
+		obsEvent, onDone := cfg.observer()
+		if onDone != nil {
+			defer func() { onDone(persistedCtxID) }()
+		}
+		if obsEvent != nil {
+			onEvent = func(event models.Event) {
+				obsEvent(event)
+				output.add(event)
+			}
+		}
+	}
+
+	persistedCtxID = subAgent.runWithHistory(ctx, contextID, priorMessages, in.Prompt, onEvent)
+	if parent := turnFromContext(ctx); parent != nil {
+		parent.allowContext(persistedCtxID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return output.result(persistedCtxID), nil
+}
+
+// newSubagent builds an Agent limited to the requested tools and skills, all of
+// which cfg must allow.
+func (r *Runtime) newSubagent(in *agentInput, cfg subagentConfig) (*Agent, error) {
 	var delegateAgent bool
 	subTools := make(map[string]*tool.Tool, len(in.ToolNames))
 	for _, name := range in.ToolNames {
@@ -87,64 +122,49 @@ func (r *Runtime) runSubagent(ctx context.Context, in *agentInput, cfg subagentC
 	}
 
 	instructions := slices.Concat(subSkills.BuildInstructions(), r.instructionsForTools(subTools))
+	return r.buildAgent(subTools, instructions), nil
+}
 
-	var (
-		obsEvent       func(models.Event)
-		persistedCtxID string
-		tokens         models.TokenUsage
-		textBuf        strings.Builder
-		lastText       string
-		lastErr        *models.OutputErr
-	)
-	if cfg.observer != nil {
-		var onDone func(string)
-		obsEvent, onDone = cfg.observer()
-		if onDone != nil {
-			defer func() { onDone(persistedCtxID) }()
-		}
-	}
+// subagentOutput collects a subagent's final response, last error and token
+// usage (including that of nested subagents) from its events.
+type subagentOutput struct {
+	tokens   models.TokenUsage
+	text     strings.Builder // text since the last tool call
+	lastText string          // last non-blank text before a tool call
+	lastErr  *models.OutputErr
+}
 
-	subAgent := r.buildAgent(subTools, instructions)
-	persistedCtxID = subAgent.runWithHistory(ctx, contextID, priorMessages, in.Prompt, func(event models.Event) {
-		if obsEvent != nil {
-			obsEvent(event)
+func (o *subagentOutput) add(event models.Event) {
+	switch e := event.(type) {
+	case *models.OutputText:
+		o.text.WriteString(e.Text)
+	case *models.TokenUsage:
+		o.tokens.Add(*e)
+	case *models.OutputFnCall:
+		o.endText()
+	case *models.ToolCalls:
+		o.endText()
+		for subOut := range agentOutputs(e.Items) {
+			o.tokens.Add(subOut.Tokens)
 		}
-		switch e := event.(type) {
-		case *models.OutputText:
-			textBuf.WriteString(e.Text)
-		case *models.TokenUsage:
-			tokens.Add(*e)
-		case *models.OutputFnCall, *models.ToolCalls:
-			if text := strings.TrimSpace(textBuf.String()); text != "" {
-				lastText = text
-			}
-			textBuf.Reset()
-			if tcs, ok := e.(*models.ToolCalls); ok {
-				for subOut := range agentOutputs(tcs.Items) {
-					tokens.Add(subOut.Tokens)
-				}
-			}
-		case *models.OutputErr:
-			lastErr = e
-		}
-	})
-	if parent := turnFromContext(ctx); parent != nil {
-		parent.allowContext(persistedCtxID)
+	case *models.OutputErr:
+		o.lastErr = e
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+}
 
-	out := &models.AgentOutput{
-		ContextId: persistedCtxID,
-		Tokens:    tokens,
-	}
-	if lastErr != nil {
-		out.Error = fmt.Sprintf("error generating response: %s", lastErr.Err)
+func (o *subagentOutput) endText() {
+	o.lastText = cmp.Or(strings.TrimSpace(o.text.String()), o.lastText)
+	o.text.Reset()
+}
+
+func (o *subagentOutput) result(contextID string) *models.AgentOutput {
+	out := &models.AgentOutput{ContextId: contextID, Tokens: o.tokens}
+	if o.lastErr != nil {
+		out.Error = fmt.Sprintf("error generating response: %s", o.lastErr.Err)
 	} else {
-		out.LastResponseText = cmp.Or(strings.TrimSpace(textBuf.String()), lastText)
+		out.LastResponseText = cmp.Or(strings.TrimSpace(o.text.String()), o.lastText)
 	}
-	return out, nil
+	return out
 }
 
 func (r *Runtime) loadSubagentHistory(ctx context.Context, contextId string, restrictContexts bool) ([]models.Message, error) {

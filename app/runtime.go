@@ -94,16 +94,9 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	}()
 
 	if settings.LoggingEnabled {
-		if err := os.MkdirAll(filepath.Dir(settings.LogFilePath), 0o700); err != nil {
-			return nil, fmt.Errorf("failed to create log directory: %w", err)
+		if err := rt.openLogFile(settings.LogFilePath); err != nil {
+			return nil, err
 		}
-		f, err := os.OpenFile(settings.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open log file: %w", err)
-		}
-		rt.logFile = f
-		rt.prevLogger = slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(f, nil)))
 	}
 
 	var err error
@@ -123,14 +116,7 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	initWg.Go(func() { rt.mcpClients = mcp.New(ctx, rt.logFn, settings.McpConfPaths) })
 	initWg.Go(func() { rt.luaFuncs = builtin.LoadLuaFuncs(ctx, rt.logFn, settings.LuaFuncDir) })
 	if settings.ContextTtl > 0 {
-		initWg.Go(func() {
-			removed, err := rt.Store.RemoveOldContexts(settings.ContextTtl)
-			if err != nil {
-				slog.Warn("failed to remove old contexts", "err", err)
-			} else if removed > 0 {
-				slog.Info("removed old contexts", "count", removed)
-			}
-		})
+		initWg.Go(rt.removeOldContexts)
 	}
 	initWg.Wait()
 
@@ -145,6 +131,30 @@ func Init(ctx context.Context, settings *setting.Settings, logFn func(string)) (
 	), func(s string) bool { return s == "" })
 
 	return rt, nil
+}
+
+// openLogFile makes the file at path the default slog output until Close.
+func (r *Runtime) openLogFile(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("failed to create log directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to open log file: %w", err)
+	}
+	r.logFile = f
+	r.prevLogger = slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(f, nil)))
+	return nil
+}
+
+func (r *Runtime) removeOldContexts() {
+	removed, err := r.Store.RemoveOldContexts(r.Settings.ContextTtl)
+	if err != nil {
+		slog.Warn("failed to remove old contexts", "err", err)
+	} else if removed > 0 {
+		slog.Info("removed old contexts", "count", removed)
+	}
 }
 
 // NewAgent builds an Agent wired with built-in, MCP, A2A, and any extra

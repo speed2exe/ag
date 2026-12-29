@@ -230,7 +230,7 @@ type messageHandler struct {
 //   - deduplicates repeated ToolCall.CallId entries, and
 //   - skips empty ToolCalls batches.
 func walkMessages(messages []models.Message, h messageHandler) {
-	var seenCallIds map[string]bool
+	seenCallIds := make(map[string]bool)
 	allowAssistant := !h.requireLeadingUser
 	emitUser := func(text string) {
 		if text != "" {
@@ -264,27 +264,29 @@ func walkMessages(messages []models.Message, h messageHandler) {
 				emitAssistant(m.Err)
 			}
 		case *models.ToolCalls:
-			if m == nil || len(m.Items) == 0 || !allowAssistant {
+			if m == nil || !allowAssistant {
 				continue
 			}
-			if seenCallIds == nil {
-				seenCallIds = make(map[string]bool)
-			}
-			items := make([]*models.ToolCall, 0, len(m.Items))
-			for _, tc := range m.Items {
-				if tc == nil || tc.CallId == "" || tc.Name == "" || seenCallIds[tc.CallId] {
-					continue
-				}
-				seenCallIds[tc.CallId] = true
-				items = append(items, tc)
-			}
-			if len(items) > 0 {
+			if items := newToolCalls(m.Items, seenCallIds); len(items) > 0 {
 				h.toolCalls(items)
 			}
 		default:
 			panic(fmt.Sprintf("unsupported message type: %T", msg))
 		}
 	}
+}
+
+// newToolCalls returns the well-formed items whose CallId is not in seen, and
+// adds them to it.
+func newToolCalls(items []*models.ToolCall, seen map[string]bool) []*models.ToolCall {
+	res := make([]*models.ToolCall, 0, len(items))
+	for _, tc := range items {
+		if tc != nil && tc.CallId != "" && tc.Name != "" && !seen[tc.CallId] {
+			seen[tc.CallId] = true
+			res = append(res, tc)
+		}
+	}
+	return res
 }
 
 // maxCachedThoughts bounds the number of tool-call thought entries retained in

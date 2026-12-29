@@ -166,51 +166,59 @@ func loadMcpConfig(log func(string), filePaths []string) map[string]*serverConfi
 }
 
 func buildTransport(baseTransport http.RoundTripper, cfg *serverConfig) (mcp.Transport, error) {
-	typ := strings.ToLower(strings.TrimSpace(cfg.Type))
 	switch {
 	case cfg.URL != "" && cfg.Command != "":
 		return nil, errors.New(`only one of "url" or "command" may be set`)
 	case cfg.URL != "":
-		baseURL, err := url.Parse(cfg.URL)
-		if err != nil || baseURL.Hostname() == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
-			return nil, fmt.Errorf("invalid MCP server URL %q", cfg.URL)
-		}
-		var isSSE bool
-		switch typ {
-		case "sse":
-			isSSE = true
-		case "", "http", "streamable_http", "streamable-http":
-		default:
-			return nil, fmt.Errorf("unsupported MCP transport type %q for url server", cfg.Type)
-		}
-		httpClient := &http.Client{
-			Transport: &urlRoundTripper{
-				base:       baseTransport,
-				baseHost:   baseURL.Hostname(),
-				basePort:   effectivePort(baseURL),
-				requireTLS: baseURL.Scheme == "https",
-				headers:    cfg.Headers,
-			},
-		}
-		if isSSE {
-			return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
-		}
-		return &mcp.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
+		return buildURLTransport(baseTransport, cfg)
 	case cfg.Command != "":
-		if typ != "" && typ != "stdio" {
-			return nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
-		}
-		cmd := exec.Command(cfg.Command, cfg.Args...)
-		if len(cfg.Env) > 0 {
-			cmd.Env = slices.Grow(os.Environ(), len(cfg.Env))
-			for k, v := range cfg.Env {
-				cmd.Env = append(cmd.Env, k+"="+v)
-			}
-		}
-		return &mcp.CommandTransport{Command: cmd}, nil
+		return buildCommandTransport(cfg)
 	default:
 		return nil, errors.New(`one of "url" or "command" must be set`)
 	}
+}
+
+func buildURLTransport(baseTransport http.RoundTripper, cfg *serverConfig) (mcp.Transport, error) {
+	baseURL, err := url.Parse(cfg.URL)
+	if err != nil || baseURL.Hostname() == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
+		return nil, fmt.Errorf("invalid MCP server URL %q", cfg.URL)
+	}
+	httpClient := &http.Client{
+		Transport: &urlRoundTripper{
+			base:       baseTransport,
+			baseHost:   baseURL.Hostname(),
+			basePort:   effectivePort(baseURL),
+			requireTLS: baseURL.Scheme == "https",
+			headers:    cfg.Headers,
+		},
+	}
+	switch cfg.transportType() {
+	case "sse":
+		return &mcp.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
+	case "", "http", "streamable_http", "streamable-http":
+		return &mcp.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, nil
+	default:
+		return nil, fmt.Errorf("unsupported MCP transport type %q for url server", cfg.Type)
+	}
+}
+
+func buildCommandTransport(cfg *serverConfig) (mcp.Transport, error) {
+	if typ := cfg.transportType(); typ != "" && typ != "stdio" {
+		return nil, fmt.Errorf("unsupported MCP transport type %q for command server", cfg.Type)
+	}
+	cmd := exec.Command(cfg.Command, cfg.Args...)
+	if len(cfg.Env) > 0 {
+		cmd.Env = slices.Grow(os.Environ(), len(cfg.Env))
+		for k, v := range cfg.Env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
+	return &mcp.CommandTransport{Command: cmd}, nil
+}
+
+// transportType returns the normalized Type, or "" if unset.
+func (c *serverConfig) transportType() string {
+	return strings.ToLower(strings.TrimSpace(c.Type))
 }
 
 func connectServer(ctx context.Context, client *mcp.Client, baseTransport http.RoundTripper, logf func(string, ...any), serverName string, cfg *serverConfig) (retSession *mcp.ClientSession, tools []*tool.Tool, err error) {

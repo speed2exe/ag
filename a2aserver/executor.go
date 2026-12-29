@@ -78,18 +78,14 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 	}
 	defer cleanupRun()
 
-	var outputMediaType, msgText string
-	if ps, ok := ctx.Value(preparedSendKey{}).(preparedSend); ok {
-		outputMediaType, msgText = ps.outputMediaType, ps.msgText
-	} else {
-		var err error
-		outputMediaType, msgText, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message)
-		if err != nil {
+	prepared, ok := ctx.Value(preparedSendKey{}).(preparedSend)
+	if !ok {
+		if prepared, err = prepareSend(e.outputModes, execCtx.AcceptedOutputModes, execCtx.Message); err != nil {
 			yield(nil, err)
 			return
 		}
 	}
-	prompt, err := assemblePrompt(execCtx, msgText)
+	prompt, err := assemblePrompt(execCtx, prepared.msgText)
 	if err != nil {
 		yield(nil, err)
 		return
@@ -101,27 +97,14 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		runCtx:          runCtx,
 		cancelStream:    cancelStream,
 		execCtx:         execCtx,
-		outputMediaType: outputMediaType,
+		outputMediaType: prepared.outputMediaType,
 		yield:           yield,
 	}
 
 	taskSubmitted := execCtx.StoredTask != nil
 	defer func() {
-		if sink.stopped || runCtx.Err() == nil {
-			return
-		}
-		if errors.Is(context.Cause(runCtx), errServerShuttingDown) {
-			if !taskSubmitted {
-				yield(nil, errServerShuttingDown)
-				return
-			}
-			if sink.closeStartedArtifact() {
-				sink.emitFinal(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil))
-			}
-			return
-		}
-		if ctx.Err() == nil {
-			sink.closeStartedArtifact()
+		if runCtx.Err() != nil {
+			sink.interrupt(ctx, taskSubmitted)
 		}
 	}()
 
@@ -148,27 +131,33 @@ func (e *agentExecutor) execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 		return
 	}
 
-	var prevAgCtxID string
-	var sessionLoadErr error
-	if e.sessions != nil {
-		if prevAgCtxID, sessionLoadErr = e.sessions.GetSession(sessionKey); sessionLoadErr != nil {
-			slog.Warn("a2aserver: failed to load context mapping", "contextID", execCtx.ContextID, "err", sessionLoadErr)
-		}
-	}
-
+	prevAgCtxID, canSave := e.loadSession(sessionKey, execCtx.ContextID)
 	genCtx := context.WithValue(streamCtx, inputRequestKey{}, sink.recordInputRequest)
 	nextAgCtxID := e.agent.Run(genCtx, prevAgCtxID, prompt, sink.handle)
 	if runCtx.Err() != nil || sink.stopped {
 		return
 	}
 
-	// Skip SaveSession when GetSession failed so a transient error does not orphan prior history.
-	if sessionLoadErr == nil && sink.err == nil && nextAgCtxID != "" && e.sessions != nil {
+	if canSave && sink.err == nil && nextAgCtxID != "" {
 		if err := e.sessions.SaveSession(sessionKey, nextAgCtxID); err != nil {
 			slog.Warn("a2aserver: failed to persist context mapping", "contextID", execCtx.ContextID, "agCtxID", nextAgCtxID, "err", err)
 		}
 	}
 	sink.conclude()
+}
+
+// loadSession returns the ag context ID mapped to sessionKey, or "" if none.
+// canSave is false when there is no session store, or when loading failed, so
+// that a transient error does not orphan prior history.
+func (e *agentExecutor) loadSession(sessionKey, contextID string) (agCtxID string, canSave bool) {
+	if e.sessions == nil {
+		return "", false
+	}
+	agCtxID, err := e.sessions.GetSession(sessionKey)
+	if err != nil {
+		slog.Warn("a2aserver: failed to load context mapping", "contextID", contextID, "err", err)
+	}
+	return agCtxID, err == nil
 }
 
 // Cancel stops any active execution for execCtx.TaskID and emits TaskStateCanceled.

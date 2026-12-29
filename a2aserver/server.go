@@ -26,6 +26,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/speed2exe/ag/app"
+	"github.com/speed2exe/ag/setting"
 	"github.com/speed2exe/ag/tool"
 	a2aclient "github.com/speed2exe/ag/tool/a2a"
 	"google.golang.org/grpc"
@@ -63,26 +64,14 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 
 	authCfg := newAuthConfig(cfg.BearerToken, cfg.APIKey, cfg.APIKeyHeader)
 
-	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
-		Authenticator: authCfg.taskStoreAuthenticator(),
-	})
-	pushStore := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
-
 	out := &Server{}
 	defer func() {
 		if err != nil {
 			out.Close()
 		}
 	}()
-	out.httpListener, err = net.Listen("tcp", cfg.Addr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to listen on HTTP address %q: %w", cfg.Addr, err)
-	}
-	if cfg.GrpcAddr != "" {
-		out.grpcListener, err = net.Listen("tcp", cfg.GrpcAddr)
-		if err != nil {
-			return nil, fmt.Errorf("failed to listen on gRPC address %q: %w", cfg.GrpcAddr, err)
-		}
+	if err := out.listen(cfg); err != nil {
+		return nil, err
 	}
 
 	httpBaseURL := cmp.Or(
@@ -104,39 +93,16 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build agent card: %w", err)
 	}
-	effectiveCard := cmp.Or(extendedCard, publicCard)
 	var sessions sessionStore
 	if rt.Store != nil {
 		sessions = rt.Store
 	}
-	out.executor = newAgentExecutor(agent, sessions, effectiveCard.DefaultOutputModes)
+	out.executor = newAgentExecutor(agent, sessions, cmp.Or(extendedCard, publicCard).DefaultOutputModes)
 
-	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(effectiveCard)
+	reqHandler, err := newRequestHandler(cfg, authCfg, out.executor, publicCard, extendedCard)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
+		return nil, err
 	}
-	interceptors := []a2asrv.CallInterceptor{a2asrv.NewErrorSanitizer()}
-	if authCfg.enabled() {
-		interceptors = append(interceptors, authCfg)
-	}
-	interceptors = append(interceptors, cardEnforcer, sendValidator{outputModes: out.executor.outputModes})
-
-	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
-		AllowPrivateNetworks: cfg.AllowPrivatePush,
-	})
-	handlerOpts := []a2asrv.RequestHandlerOption{
-		a2asrv.WithTaskStore(taskStore),
-		a2asrv.WithPushNotifications(pushStore, pushSender),
-		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
-		a2asrv.WithExecutionPanicHandler(recoverPanic),
-		a2asrv.WithCallInterceptors(interceptors...),
-		a2asrv.WithAgentInactivityTimeout(cfg.InactivityTimeout),
-		a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{MaxExecutions: cfg.MaxConcurrent}),
-	}
-	if extendedCard != nil {
-		handlerOpts = append(handlerOpts, a2asrv.WithExtendedAgentCard(extendedCard))
-	}
-	reqHandler := a2asrv.NewHandler(out.executor, handlerOpts...)
 
 	transportOpts := []a2asrv.TransportOption{
 		a2asrv.WithTransportPanicHandler(recoverPanic),
@@ -158,6 +124,55 @@ func New(rt *app.Runtime, logFn func(string)) (_ *Server, err error) {
 	}
 
 	return out, nil
+}
+
+// listen binds the HTTP and, if configured, gRPC listeners.
+func (s *Server) listen(cfg setting.A2AServerSettings) (err error) {
+	if s.httpListener, err = net.Listen("tcp", cfg.Addr); err != nil {
+		return fmt.Errorf("failed to listen on HTTP address %q: %w", cfg.Addr, err)
+	}
+	if cfg.GrpcAddr != "" {
+		if s.grpcListener, err = net.Listen("tcp", cfg.GrpcAddr); err != nil {
+			return fmt.Errorf("failed to listen on gRPC address %q: %w", cfg.GrpcAddr, err)
+		}
+	}
+	return nil
+}
+
+// newRequestHandler wires executor to in-memory task and push stores, behind
+// authentication, agent card enforcement and send validation. extendedCard is
+// optional.
+func newRequestHandler(cfg setting.A2AServerSettings, authCfg authConfig, executor *agentExecutor, publicCard, extendedCard *a2a.AgentCard) (a2asrv.RequestHandler, error) {
+	cardEnforcer, err := a2asrv.NewAgentCardEnforcer(cmp.Or(extendedCard, publicCard))
+	if err != nil {
+		return nil, fmt.Errorf("failed to build agent card enforcer: %w", err)
+	}
+	interceptors := []a2asrv.CallInterceptor{a2asrv.NewErrorSanitizer()}
+	if authCfg.enabled() {
+		interceptors = append(interceptors, authCfg)
+	}
+	interceptors = append(interceptors, cardEnforcer, sendValidator{outputModes: executor.outputModes})
+
+	taskStore := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
+		Authenticator: authCfg.taskStoreAuthenticator(),
+	})
+	pushStore := &validatedPushConfigStore{InMemoryPushConfigStore: push.NewInMemoryStore()}
+	pushSender := push.NewHTTPPushSender(&push.HTTPSenderConfig{
+		AllowPrivateNetworks: cfg.AllowPrivatePush,
+	})
+	opts := []a2asrv.RequestHandlerOption{
+		a2asrv.WithTaskStore(taskStore),
+		a2asrv.WithPushNotifications(pushStore, pushSender),
+		a2asrv.WithExecutorContextInterceptor(&a2asrv.ReferencedTasksLoader{Store: taskStore}),
+		a2asrv.WithExecutionPanicHandler(recoverPanic),
+		a2asrv.WithCallInterceptors(interceptors...),
+		a2asrv.WithAgentInactivityTimeout(cfg.InactivityTimeout),
+		a2asrv.WithConcurrencyConfig(limiter.ConcurrencyConfig{MaxExecutions: cfg.MaxConcurrent}),
+	}
+	if extendedCard != nil {
+		opts = append(opts, a2asrv.WithExtendedAgentCard(extendedCard))
+	}
+	return a2asrv.NewHandler(executor, opts...), nil
 }
 
 func normalizeListenAddr(listenAddr string) string {

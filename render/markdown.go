@@ -92,8 +92,8 @@ func renderMarkdown(termWidth int, s string, trimLeft bool) (string, error) {
 	return strings.Join(lines[start:end], "\n"), nil
 }
 
-// trimANSISpace trims trailing (and optionally leading) whitespace from s while
-// keeping surrounding ANSI escape sequences intact.
+// csiEnd returns the index just past the CSI escape sequence starting at s[i],
+// or false if there is none.
 func csiEnd(s string, i int) (int, bool) {
 	if i+1 < len(s) && s[i] == '\x1b' && s[i+1] == '[' {
 		end, _ := scanCSI(s, i+2)
@@ -102,6 +102,8 @@ func csiEnd(s string, i int) (int, bool) {
 	return i, false
 }
 
+// trimANSISpace trims trailing (and optionally leading) whitespace from s while
+// keeping surrounding ANSI escape sequences intact.
 func trimANSISpace(s string, trimLeft bool) string {
 	var leading strings.Builder
 	start, lastEnd := 0, -1
