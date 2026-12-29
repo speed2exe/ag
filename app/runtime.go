@@ -195,6 +195,8 @@ func (r *Runtime) buildAgent(toolsByName map[string]*tool.Tool, instructions []s
 	if r.Settings != nil {
 		agent.MaxMessagesBeforeUserPrompt = r.Settings.MaxMessagesBeforeUserPrompt
 		agent.MaxStepsAfterUserPrompt = r.Settings.MaxStepsAfterUserPrompt
+		agent.MaxContextTokens = r.Settings.MaxContextTokens
+		agent.CompactReminderTokens = r.Settings.CompactReminderTokens
 	}
 	if r.Store != nil {
 		agent.Store = r.Store

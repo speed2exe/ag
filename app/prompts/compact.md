@@ -11,14 +11,15 @@ earlier summarizer, not by the user. They are never the active request.
 Everything except the active request will be deleted: all earlier turns, and
 every message after it (the agent's replies, tool calls and tool results). The
 agent will receive only its usual system instructions, the active request, and
-your summary (as a user message right after it). Your summary is its only memory
+your summary (as a user message after it). Your summary is its only memory
 of earlier turns and of the work already done on the active request. If an
 earlier summary or checkpoint appears, merge what is still relevant into this
-one instead of nesting summaries.
+one instead of nesting summaries. The last few tool steps may also be kept,
+just before your summary, but do not count on it: cover them like the rest.
 
-The agent triggered this by calling the compact tool, and compaction will be
-complete when it reads your summary. Do not list the compact call as work or
-tell the agent to call it again. If the user only asked to compact the
+This runs because the agent called the compact tool or the context reached its
+size limit, and it will be complete when the agent reads your summary. Do not
+list a compact call as work or tell the agent to call it again. If the user only asked to compact the
 conversation, set "Next step" to telling them it is done. Otherwise set it to
 the next action on the task.
 
@@ -62,9 +63,10 @@ section that would be empty. State each fact once, in the section where it fits
 best.
 
 # Compacted conversation context
-_Automatic summary produced by the compact tool, not a new request. Compaction
-is complete; do not call compact again unless needed later. Continue from "Next
-step" and do not redo completed actions._
+_Automatic summary, not a new request. Compaction is complete; do not call
+compact again unless needed later. Continue from "Next step" and do not redo
+completed actions. Any tool steps shown just before this message are the latest
+of that work, kept verbatim and also covered here; earlier steps were removed._
 
 ## Task
 - The active goal, plus the earlier requests, corrections and reversals needed

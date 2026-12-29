@@ -142,7 +142,7 @@ git diff | ./ag --llm-provider openai --openai-model gpt-4o
 | `bash` | Runs shell commands via `bash -c <cmd>` and returns `stdout`, `stderr`, and `exit_code`. |
 | `lua` | Executes Lua scripts in an embedded VM and returns `stdout`, `stderr`, and return values. |
 | `agent` | Delegates a task to an isolated subagent with no parent conversation history and an explicit subset of tools and skills. |
-| `compact` | Schedules on-demand conversation compaction to summarize history and reduce context size before the next turn. |
+| `compact` | Summarizes history before the next step to reduce context size, keeping the latest request and the last few steps. Declines when the history is small. |
 | `a2a_request_input` | *(A2A server only)* Pauses an A2A task in `TASK_STATE_INPUT_REQUIRED` to ask the caller for clarification or confirmation. |
 
 ## Customization & Extensibility
@@ -267,8 +267,10 @@ Run `./ag --help` or `./ag-a2a --help` for full usage details.
 | `--a2a-urls` | `AG_A2A_URLS` | | Comma-separated remote A2A agent URLs |
 | `--db-path` | `AG_DB_PATH` | `~/.ag/sqlite3.db` | SQLite database file storing conversation contexts, sessions, and prompt history |
 | `--context-ttl` | `AG_CONTEXT_TTL` | `168h0m0s` (7d) | Auto-delete contexts older than this duration |
-| `--max-messages-before-user-prompt` | `AG_MAX_MESSAGES_BEFORE_USER_PROMPT` | `32` | Summarize history before a new user turn once exceeded |
-| `--max-steps-after-user-prompt` | `AG_MAX_STEPS_AFTER_USER_PROMPT` | `32` | Maximum agent loop steps mid-turn before forcing a progress checkpoint summary (`<= 0` disables) |
+| `--max-messages-before-user-prompt` | `AG_MAX_MESSAGES_BEFORE_USER_PROMPT` | `64` | Summarize history before a new user turn once exceeded |
+| `--max-steps-after-user-prompt` | `AG_MAX_STEPS_AFTER_USER_PROMPT` | `128` | Maximum agent loop steps mid-turn before forcing a progress checkpoint summary, as a backup to `--max-context-tokens` (`<= 0` disables) |
+| `--max-context-tokens` | `AG_MAX_CONTEXT_TOKENS` | `160000` | Context size at which history is summarized automatically; set it below the model's context window (`<= 0` disables) |
+| `--compact-reminder-tokens` | `AG_COMPACT_REMINDER_TOKENS` | `80000` | Context size from which the model is invited to call `compact` at a good stopping point (`<= 0` disables) |
 | `--logging-enabled` | `AG_LOGGING_ENABLED` | `false` | Enable debug logging to file |
 | `--log-path` | `AG_LOG_PATH` | `./ag.log` | Path for log file when logging is enabled |
 

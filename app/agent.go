@@ -43,6 +43,12 @@ type Agent struct {
 	Instructions                []string
 	MaxMessagesBeforeUserPrompt int
 	MaxStepsAfterUserPrompt     int
+
+	// MaxContextTokens forces compaction once the context reaches it, and
+	// CompactReminderTokens is the lower size from which the model is invited
+	// to call the compact tool at a moment of its choosing. <= 0 disables each.
+	MaxContextTokens      int
+	CompactReminderTokens int
 }
 
 type turnKey struct{}
@@ -60,6 +66,12 @@ type turnRunner struct {
 	sourceCtxId string
 	messages    []models.Message
 	step        int
+
+	// contextTokens approximates the size of the next request. compactBase is
+	// its value on the first step after the last compaction attempt (0 before
+	// any attempt, -1 until that step completes); see overLimit.
+	contextTokens int
+	compactBase   int
 
 	ctxScope         map[string]bool
 	compactRequested bool
@@ -175,6 +187,7 @@ func (r *turnRunner) run(ctx context.Context, prompt string) string {
 	}
 
 	r.messages = append(r.messages, &models.UserPrompt{Text: prompt})
+	r.contextTokens = estimateTokens(r.messages)
 	if !r.runToolLoop(ctx) {
 		return ""
 	}
@@ -205,11 +218,12 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 		}
 
 		r.step++
-		msgs, calls, ok := r.runModelStep(ctx)
+		msgs, calls, usage, ok := r.runModelStep(ctx)
 		if !ok {
 			return progressed
 		}
 		r.messages = append(r.messages, msgs...)
+		r.recordContextTokens(usage, calls)
 		progressed = true
 		if len(calls) == 0 {
 			return true
@@ -220,6 +234,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 				return true
 			}
 			toolCall.Result = executeToolCall(ctx, r.agent.Tools, toolCall)
+			r.contextTokens += len(toolCall.Result) / charsPerToken
 		}
 
 		toolCalls := &models.ToolCalls{Items: calls}
@@ -230,35 +245,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 	}
 }
 
-func (r *turnRunner) stepReminder() string {
-	maxSteps := r.agent.MaxStepsAfterUserPrompt
-	if maxSteps <= 0 {
-		return ""
-	}
-	remaining := max(maxSteps-r.step, 0)
-	if remaining > 0 {
-		unit := "steps"
-		if remaining == 1 {
-			unit = "step"
-		}
-		return fmt.Sprintf(
-			"<system-reminder>Step %d of %d (%d %s remaining after this step before automatic progress checkpoint).</system-reminder>",
-			r.step, maxSteps, remaining, unit,
-		)
-	}
-	compactHint := ""
-	if slices.ContainsFunc(r.agent.Tools, func(t *tool.Tool) bool {
-		return t != nil && t.Name == compactToolName
-	}) {
-		compactHint = ", or call " + compactToolName + " to summarize with custom instructions instead"
-	}
-	return fmt.Sprintf(
-		"<system-reminder>Step %d of %d (0 steps remaining before automatic progress checkpoint). If you call tools on this step, an automatic progress checkpoint will run before the next step. Reply without tool calls to finish%s.</system-reminder>",
-		r.step, maxSteps, compactHint,
-	)
-}
-
-func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, ok bool) {
+func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Message, toolCalls []*models.ToolCall, usage models.TokenUsage, ok bool) {
 	var (
 		textBuf     strings.Builder
 		hasErr      bool
@@ -285,7 +272,7 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		currentArgs.Reset()
 	}
 
-	opts := llm.GenerateOptions{EphemeralSuffix: r.stepReminder()}
+	opts := llm.GenerateOptions{EphemeralSuffix: r.compactReminder()}
 	r.agent.Model.GenerateStream(ctx, r.agent.Instructions, r.agent.Tools, slices.Clip(r.messages), opts, func(ev models.Event) {
 		if hasErr || ctx.Err() != nil {
 			return
@@ -308,6 +295,8 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 			currentTool = &models.ToolCall{CallId: e.CallId, Name: e.Name}
 		case *models.OutputFnArgs:
 			currentArgs.WriteString(e.Args)
+		case *models.TokenUsage:
+			usage = *e
 		case *models.OutputText:
 			if e.Text == "" {
 				return
@@ -321,14 +310,14 @@ func (r *turnRunner) runModelStep(ctx context.Context) (messages []models.Messag
 		}
 	})
 	if ctx.Err() != nil {
-		return nil, nil, false
+		return nil, nil, usage, false
 	}
 	flushText()
 	if hasErr {
-		return messages, nil, true
+		return messages, nil, usage, true
 	}
 	flushTool()
-	return messages, toolCalls, true
+	return messages, toolCalls, usage, true
 }
 
 func executeToolCall(ctx context.Context, tools []*tool.Tool, tc *models.ToolCall) (result string) {

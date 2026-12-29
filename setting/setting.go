@@ -125,6 +125,8 @@ type Settings struct {
 	ContextTtl                  time.Duration
 	MaxMessagesBeforeUserPrompt int
 	MaxStepsAfterUserPrompt     int
+	MaxContextTokens            int
+	CompactReminderTokens       int
 
 	LLM       LLMSettings
 	CLI       CLISettings
@@ -252,8 +254,12 @@ func (s *Settings) registerCommonFlags(fs *flag.FlagSet) {
 		"Path to a directory of Lua function modules (*.lua or <name>/init.lua) loaded via require during initialization and exposed as LLM tools.")
 	fs.IntVar(&s.MaxMessagesBeforeUserPrompt, "max-messages-before-user-prompt", 64,
 		"Maximum number of messages to keep before the last user prompt, older messages will be summarized and replaced with a summary message")
-	fs.IntVar(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt", 32,
-		"Maximum number of agent loop steps after the last user prompt before forcing a progress checkpoint summary (<= 0 disables automatic checkpointing)")
+	fs.IntVar(&s.MaxStepsAfterUserPrompt, "max-steps-after-user-prompt", 128,
+		"Maximum number of agent loop steps after the last user prompt before forcing a progress checkpoint summary, as a backup to max-context-tokens (<= 0 disables)")
+	fs.IntVar(&s.MaxContextTokens, "max-context-tokens", 160_000,
+		"Context size in tokens at which history is summarized automatically; set it below the model's context window (<= 0 disables)")
+	fs.IntVar(&s.CompactReminderTokens, "compact-reminder-tokens", 80_000,
+		"Context size in tokens from which the model is invited to call the compact tool at a good stopping point (<= 0 disables)")
 }
 
 func (l *LLMSettings) registerFlags(fs *flag.FlagSet) {

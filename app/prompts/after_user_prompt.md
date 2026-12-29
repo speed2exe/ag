@@ -11,7 +11,8 @@ earlier summarizer, not by the user. They are never the active request.
 The agent keeps everything up to and including the active request. Every message
 after it (the agent's replies, tool calls and tool results) will be deleted and
 replaced by your checkpoint, delivered as a user message. The agent then
-continues working from it.
+continues working from it. The last few tool steps may also be kept, just
+before your checkpoint, but do not count on it: cover them like the rest.
 
 So cover only the work done after the active request. Do not repeat the request
 or earlier history beyond a one-line anchor. If an earlier checkpoint appears
@@ -59,7 +60,9 @@ best.
 
 # Progress checkpoint
 _Automatic summary of work done so far on the request above, not a new request.
-Continue the task from "Next step"; do not redo completed actions._
+Continue the task from "Next step"; do not redo completed actions. Any tool steps
+shown just before this message are the latest of that work, kept verbatim and
+also covered here; earlier steps were removed._
 
 ## Task
 - One-line anchor to the active request.

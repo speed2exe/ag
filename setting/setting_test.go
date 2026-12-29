@@ -29,6 +29,7 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 	s := mustParse(t, false, []string{
 		"--llm-provider=openai",
 		"--max-steps-after-user-prompt", "-1",
+		"--max-context-tokens=1000",
 		"-s=my-session",
 		"--bell-on-done=false",
 		"--skill-paths", "a,b",
@@ -39,6 +40,9 @@ func TestParseConfigFlagsAndValues(t *testing.T) {
 	}
 	if s.MaxStepsAfterUserPrompt != -1 {
 		t.Fatalf("MaxStepsAfterUserPrompt = %d, want -1", s.MaxStepsAfterUserPrompt)
+	}
+	if s.MaxContextTokens != 1000 || s.CompactReminderTokens != 80_000 {
+		t.Fatalf("MaxContextTokens = %d, CompactReminderTokens = %d, want 1000 and default 80000", s.MaxContextTokens, s.CompactReminderTokens)
 	}
 	if s.CLI.SessionKey != "my-session" {
 		t.Fatalf("CLI.SessionKey = %q, want my-session", s.CLI.SessionKey)
