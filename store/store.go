@@ -6,6 +6,7 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -28,6 +29,25 @@ CREATE TABLE IF NOT EXISTS contexts (
 );
 CREATE INDEX IF NOT EXISTS idx_contexts_created_at ON contexts(created_at);
 
+-- Each distinct message is stored once and shared by every context whose
+-- history contains it. hash is the SHA-256 computed by messageHash.
+CREATE TABLE IF NOT EXISTS messages (
+	id INTEGER PRIMARY KEY,
+	hash BLOB NOT NULL UNIQUE,
+	kind TEXT NOT NULL,
+	payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS context_items (
+	context_id TEXT NOT NULL REFERENCES contexts(id) ON DELETE CASCADE,
+	seq INTEGER NOT NULL,
+	message_id INTEGER NOT NULL REFERENCES messages(id),
+	PRIMARY KEY (context_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_context_items_message_id ON context_items(message_id);
+
+-- Written by older versions, which copied every message into each context.
+-- Still read so that those contexts can be resumed until they expire.
 CREATE TABLE IF NOT EXISTS context_messages (
 	context_id TEXT NOT NULL REFERENCES contexts(id) ON DELETE CASCADE,
 	seq INTEGER NOT NULL,
@@ -153,7 +173,7 @@ func (s *Store) withTx(fn func(*sql.Tx) error) error {
 }
 
 // SaveContext atomically persists messages under contextId inside a single
-// SQLite transaction. Any validation or encoding error rolls back cleanly.
+// SQLite transaction, storing only messages that no other context has. Any validation or encoding error rolls back cleanly.
 func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 	if contextId == "" {
 		return errEmptyContextID
@@ -170,11 +190,16 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 		if len(messages) == 0 {
 			return nil
 		}
-		stmt, err := tx.Prepare(`INSERT INTO context_messages (context_id, seq, kind, payload) VALUES (?, ?, ?, ?)`)
+		insertMessage, err := tx.Prepare(`INSERT INTO messages (hash, kind, payload) VALUES (?, ?, ?) ON CONFLICT(hash) DO NOTHING`)
 		if err != nil {
 			return fmt.Errorf("failed to prepare message insert for context %q: %w", contextId, err)
 		}
-		defer func() { _ = stmt.Close() }()
+		defer func() { _ = insertMessage.Close() }()
+		insertItem, err := tx.Prepare(`INSERT INTO context_items (context_id, seq, message_id) SELECT ?, ?, id FROM messages WHERE hash = ?`)
+		if err != nil {
+			return fmt.Errorf("failed to prepare item insert for context %q: %w", contextId, err)
+		}
+		defer func() { _ = insertItem.Close() }()
 
 		for i, msg := range messages {
 			kind, err := messageKind(msg)
@@ -185,8 +210,12 @@ func (s *Store) SaveContext(contextId string, messages []models.Message) error {
 			if err != nil {
 				return fmt.Errorf("failed to encode json: %w", err)
 			}
-			if _, err := stmt.Exec(contextId, i, kind, string(data)); err != nil {
+			hash := messageHash(kind, data)
+			if _, err := insertMessage.Exec(hash, kind, string(data)); err != nil {
 				return fmt.Errorf("failed to insert message %d for context %q: %w", i, contextId, err)
+			}
+			if _, err := insertItem.Exec(contextId, i, hash); err != nil {
+				return fmt.Errorf("failed to insert item %d for context %q: %w", i, contextId, err)
 			}
 		}
 		return nil
@@ -198,12 +227,17 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 	if contextId == "" {
 		return nil, errEmptyContextID
 	}
+	// The first branch yields a NULL row that tells an empty context from a
+	// missing one.
 	rows, err := s.db.Query(
-		`SELECT cm.kind, cm.payload
-		 FROM contexts c
-		 LEFT JOIN context_messages cm ON cm.context_id = c.id
-		 WHERE c.id = ?
-		 ORDER BY cm.seq ASC`,
+		`SELECT NULL AS kind, NULL AS payload, -1 AS seq FROM contexts WHERE id = ?1
+		 UNION ALL
+		 SELECT m.kind, m.payload, i.seq
+		 FROM context_items i JOIN messages m ON m.id = i.message_id
+		 WHERE i.context_id = ?1
+		 UNION ALL
+		 SELECT kind, payload, seq FROM context_messages WHERE context_id = ?1
+		 ORDER BY seq ASC`,
 		contextId,
 	)
 	if err != nil {
@@ -217,7 +251,8 @@ func (s *Store) LoadContext(contextId string) ([]models.Message, error) {
 		found = true
 		var kind sql.NullString
 		var payload []byte
-		if err := rows.Scan(&kind, &payload); err != nil {
+		var seq int
+		if err := rows.Scan(&kind, &payload, &seq); err != nil {
 			return nil, fmt.Errorf("failed to scan message for context %q: %w", contextId, err)
 		}
 		if !kind.Valid {
@@ -286,9 +321,9 @@ func (s *Store) SaveContextSummary(contextId, summary string) error {
 	return nil
 }
 
-// RemoveOldContexts deletes contexts (plus their messages and cached summaries
-// via ON DELETE CASCADE) created earlier than now - ttl. Returns the number of
-// deleted contexts.
+// RemoveOldContexts deletes contexts (plus their items and cached summaries via
+// ON DELETE CASCADE) created earlier than now - ttl, and any messages that no
+// context uses anymore. Returns the number of deleted contexts.
 func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 	if ttl <= 0 {
 		return 0, nil
@@ -310,6 +345,13 @@ func (s *Store) RemoveOldContexts(ttl time.Duration) (int64, error) {
 		removed, errAff = res.RowsAffected()
 		if errAff != nil {
 			return fmt.Errorf("failed to check removed contexts count: %w", errAff)
+		}
+		// Run even if nothing was removed: older versions sharing the database
+		// delete contexts without cleaning up messages.
+		if _, err := tx.Exec(
+			`DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM context_items WHERE message_id = messages.id)`,
+		); err != nil {
+			return fmt.Errorf("failed to remove unused messages: %w", err)
 		}
 		return nil
 	})
@@ -390,6 +432,15 @@ func (s *Store) AddHistory(prompt string, maxCount int) error {
 		}
 		return nil
 	})
+}
+
+// messageHash identifies a message by its kind and encoded payload.
+func messageHash(kind string, payload []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte(kind))
+	h.Write([]byte{0})
+	h.Write(payload)
+	return h.Sum(nil)
 }
 
 func messageKind(msg models.Message) (string, error) {

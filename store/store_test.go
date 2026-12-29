@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -173,13 +174,83 @@ func TestStoreRemoveOldContextsCascadesMessages(t *testing.T) {
 	}
 	mustLoadContext(t, s, "new-ctx")
 
-	// Verify foreign key cascade removed orphan rows from context_messages.
-	var remaining int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM context_messages WHERE context_id = ?`, "old-ctx").Scan(&remaining); err != nil {
-		t.Fatalf("count context_messages: %v", err)
+	// Verify foreign key cascade removed old-ctx's items, and its message with them.
+	if got := countRows(t, s, `context_items WHERE context_id = 'old-ctx'`); got != 0 {
+		t.Fatalf("expected 0 orphan context_items for old-ctx, got %d", got)
 	}
-	if remaining != 0 {
-		t.Fatalf("expected 0 orphan context_messages for old-ctx, got %d", remaining)
+	if got := countRows(t, s, "messages"); got != 1 {
+		t.Fatalf("messages = %d, want only the one of new-ctx", got)
+	}
+}
+
+func countRows(t *testing.T, s *Store, from string) int {
+	t.Helper()
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM ` + from).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", from, err)
+	}
+	return n
+}
+
+func TestStoreSharesMessagesBetweenContexts(t *testing.T) {
+	s := openTempStore(t)
+	hi, yes := &models.UserPrompt{Text: "hi"}, &models.AgentResponse{Text: "yes"}
+	first := []models.Message{hi, yes}
+	// A message may repeat within a context, and the same payload may occur
+	// with a different kind.
+	second := []models.Message{hi, yes, &models.UserPrompt{Text: "yes"}, yes}
+	mustSaveContext(t, s, "first", first...)
+	mustSaveContext(t, s, "second", second...)
+
+	if got := countRows(t, s, "messages"); got != 3 {
+		t.Errorf("messages = %d, want 3", got)
+	}
+	if got := countRows(t, s, "context_messages"); got != 0 {
+		t.Errorf("context_messages = %d, want 0", got)
+	}
+
+	// Expiring one context keeps the messages the other still uses.
+	if _, err := s.db.Exec(`UPDATE contexts SET created_at = 0 WHERE id = 'first'`); err != nil {
+		t.Fatalf("backdate first: %v", err)
+	}
+	if removed, err := s.RemoveOldContexts(time.Hour); err != nil || removed != 1 {
+		t.Fatalf("RemoveOldContexts = (%d, %v), want (1, nil)", removed, err)
+	}
+	if got := mustLoadContext(t, s, "second"); !reflect.DeepEqual(got, second) {
+		t.Errorf("second = %v, want %v", got, second)
+	}
+
+	// Contexts deleted by an older version leave messages for the next cleanup.
+	if _, err := s.db.Exec(`DELETE FROM contexts`); err != nil {
+		t.Fatalf("delete contexts: %v", err)
+	}
+	if removed, err := s.RemoveOldContexts(time.Hour); err != nil || removed != 0 {
+		t.Fatalf("RemoveOldContexts = (%d, %v), want (0, nil)", removed, err)
+	}
+	if got := countRows(t, s, "messages"); got != 0 {
+		t.Errorf("messages = %d, want 0", got)
+	}
+}
+
+func TestStoreLoadsContextsOfOlderVersions(t *testing.T) {
+	s := openTempStore(t)
+	if _, err := s.db.Exec(`
+		INSERT INTO contexts (id, created_at) VALUES ('legacy', 0);
+		INSERT INTO context_messages (context_id, seq, kind, payload) VALUES
+			('legacy', 1, 'agent_response', '{"Text":"hello"}'),
+			('legacy', 0, 'user', '{"Text":"hi"}')`); err != nil {
+		t.Fatalf("insert legacy context: %v", err)
+	}
+	want := []models.Message{&models.UserPrompt{Text: "hi"}, &models.AgentResponse{Text: "hello"}}
+	if got := mustLoadContext(t, s, "legacy"); !reflect.DeepEqual(got, want) {
+		t.Errorf("legacy = %v, want %v", got, want)
+	}
+
+	if removed, err := s.RemoveOldContexts(time.Hour); err != nil || removed != 1 {
+		t.Fatalf("RemoveOldContexts = (%d, %v), want (1, nil)", removed, err)
+	}
+	if got := countRows(t, s, "context_messages"); got != 0 {
+		t.Errorf("context_messages = %d, want 0", got)
 	}
 }
 
