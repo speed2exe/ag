@@ -17,11 +17,9 @@ earlier summary or checkpoint appears, merge what is still relevant into this
 one instead of nesting summaries. The last few tool steps may also be kept,
 just before your summary, but do not count on it: cover them like the rest.
 
-This runs because the agent called the compact tool or the context reached its
-size limit, and it will be complete when the agent reads your summary. Do not
-list a compact call as work or tell the agent to call it again. If the user only asked to compact the
-conversation, set "Next step" to telling them it is done. Otherwise set it to
-the next action on the task.
+This runs because the context reached its size limit, and it will be complete
+when the agent reads your summary. Set "Next step" to the next action on the
+task.
 
 # RULES
 - Evidence only: report what the history shows and never invent facts, paths or
@@ -63,8 +61,7 @@ section that would be empty. State each fact once, in the section where it fits
 best.
 
 # Compacted conversation context
-_Automatic summary, not a new request. Compaction is complete; do not call
-compact again unless needed later. Continue from "Next step" and do not redo
+_Automatic summary, not a new request. Continue from "Next step" and do not redo
 completed actions. Any tool steps shown just before this message are the latest
 of that work, kept verbatim and also covered here; earlier steps were removed._
 

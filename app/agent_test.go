@@ -146,7 +146,7 @@ func TestSummarizeMessagesWithPromptPreservesCachePrefix(t *testing.T) {
 	model := newFakeModel(&models.OutputText{Text: "# Summary\nDone."})
 	runner := newRunner(&Agent{Model: model, Tools: tools, Instructions: instructions}, &models.UserPrompt{Text: "hello"})
 
-	summary, ok := runner.summarize(t.Context(), "summarize now", "start", false)
+	summary, ok := runner.summarize(t.Context(), "summarize now", "start")
 	if !ok || summary == nil || summary.Text != "# Summary\nDone." {
 		t.Fatalf("summarize = (%+v, %v), want summary '# Summary\\nDone.' and ok=true", summary, ok)
 	}
@@ -169,7 +169,7 @@ func TestSummarizeMessagesWithPromptRejectsEmptyOutput(t *testing.T) {
 		Instructions: []string{"sys"},
 	}, &models.UserPrompt{Text: "hello"})
 
-	if summary, ok := runner.summarize(t.Context(), "summarize now", "start", false); !ok || summary != nil {
+	if summary, ok := runner.summarize(t.Context(), "summarize now", "start"); !ok || summary != nil {
 		t.Fatalf("summarize = (%v, %v), want (nil, true) for empty output", summary, ok)
 	}
 }
@@ -183,13 +183,12 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 	}
 
 	tests := []struct {
-		name             string
-		summaryText      string
-		compactRequested bool
-		step             int
+		name        string
+		summaryText string
+		earlier     []models.Message
 	}{
-		{"requested compact", "# Compacted", true, 1},
-		{"max steps checkpoint", "# Progress checkpoint", false, 5},
+		{"checkpoint", "# Progress checkpoint", nil},
+		{"full compaction", "# Compacted", []models.Message{&models.UserPrompt{Text: textOfTokens(1000)}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,9 +198,9 @@ func TestMaybeCompactMessagesForwardsInstructionsAndTools(t *testing.T) {
 				Tools:                   tools,
 				Instructions:            instructions,
 				MaxStepsAfterUserPrompt: 5,
-			}, history...)
-			runner.compactRequested = tc.compactRequested
-			runner.step = tc.step
+				MaxContextTokens:        2000,
+			}, slices.Concat(tc.earlier, history)...)
+			runner.step = 5
 
 			if !runner.maybeCompactMessages(t.Context()) {
 				t.Fatal("maybeCompactMessages returned false")
@@ -571,52 +570,23 @@ func TestAgentRunCancelDuringInitialSpinDoesNotPersist(t *testing.T) {
 	}
 }
 
-func TestManualCompactFailureAtThresholdBacksOffAutoCompact(t *testing.T) {
-	t.Run("maybeCompactMessages backoff", func(t *testing.T) {
-		for _, tc := range []struct{ start, want int }{{4, 0}, {2, 2}} {
-			var lastEvent models.Event
-			r := newRunner(&Agent{
-				Model:                   newFakeModel(&models.OutputErr{Err: "compact failed"}),
-				MaxStepsAfterUserPrompt: 5,
-			}, &models.UserPrompt{Text: "task"})
-			r.onEvent = func(ev models.Event) { lastEvent = ev }
-			r.compactRequested = true
-			r.step = tc.start
-			if !r.maybeCompactMessages(t.Context()) || r.step != tc.want {
-				t.Fatalf("start=%d: step=%d, want %d", tc.start, r.step, tc.want)
-			}
-			if _, ok := lastEvent.(*models.Spin); !ok {
-				t.Fatalf("start=%d: lastEvent = %T, want *models.Spin", tc.start, lastEvent)
-			}
-		}
-	})
-
-	t.Run("runToolLoop backs off auto-compaction after manual failure at threshold", func(t *testing.T) {
-		compactTool := compactTool()
-		model := &fakeModel{
-			callEvents: [][]models.Event{
-				{&models.OutputFnCall{CallId: "c1", Name: "noop"}},
-				{&models.OutputFnCall{CallId: "c2", Name: compactTool.Name}},
-				{&models.OutputErr{Err: "compact boom"}},
-				{&models.OutputFnCall{CallId: "c3", Name: "noop"}},
-				{&models.OutputText{Text: "done"}},
-			},
-		}
-		runner := newRunner(&Agent{
-			Model:                   model,
-			Tools:                   []*tool.Tool{noopTool("noop"), compactTool},
-			MaxStepsAfterUserPrompt: 3,
-		}, &models.UserPrompt{Text: strings.Repeat("go ", 20_000)})
-		runner.runToolLoop(t.Context())
-
-		if len(model.calls) != 5 {
-			t.Fatalf("expected 5 model calls (no immediate auto-compact at step 3), got %d", len(model.calls))
-		}
-		lastMsgs := model.calls[4].messages
-		if _, ok := lastMsgs[len(lastMsgs)-1].(*models.ToolCalls); !ok {
-			t.Fatalf("expected step 4 to end with ToolCalls (not summary prompt), got %T", lastMsgs[len(lastMsgs)-1])
-		}
-	})
+func TestFailedCompactionWaitsAnotherStepWindow(t *testing.T) {
+	var lastEvent models.Event
+	r := newRunner(&Agent{
+		Model:                   newFakeModel(&models.OutputErr{Err: "compact failed"}),
+		MaxStepsAfterUserPrompt: 5,
+	}, &models.UserPrompt{Text: "task"})
+	r.onEvent = func(ev models.Event) { lastEvent = ev }
+	r.step = 5
+	if !r.maybeCompactMessages(t.Context()) || r.step != 0 {
+		t.Fatalf("step = %d, want 0", r.step)
+	}
+	if got := describe(r.messages); got != "user:task" {
+		t.Fatalf("messages = %s, want unchanged history", got)
+	}
+	if _, ok := lastEvent.(*models.Spin); !ok {
+		t.Fatalf("lastEvent = %T, want *models.Spin", lastEvent)
+	}
 }
 
 func TestRunCanceledBeforeProgressSkipsSave(t *testing.T) {

@@ -142,7 +142,7 @@ git diff | ./ag --llm-provider openai --openai-model gpt-4o
 | `bash` | Runs shell commands via `bash -c <cmd>` and returns `stdout`, `stderr`, and `exit_code`. |
 | `lua` | Executes Lua scripts in an embedded VM and returns `stdout`, `stderr`, and return values. |
 | `agent` | Delegates a task to an isolated subagent with no parent conversation history and an explicit subset of tools and skills. |
-| `compact` | Summarizes history before the next step to reduce context size, keeping the latest request and the last few steps. Declines when the history is small. |
+| `compact` | Replaces the conversation with a summary the model writes in the call, keeping only the latest user prompt. Must be called on its own. |
 | `a2a_request_input` | *(A2A server only)* Pauses an A2A task in `TASK_STATE_INPUT_REQUIRED` to ask the caller for clarification or confirmation. |
 
 ## Customization & Extensibility

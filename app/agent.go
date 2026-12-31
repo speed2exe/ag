@@ -73,9 +73,10 @@ type turnRunner struct {
 	contextTokens int
 	compactBase   int
 
-	ctxScope         map[string]bool
-	compactRequested bool
-	compactNotes     []string
+	ctxScope map[string]bool
+
+	batchSize      int             // number of tool calls in the current step
+	pendingSummary *models.Summary // set by the compact tool; see applyPendingSummary
 }
 
 func newTurnRunner(agent *Agent, onEvent func(models.Event)) *turnRunner {
@@ -83,13 +84,6 @@ func newTurnRunner(agent *Agent, onEvent func(models.Event)) *turnRunner {
 		onEvent = func(models.Event) {}
 	}
 	return &turnRunner{agent: agent, onEvent: onEvent}
-}
-
-func (r *turnRunner) requestCompaction(instructions string) {
-	r.compactRequested = true
-	if trimmed := strings.TrimSpace(instructions); trimmed != "" {
-		r.compactNotes = append(r.compactNotes, trimmed)
-	}
 }
 
 func (r *turnRunner) allowContext(contextId string) {
@@ -229,6 +223,7 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 			return true
 		}
 
+		r.batchSize = len(calls)
 		for _, toolCall := range calls {
 			if ctx.Err() != nil {
 				return true
@@ -241,7 +236,9 @@ func (r *turnRunner) runToolLoop(ctx context.Context) (progressed bool) {
 		if !r.emit(ctx, toolCalls) {
 			return true
 		}
-		r.messages = append(r.messages, toolCalls)
+		if !r.applyPendingSummary() {
+			r.messages = append(r.messages, toolCalls)
+		}
 	}
 }
 

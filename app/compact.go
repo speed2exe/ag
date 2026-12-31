@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	_ "embed"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -23,54 +22,72 @@ var promptAfterLastUserPrompt string
 //go:embed prompts/compact.md
 var promptCompact string
 
+//go:embed prompts/compact_tool.md
+var compactToolDescription string
+
 const (
 	compactToolName = "compact"
 
 	// charsPerToken is the rough ratio used to estimate tokens from text.
 	charsPerToken = 4
 
-	// minCompactTokens is the history size below which the compact tool declines
-	// to run, since the summary would save little and cost detail.
-	minCompactTokens = 10_000
-
 	// maxRecentTokens caps the most recent steps kept verbatim by compaction.
 	maxRecentTokens = 16_000
+
+	// compactHeader precedes the summary passed to the compact tool. The
+	// summarization prompts recognize earlier summaries by its first line.
+	compactHeader = "# Compacted conversation context\n" +
+		"_Summary you wrote with the compact tool, not a new request. Compaction is complete; " +
+		"continue the latest user request from here and do not redo completed actions._\n\n"
 )
 
-// compactOutput is the compact tool result. The tool itself can only report
-// "scheduled" or "skipped"; the runner replaces "scheduled" with the outcome.
-type compactOutput struct {
-	Status  string `json:"status"`
-	Message string `json:"message"`
-}
-
-// compactTool returns the built-in conversation compaction tool, which
-// schedules on-demand history summarization for the active Agent.Run loop.
+// compactTool returns the built-in compaction tool. The model passes the text
+// that replaces the conversation, so no separate summarization call is made.
 func compactTool() *tool.Tool {
 	type input struct {
-		Instructions string `json:"instructions,omitempty" jsonschema:"Optional guidance on what to prioritize or preserve when compacting the conversation history."`
+		Summary string `json:"summary" jsonschema:"The full text that replaces the conversation, in Markdown. Cover: the goal and earlier requests that still matter; the user's constraints, preferences, approvals and refusals; completed work with observed results, including every action with side effects; where work stopped and the next step; files touched and their state; running jobs, branches and every context_id still needed; decisions, dead ends and what is still unverified. Copy paths, commands, IDs and error text exactly. Keep planned, attempted and verified apart. Never include secret values. Leave out what can be re-read from files."`
+	}
+	type output struct {
+		Status string `json:"status"`
 	}
 	return tool.NewJSONTool(
 		compactToolName,
-		`Replace the conversation history with a summary to reduce context size, keeping only the latest request and the last few steps verbatim. Call it on its own, not alongside other tools. Use it when the context is large and you have just finished a self-contained part of the work, or when the user asks to compact the conversation. Avoid it in the middle of an edit or debugging, since detail is lost.`,
-		func(ctx context.Context, in *input) (*compactOutput, error) {
+		strings.TrimSpace(compactToolDescription),
+		func(ctx context.Context, in *input) (*output, error) {
 			r := turnFromContext(ctx)
 			if r == nil {
 				return nil, errors.New("no active conversation to compact")
 			}
-			if tokens := estimateTokens(r.messages); tokens < minCompactTokens {
-				return &compactOutput{
-					Status:  "skipped",
-					Message: fmt.Sprintf("Nothing was compacted: the history is only about %d tokens, too small to be worth it. Continue without compacting.", tokens),
-				}, nil
+			summary := strings.TrimSpace(in.Summary)
+			if summary == "" {
+				return nil, errors.New("summary is empty; the conversation is unchanged")
 			}
-			r.requestCompaction(in.Instructions)
-			return &compactOutput{
-				Status:  "scheduled",
-				Message: "Compaction will run before the next step.",
-			}, nil
+			// The summary cannot cover the results of calls made alongside it.
+			if r.batchSize > 1 {
+				return nil, errors.New("compact must be called on its own, not alongside other tools; the conversation is unchanged")
+			}
+			r.pendingSummary = &models.Summary{Text: compactHeader + summary}
+			return &output{Status: "compacted"}, nil
 		},
 	)
+}
+
+// applyPendingSummary replaces the history with the summary passed to the
+// compact tool, keeping only the last user prompt. It reports whether there was
+// one.
+func (r *turnRunner) applyPendingSummary() bool {
+	if r.pendingSummary == nil {
+		return false
+	}
+	var messages []models.Message
+	if idx := lastUserPromptIndex(r.messages); idx != -1 {
+		messages = append(messages, r.messages[idx])
+	}
+	r.messages = append(messages, r.pendingSummary)
+	r.pendingSummary = nil
+	r.compactBase = -1
+	r.step = 0
+	return true
 }
 
 // estimateTokens roughly sizes messages from their text length.
@@ -180,8 +197,7 @@ func (r *turnRunner) sourceSummary(ctx context.Context) (summary *models.Summary
 
 	summary, ok = r.summarize(ctx,
 		promptBeforeLastUserPrompt,
-		"Summarizing messages before last user prompt to reduce context length...",
-		false)
+		"Summarizing messages before last user prompt to reduce context length...")
 	if summary != nil && canCache {
 		if err := r.agent.Store.SaveContextSummary(r.sourceCtxId, summary.Text); err != nil {
 			r.warnf(ctx, "failed to save cached summary for context %s: %v", r.sourceCtxId, err)
@@ -205,76 +221,45 @@ func trimToTail(messages []models.Message, n int) []models.Message {
 	return nil
 }
 
-// maybeCompactMessages compacts r.messages when requested by the compact tool,
-// or when the context reaches MaxContextTokens or the completed loop steps reach
-// MaxStepsAfterUserPrompt. The last user prompt and the most recent steps are
-// kept verbatim. Returns false only if ctx was cancelled.
+// maybeCompactMessages summarizes r.messages when the context reaches
+// MaxContextTokens or the completed loop steps reach MaxStepsAfterUserPrompt.
+// The last user prompt and the most recent steps are kept verbatim. Returns
+// false only if ctx was cancelled.
 func (r *turnRunner) maybeCompactMessages(ctx context.Context) bool {
-	requested, notes := r.compactRequested, r.compactNotes
-	r.compactRequested = false
-	r.compactNotes = nil
 	maxSteps := r.agent.MaxStepsAfterUserPrompt
 	overSteps := maxSteps > 0 && r.step >= maxSteps
 	overTokens := r.step > 0 && r.overLimit(r.agent.MaxContextTokens)
-	if !requested && !overSteps && !overTokens {
+	if !overSteps && !overTokens {
 		return true
 	}
 
-	lastUserIdx := lastMessageIndex(r.messages, func(msg models.Message) bool {
-		_, ok := msg.(*models.UserPrompt)
-		return ok
-	})
-	// A forced checkpoint keeps earlier turns, unless they are so large that
-	// keeping them would leave the context near its limit.
-	full := requested || (r.agent.MaxContextTokens > 0 &&
-		estimateTokens(r.messages[:max(lastUserIdx, 0)]) > r.agent.MaxContextTokens/4)
+	lastUserIdx := lastUserPromptIndex(r.messages)
+	// Earlier turns are kept, unless they are so large that keeping them would
+	// leave the context near its limit.
+	full := r.agent.MaxContextTokens > 0 &&
+		estimateTokens(r.messages[:max(lastUserIdx, 0)]) > r.agent.MaxContextTokens/4
 
 	prompt := promptAfterLastUserPrompt
 	startLog := "Summarizing messages after last user prompt to reduce context length..."
 	if full {
-		prompt = compactPrompt(notes)
-		startLog = "Compacting conversation messages..."
+		prompt = promptCompact
+		startLog = "Summarizing the whole conversation to reduce context length..."
 	}
-	summary, ok := r.summarize(ctx, prompt, startLog, full)
+	summary, ok := r.summarize(ctx, prompt, startLog)
 	if !ok {
 		return false
 	}
 
 	r.compactBase = -1
-	if requested {
-		r.setCompactResult(compactOutcome(summary != nil))
-	}
 	if summary != nil {
 		r.messages = compactedHistory(r.messages, lastUserIdx, full, summary)
-		r.step = 0
-	} else if maxSteps > 0 && r.step >= maxSteps-1 {
-		// Back off auto-compaction by another full step window rather than
-		// retrying a failing summarization call on every subsequent step.
+	}
+	if summary != nil || overSteps {
+		// On failure this waits another full step window rather than retrying
+		// the summarization call on every subsequent step.
 		r.step = 0
 	}
 	return r.emit(ctx, &models.Spin{})
-}
-
-// compactPrompt returns the full compaction prompt, with any guidance the
-// agent passed to the compact tool.
-func compactPrompt(notes []string) string {
-	if len(notes) == 0 {
-		return promptCompact
-	}
-	return promptCompact + "\n\n# CALLER COMPACTION INSTRUCTIONS\nThe agent requested special focus for this compaction (follow these unless they conflict with accuracy rules or would drop critical constraints/resumption state):\n" + strings.Join(notes, "\n")
-}
-
-func compactOutcome(compacted bool) compactOutput {
-	if !compacted {
-		return compactOutput{
-			Status:  "failed",
-			Message: "Compaction failed and the history is unchanged. Continue the task; do not retry right away.",
-		}
-	}
-	return compactOutput{
-		Status:  "compacted",
-		Message: "Earlier history was replaced by the summary below. Continue the task from there.",
-	}
 }
 
 // compactedHistory rebuilds messages around summary, keeping the user prompt at
@@ -292,32 +277,6 @@ func compactedHistory(messages []models.Message, lastUserIdx int, full bool, sum
 	// The summary goes after the recent steps, in the order things happened;
 	// placed before them, models mistake the kept steps for repeated work.
 	return slices.Concat(kept, recent, []models.Message{summary})
-}
-
-// setCompactResult replaces the result of the compact calls in the last message
-// with the actual outcome. The calls are copied because observers may still
-// hold the emitted ones.
-func (r *turnRunner) setCompactResult(out compactOutput) {
-	if len(r.messages) == 0 {
-		return
-	}
-	last, ok := r.messages[len(r.messages)-1].(*models.ToolCalls)
-	if !ok {
-		return
-	}
-	result, err := json.Marshal(out)
-	if err != nil {
-		return
-	}
-	items := slices.Clone(last.Items)
-	for i, tc := range items {
-		if tc != nil && tc.Name == compactToolName {
-			updated := *tc
-			updated.Result = string(result)
-			items[i] = &updated
-		}
-	}
-	r.messages[len(r.messages)-1] = &models.ToolCalls{Items: items}
 }
 
 // recentSteps returns the longest run of whole trailing steps (response text
@@ -362,6 +321,13 @@ func dropLeadingNonUserMessages(messages []models.Message) []models.Message {
 	return nil
 }
 
+func lastUserPromptIndex(messages []models.Message) int {
+	return lastMessageIndex(messages, func(msg models.Message) bool {
+		_, ok := msg.(*models.UserPrompt)
+		return ok
+	})
+}
+
 func lastMessageIndex(messages []models.Message, match func(models.Message) bool) int {
 	for i, msg := range slices.Backward(messages) {
 		if match(msg) {
@@ -371,15 +337,10 @@ func lastMessageIndex(messages []models.Message, match func(models.Message) bool
 	return -1
 }
 
-func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog string, compact bool) (*models.Summary, bool) {
+func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog string) (*models.Summary, bool) {
 	if !r.emit(ctx, &models.Log{Text: startLog}) {
 		return nil, false
 	}
-	action, verb := "summarize", "summarizing"
-	if compact {
-		action, verb = "compact", "compacting"
-	}
-
 	var (
 		sb     strings.Builder
 		sumErr error
@@ -407,7 +368,7 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 	}
 
 	endLog := func(status string) {
-		r.onEvent(&models.Log{Text: fmt.Sprintf("%s %s messages.", status, verb)})
+		r.onEvent(&models.Log{Text: status + " summarizing messages."})
 	}
 	if ctx.Err() != nil {
 		endLog("Cancelled")
@@ -418,7 +379,7 @@ func (r *turnRunner) summarize(ctx context.Context, summaryPrompt, startLog stri
 	}
 	if sumErr != nil {
 		endLog("Failed")
-		r.warnf(ctx, "failed to %s messages: %v", action, sumErr)
+		r.warnf(ctx, "failed to summarize messages: %v", sumErr)
 		return nil, true
 	}
 	endLog("Finished")

@@ -63,18 +63,16 @@ func TestCompactionKeepsRecentSteps(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		earlier    []models.Message
-		requested  bool
 		want       string
 		wantPrompt string
 	}{
-		{"forced keeps small earlier turns", small, false, "user:old agent:reply user:task agent:next tools:b tools:c summary", promptAfterLastUserPrompt},
-		{"forced folds large earlier turns", large, false, "user:task agent:next tools:b tools:c summary", promptCompact},
-		{"requested folds earlier turns", small, true, "user:task agent:next tools:b tools:c summary", promptCompact},
+		{"forced keeps small earlier turns", small, "user:old agent:reply user:task agent:next tools:b tools:c summary", promptAfterLastUserPrompt},
+		{"forced folds large earlier turns", large, "user:task agent:next tools:b tools:c summary", promptCompact},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			model := newFakeModel(&models.OutputText{Text: "# S"})
 			r := newRunner(&Agent{Model: model, MaxContextTokens: 20_000}, slices.Concat(tc.earlier, work)...)
-			r.step, r.contextTokens, r.compactRequested = 3, 20_000, tc.requested
+			r.step, r.contextTokens = 3, 20_000
 			if !r.maybeCompactMessages(t.Context()) {
 				t.Fatal("maybeCompactMessages returned false")
 			}
@@ -187,51 +185,87 @@ func TestContextLimitBeforeUserPrompt(t *testing.T) {
 	}
 }
 
-func TestCompactToolReportsOutcome(t *testing.T) {
-	bigPrompt := textOfTokens(minCompactTokens)
+func TestCompactToolReplacesConversation(t *testing.T) {
+	compactCall := func(id, args string) []models.Event {
+		return []models.Event{
+			&models.OutputFnCall{CallId: id, Name: compactToolName},
+			&models.OutputFnArgs{Args: args},
+		}
+	}
+	history := []models.Message{&models.UserPrompt{Text: "old"}, &models.AgentResponse{Text: "reply"}}
+
 	for _, tc := range []struct {
-		name, prompt string
-		summary      models.Event // nil when no summarization is expected
-		want         string
+		name       string
+		call       []models.Event
+		want       string
+		wantResult string // substring of the compact result
 	}{
-		{"skipped when small", "hi", nil, `"status":"skipped"`},
-		{"failed", bigPrompt, &models.OutputErr{Err: "boom"}, `"status":"failed"`},
-		{"compacted", bigPrompt, &models.OutputText{Text: "# S"}, `"status":"compacted"`},
+		{
+			"replaces everything but the request",
+			slices.Concat([]models.Event{&models.OutputText{Text: "compacting"}}, compactCall("2", `{"summary":" did X "}`)),
+			"user:new summary", `"status":"compacted"`,
+		},
+		{"empty summary", compactCall("2", `{"summary":" "}`), "user:old agent:reply user:new tools:1 tools:2", "summary is empty"},
+		{"missing summary", compactCall("2", `{}`), "user:old agent:reply user:new tools:1 tools:2", "summary is empty"},
+		{"truncated arguments", compactCall("2", `{"summary":"did`), "user:old agent:reply user:new tools:1 tools:2", "failed to call tool compact"},
+		{
+			"alongside another tool",
+			slices.Concat(compactCall("2", `{"summary":"did X"}`), callEvents("3", "noop", 100)),
+			"user:old agent:reply user:new tools:1 tools:2+3", "on its own",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			store := &memStore{contexts: map[string][]models.Message{"ctx": history}}
 			model := &fakeModel{callEvents: [][]models.Event{
-				{&models.OutputFnCall{CallId: "1", Name: "big"}},
-				{&models.OutputFnCall{CallId: "2", Name: compactToolName}},
+				callEvents("1", "noop", 100),
+				tc.call,
+				{&models.OutputText{Text: "done"}},
 			}}
-			if tc.summary != nil {
-				model.callEvents = append(model.callEvents, []models.Event{tc.summary})
-			}
-			model.callEvents = append(model.callEvents, []models.Event{&models.OutputText{Text: "done"}})
-			big := noopTool("big")
-			big.Call = func(context.Context, []byte) ([]byte, error) { return []byte(textOfTokens(1000)), nil }
-
-			var emitted *models.ToolCalls
-			a := &Agent{Model: model, Tools: []*tool.Tool{big, compactTool()}}
-			a.Run(t.Context(), "", tc.prompt, func(ev models.Event) {
-				if tcs, ok := ev.(*models.ToolCalls); ok {
-					emitted = tcs
+			var result string
+			a := &Agent{Model: model, Store: store, Tools: []*tool.Tool{noopTool("noop"), compactTool()}}
+			id := a.Run(t.Context(), "ctx", "new", func(ev models.Event) {
+				if tcs, ok := ev.(*models.ToolCalls); ok && tcs.Items[0].Name == compactToolName {
+					result = tcs.Items[0].Result
 				}
 			})
-			if len(model.calls) != len(model.callEvents) {
-				t.Fatalf("got %d calls, want %d", len(model.calls), len(model.callEvents))
+			if len(model.calls) != 3 {
+				t.Fatalf("got %d model calls, want 3 with no separate summarization", len(model.calls))
 			}
-			msgs := model.calls[len(model.calls)-1].messages
-			if tc.want == `"status":"compacted"` {
-				msgs = msgs[:len(msgs)-1] // the summary
+			msgs := model.calls[2].messages
+			if got := describe(msgs); got != tc.want {
+				t.Fatalf("messages = %s\nwant       %s", got, tc.want)
 			}
-			last, ok := msgs[len(msgs)-1].(*models.ToolCalls)
-			if !ok || !strings.Contains(last.Items[0].Result, tc.want) {
-				t.Fatalf("last message = %s, want compact result with %s", describe(msgs), tc.want)
+			if got := describe(store.contexts[id]); got != tc.want+" agent:done" {
+				t.Fatalf("saved = %s, want %s agent:done", got, tc.want)
 			}
-			if tc.summary != nil && !strings.Contains(emitted.Items[0].Result, "scheduled") {
-				t.Fatalf("emitted tool call was mutated: %s", emitted.Items[0].Result)
+			if !strings.Contains(result, tc.wantResult) {
+				t.Fatalf("result = %q, want %q", result, tc.wantResult)
+			}
+			if s, ok := msgs[len(msgs)-1].(*models.Summary); ok && s.Text != compactHeader+"did X" {
+				t.Fatalf("summary = %q", s.Text)
 			}
 		})
+	}
+}
+
+// A forced checkpoint after a compact call must still keep the request.
+func TestForcedCompactionAfterCompactTool(t *testing.T) {
+	model := &fakeModel{callEvents: [][]models.Event{
+		callEvents("1", "noop", 100),
+		{&models.OutputFnCall{CallId: "2", Name: compactToolName}, &models.OutputFnArgs{Args: `{"summary":"did X"}`}},
+		callEvents("3", "noop", 100),
+		callEvents("4", "noop", 100),
+		{&models.OutputText{Text: "# S"}},
+		{&models.OutputText{Text: "done"}},
+	}}
+	a := &Agent{Model: model, Tools: []*tool.Tool{noopTool("noop"), compactTool()}, MaxStepsAfterUserPrompt: 2}
+	// The step count restarts at the compact call, so the checkpoint is call 5.
+	a.Run(t.Context(), "", "task", nil)
+	if len(model.calls) != 6 || !model.calls[4].opts.DisableCacheWrites {
+		t.Fatalf("got %d calls, want a checkpoint as call 5 of 6", len(model.calls))
+	}
+	if got := describe(model.calls[5].messages); !strings.HasPrefix(got, "user:task ") || !strings.HasSuffix(got, " summary") {
+		t.Fatalf("messages = %s, want the request and a summary", got)
 	}
 }
 
