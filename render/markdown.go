@@ -21,6 +21,10 @@ var (
 		style.Document.BlockPrefix, style.Document.BlockSuffix, style.Document.Margin = "", "", zero
 		style.BlockQuote.Indent = zero
 		style.CodeBlock.Margin = zero
+		// Show tokens the lexer can't parse as plain text, not on a red background.
+		chroma := *style.CodeBlock.Chroma
+		chroma.Error = chroma.Text
+		style.CodeBlock.Chroma = &chroma
 		style.Table.Margin = zero
 		style.Heading.BlockSuffix = ""
 		for _, h := range []*ansi.StyleBlock{&style.H1, &style.H2, &style.H3, &style.H4, &style.H5, &style.H6} {

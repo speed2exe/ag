@@ -59,6 +59,19 @@ func TestRenderTextBulletListNotWrappedAsYAML(t *testing.T) {
 	}
 }
 
+func TestRenderCodeBlockLexErrorsHaveNoBackground(t *testing.T) {
+	out, err := renderMarkdown(80, fencedCodeBlock("json", "{\"a\": @@ ... }"), false)
+	if err != nil {
+		t.Fatalf("renderMarkdown error: %v", err)
+	}
+	if !strings.Contains(xansi.Strip(out), "@@") {
+		t.Fatalf("expected unparseable tokens to be kept, got %q", out)
+	}
+	if strings.Contains(out, "\x1b[48;") || strings.Contains(out, "\x1b[41m") {
+		t.Fatalf("expected no background color on unparseable tokens, got %q", out)
+	}
+}
+
 func TestTrimANSISpace(t *testing.T) {
 	tests := []struct {
 		in       string
